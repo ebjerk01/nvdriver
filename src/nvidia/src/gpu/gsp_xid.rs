@@ -110,8 +110,13 @@ pub struct XidReport {
     pub has_channel: bool,
     /// Built from `EVENT_RC_TRIGGERED`: no GSP-RM text.
     from_rc: bool,
-    /// The RM client of the channel when it was freed before this report was printed ([`XidQueue::channel_freed`]);
-    /// 0 while the channel still holds `chid`.
+    /// The report's channel was freed before the report was printed: its owner is `client` (0: none known), not the
+    /// channel that holds `chid` now ([`XidQueue::channel_freed`], [`XidQueue::channel_allocated`]).
+    freed: bool,
+    /// `chid` went to a new channel after this report's channel was freed: no later event of that ChID pairs with
+    /// this report ([`XidQueue::channel_allocated`]).
+    reused: bool,
+    /// The RM client of the channel when it was freed; 0 while the channel still holds `chid`.
     client: u32,
     engine: u32,
     fault_va: u64,
@@ -126,6 +131,8 @@ impl XidReport {
         chid: 0,
         has_channel: false,
         from_rc: false,
+        freed: false,
+        reused: false,
         client: 0,
         engine: 0,
         fault_va: 0,
@@ -133,16 +140,23 @@ impl XidReport {
         text: [0; TEXT_BYTES],
     };
 
-    /// The RM client that owned the report's channel: the one recorded when the channel was freed, else
-    /// `chid_client(chid)` for the channel that holds the ChID now. `None` without a channel.
+    /// The RM client that owned the report's channel: the one recorded when the channel was freed (`None` when none
+    /// was), else `chid_client(chid)` for the channel that holds the ChID now. `None` without a channel.
     pub fn owner_client(&self, chid_client: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
         if !self.has_channel {
             None
-        } else if self.client != 0 {
-            Some(self.client)
+        } else if self.freed {
+            (self.client != 0).then_some(self.client)
         } else {
             chid_client(self.chid)
         }
+    }
+
+    /// A new report in this slot: no channel lifetime of an earlier report carries over.
+    fn new_lifetime(&mut self) {
+        self.freed = false;
+        self.reused = false;
+        self.client = 0;
     }
 }
 
@@ -196,6 +210,8 @@ impl XidQueue {
     /// previous Xid, nor holds back the RC still to come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
     /// `krcReportXid_IMPL` prints the Xid with an empty `%s`, and an RC of its pair that follows fills it in
     /// ([`Self::push_rc_triggered`]), so either order gives one line.
+    ///
+    /// A report whose ChID went to a new channel since is not replaced or filled in: the event is the new channel's.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
         let queued = self.queued(e.xid, e.chid, |r| r.from_rc);
         if let Some(i) = queued.filter(|_| e.text.is_empty()) {
@@ -218,7 +234,7 @@ impl XidQueue {
         idx::copy(&mut r.text, e.text);
         r.text_len = e.text.len().min(TEXT_BYTES) as u16;
         if queued.is_none() {
-            r.client = 0;
+            r.new_lifetime();
         }
         if queued.is_none() && !e.text.is_empty() {
             // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
@@ -245,7 +261,7 @@ impl XidQueue {
         let r = &mut self.ring[i];
         if empty_log.is_none() {
             r.prev_xid = 0;
-            r.client = 0;
+            r.new_lifetime();
         }
         r.xid = rc.xid;
         r.chid = rc.chid;
@@ -258,13 +274,34 @@ impl XidQueue {
     }
 
     /// Channel `chid` of RM client `client` is freed: its queued reports keep that client as their owner, so a channel
-    /// that is given the same ChID before they are printed is not named in their lines.
+    /// that is given the same ChID before they are printed is not named in their lines. A late event of the freed
+    /// channel still pairs with them until [`Self::channel_allocated`].
     pub fn channel_freed(&mut self, chid: u32, client: u32) {
         for off in 0..usize::from(self.count) {
             let r = &mut self.ring[(usize::from(self.head) + off) % RING];
-            if r.has_channel && r.chid == chid && r.client == 0 {
+            if r.has_channel && r.chid == chid && !r.freed {
+                r.freed = true;
                 r.client = client;
             }
+        }
+    }
+
+    /// A new channel holds `chid` (after the GSP-RM allocation returned): the reports of that ChID still queued are
+    /// of earlier channels, so the new channel's events pair with none of them and none takes its owner. A report
+    /// queued after its channel was freed, which [`Self::channel_freed`] never saw, keeps no owner.
+    pub fn channel_allocated(&mut self, chid: u32) {
+        for off in 0..usize::from(self.count) {
+            let r = &mut self.ring[(usize::from(self.head) + off) % RING];
+            if r.has_channel && r.chid == chid {
+                if !r.freed {
+                    r.freed = true;
+                    r.client = 0;
+                }
+                r.reused = true;
+            }
+        }
+        if self.texted && self.texted_chid == chid {
+            self.texted = false;
         }
     }
 
@@ -317,13 +354,13 @@ impl XidQueue {
         Some(&self.line[..n])
     }
 
-    /// The queued report of (`xid`, `chid`) that `kind` accepts.
+    /// The queued report of (`xid`, `chid`) that `kind` accepts, of the channel that holds or last held `chid`.
     fn queued(&self, xid: u32, chid: u32, kind: impl Fn(&XidReport) -> bool) -> Option<usize> {
         (0..usize::from(self.count))
             .map(|off| (usize::from(self.head) + off) % RING)
             .find(|&i| {
                 let r = &self.ring[i];
-                r.xid == xid && r.chid == chid && kind(r)
+                r.xid == xid && r.chid == chid && !r.reused && kind(r)
             })
     }
 

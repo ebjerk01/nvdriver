@@ -1569,6 +1569,8 @@ pub(crate) fn channel_alloc(
         c.privileged = admin;
     }
     g.objs.chid_set(chid as usize, true);
+    // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
+    g.xid_channel_allocated(chid);
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
     }
@@ -3001,5 +3003,45 @@ mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    #[test]
+    fn freed_channel_xids_stay_apart_from_the_chid_reuser() {
+        use nv_rs_core::gpu::gsp_xid::{OsErrorLog, RcTriggered};
+        let gpu_id = 0x0007_0006u32;
+        let (a, b) = (0xc1e0_000au32, 0xc1e0_000bu32);
+        let (chan_a, chan_b) = (0xc56f_000au32, 0xc56f_000bu32);
+        let mut rc = [0u8; 0x30];
+        fw::wr32(&mut rc, 0x04, 8).unwrap();
+        fw::wr32(&mut rc, 0x10, 31).unwrap();
+        let rc = RcTriggered::parse(&rc).unwrap();
+        let mut log = [0u8; 0x20];
+        fw::wr32(&mut log, 0x00, 31).unwrap();
+        fw::wr32(&mut log, 0x0c, 8).unwrap();
+        log[0x10..0x15].copy_from_slice(b"B's\0\0");
+        let log = OsErrorLog::parse(&log).unwrap();
+
+        let owners = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let gsp: *mut crate::ga10x_gsp::Ga10xGsp = gsp;
+            crate::ga10x::with_test_control_gpu(gpu_id, unsafe { &mut *gsp }, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // the queue is reached again for each use: `g` reaches it too
+                let xid = || unsafe { &mut (*gsp).xid };
+                g.objs.test_seed_chan(0, a, a, chan_a, 8);
+                assert!(xid().push_rc_triggered(&rc));
+                // channel A goes with its Xid still queued; ChID 8 goes to channel B, whose error log follows
+                obj_free(g, a, chan_a);
+                g.objs.test_seed_chan(1, b, b, chan_b, 8);
+                g.xid_channel_allocated(8);
+                assert!(xid().push_os_error_log(&log));
+                let mut owners = std::vec::Vec::new();
+                while let Some(r) = xid().front() {
+                    owners.push((r.owner_client(|chid| g.objs.chid_client(chid)), r.chid));
+                    xid().pop();
+                }
+                owners
+            })
+        });
+        assert_eq!(owners, [(Some(a), 8), (Some(b), 8)]);
     }
 }

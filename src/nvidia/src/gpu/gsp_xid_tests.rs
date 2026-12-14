@@ -377,3 +377,99 @@ fn ring_keeps_every_report_one_rate_limit_burst_admits() {
     // the dropped report is one the same window would have suppressed
     assert_eq!(q.admit(t0), (false, 0));
 }
+
+/// Each queued report's owner (as [`XidReport::owner_client`] gives it with `now_owns` holding every ChID) and line.
+fn owned_lines(q: &mut XidQueue, now_owns: u32) -> Vec<(Option<u32>, Vec<u8>)> {
+    let mut out = Vec::new();
+    while let Some(r) = q.front() {
+        let owner = r.owner_client(|_| Some(now_owns));
+        out.push((owner, q.format_front(GPU, None).unwrap().to_vec()));
+        q.pop();
+    }
+    out
+}
+
+#[test]
+fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
+    const A: u32 = 0xc1d0_0001;
+    const B: u32 = 0xc1d0_0002;
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let empty = log_payload(31, 0, 8, b"");
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000";
+    let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    text.extend_from_slice(STOCK_MMU_TEXT);
+    let blank = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+
+    // A's RC is queued, A is freed and ChID 8 goes to B: B's error log does not replace A's report, and B's RC of
+    // the same error adds no line
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(
+        owned_lines(&mut q, B),
+        [(Some(A), fallback.to_vec()), (Some(B), text.clone())]
+    );
+
+    // B's empty error log does not merge into A's RC report either
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_eq!(
+        owned_lines(&mut q, B),
+        [(Some(A), fallback.to_vec()), (Some(B), blank.clone())]
+    );
+
+    // A's empty error log is queued: B's RC does not fill it in or take A's owner
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(
+        owned_lines(&mut q, B),
+        [(Some(A), blank.clone()), (Some(B), fallback.to_vec())]
+    );
+
+    // before ChID 8 goes to another channel, A's late RC still fills in A's empty report, with A's owner
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    q.channel_freed(8, A);
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(owned_lines(&mut q, B), [(Some(A), fallback.to_vec())]);
+}
+
+#[test]
+fn reused_chid_rearms_nothing_from_the_earlier_channel() {
+    const A: u32 = 0xc1d0_0001;
+    const B: u32 = 0xc1d0_0002;
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    text.extend_from_slice(STOCK_MMU_TEXT);
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000";
+
+    // A's text armed the latch and A's RC never came: B's RC of the same (Xid, ChID) is B's own error
+    let mut q = XidQueue::new();
+    assert!(
+        q.push_os_error_log(&OsErrorLog::parse(&log_payload(31, 0, 8, STOCK_MMU_TEXT)).unwrap())
+    );
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(
+        owned_lines(&mut q, B),
+        [(Some(A), text), (Some(B), fallback.to_vec())]
+    );
+
+    // a report queued after its channel was freed, which the free never saw, names no owner once the ChID is reused
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_allocated(8);
+    assert_eq!(owned_lines(&mut q, B), [(None, fallback.to_vec())]);
+    // a report without a channel is not touched
+    let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    q.channel_allocated(u32::MAX);
+    assert!(!q.front().unwrap().reused);
+}

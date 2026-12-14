@@ -564,6 +564,14 @@ impl Ga10xGpu {
         }
     }
 
+    /// A new channel holds `chid`: Xids of the ChID's earlier channels still queued neither pair with its events nor
+    /// take its owner ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_allocated`]).
+    pub(crate) fn xid_channel_allocated(&mut self, chid: u32) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).xid.channel_allocated(chid) };
+        }
+    }
+
     /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
     pub(crate) fn has_posted_events(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
