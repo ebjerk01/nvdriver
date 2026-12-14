@@ -475,8 +475,8 @@ Compute/encode-only dGPU (every connector is wired to the Intel iGPU, no MUX) pa
 cuSPARSE, cuSOLVER, NVRTC, VMM, IPC) and smoke pass, 10/10 reloads run a full booter-unload (#720 not reproduced),
 NVENC runs 12/12 concurrent sessions and H.264/HEVC/AV1 through ffmpeg, and GSP-RM `615.71.09` also runs CUDA.
 Rough edges: no `/dev/nvidiactl` without the udev rule and `nvdriver-devnodes.service`, the first power sample after
-load reads `590.01 W` and `power.limit` reads N/A, the stock Vulkan ICD fails with `ERROR_INCOMPATIBLE_DRIVER`, and
-CUDA fault kernels (`trap`, `brkpt`, misaligned load) hang on `master` (fixed by #1542). sm_89 needs PTX JIT; sm_70 cubins do not run.
+load reads `590.01 W` (stock does the same on AD107GLM, NVIDIA/open-gpu-kernel-modules#1237) and `power.limit` reads N/A, the stock Vulkan ICD fails with `ERROR_INCOMPATIBLE_DRIVER`, and
+CUDA fault kernels (`trap`, `brkpt`, misaligned load) hang on `master` (fixed by #1542). The parity suite's sm_70 cubin has no Ada code, so it needs a replacement such as PTX.
 
 ---
 
