@@ -190,7 +190,7 @@ Order base, PR, PR, base, with the module reloaded between legs. `cuMemAlloc` is
   - The remaining 0.94 MiB (`0xF0000`) is Turing-specific: 64 KiB instead of 128 KiB big-page PTEs (`0x3d000`), the priv access map (`0x80000`, size assumed), 64 KiB rounding (`0x3000`) and CPU-RM reserved memory (`0x30000`).
   - With those terms, a model of the 580.178.04 sources reproduces stock's `total_mem` to the byte on this card and on the RTX 2060 from #436.
   - The gap to nvdriver is then 172.25 − 48.5 = 123.75 MiB.
-- #1418 (open) changes the reserved heap to stock's layout.
+- #1418 (open) brings the GMCAPI 615 reserved heap to stock's layout (64 KiB big pages, the user register access map), which is the AD10x path. `[A]` On the 580 path that Turing uses there is no stock-heap model (`pma_total()` is 0), so it doesn't change this card.
 
 ### Minor findings (report only)
 - **Idle power is at stock level** `[O]`: after a 5-minute NVENC + CUDA soak, nvdriver drops to P8 within 10 s, reads 7.6–8.0 W for the first few minutes and then 7.4–7.6 W (memory clock 405 MHz), the same as a fresh boot and stock. Two earlier 10.6 W P8 readings right after the full suite did not reproduce.
