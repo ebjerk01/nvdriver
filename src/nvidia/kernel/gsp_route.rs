@@ -7779,6 +7779,8 @@ unsafe fn gpu_events(
                     }
                 }
             }
+            let server = &node.server;
+            g.log_gsp_xids(gpu, |client| server.client_pid(client));
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
                 let awaken_core = g.ev.take_awaken_core();

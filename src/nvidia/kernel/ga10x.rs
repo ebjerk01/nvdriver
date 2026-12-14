@@ -542,6 +542,40 @@ impl Ga10xGpu {
         }
     }
 
+    /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
+    /// pid and name of the process whose RM client allocated the channel when `client_pid` knows the client.
+    pub(crate) fn log_gsp_xids(&mut self, gpu: u32, client_pid: impl Fn(u32) -> Option<u32>) {
+        if self.gsp.is_null() {
+            return;
+        }
+        let gsp = unsafe { &mut *self.gsp };
+        while let Some(r) = gsp.xid.front() {
+            let pid = if r.has_channel {
+                self.objs
+                    .chid_client(r.chid)
+                    .and_then(&client_pid)
+                    .filter(|&pid| pid != 0)
+            } else {
+                None
+            };
+            let mut name = [0u8; 16];
+            let mut owner = None;
+            if let Some(pid) = pid {
+                let n = ga10x_gsp::pid_comm(pid, &mut name);
+                if n != 0 {
+                    owner = Some(nv_rs_core::gpu::gsp_xid::Owner {
+                        pid,
+                        name: &name[..n],
+                    });
+                }
+            }
+            if let Some(line) = gsp.xid.format_front(gpu, owner) {
+                ga10x_gsp::xid_line(line);
+            }
+            gsp.xid.pop();
+        }
+    }
+
     /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
     pub(crate) fn has_posted_events(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }

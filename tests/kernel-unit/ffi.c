@@ -70,6 +70,8 @@ bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
+void nv_rs_ga10x_xid(const uint8_t *, u32) {}
+u32 nv_rs_rmapi_pid_comm(u32, uint8_t *, u32) { return 0; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }

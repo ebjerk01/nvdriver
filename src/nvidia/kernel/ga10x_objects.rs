@@ -244,6 +244,14 @@ impl Objects {
             .map(|c| c.tsg)
     }
 
+    /// The RM client of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `RES_GET_CLIENT`).
+    pub(crate) fn chid_client(&self, chid: u32) -> Option<u32> {
+        self.chan
+            .iter()
+            .find(|c| c.handle != 0 && c.chid == chid)
+            .map(|c| c.client)
+    }
+
     pub(crate) fn chid_used(&self, i: usize) -> bool {
         i < CHIDS && self.chids[i / 64] >> (i % 64) & 1 != 0
     }

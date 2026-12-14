@@ -27,7 +27,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
-use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
+use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -65,6 +65,8 @@ unsafe extern "C" {
         text: *const u8,
         len: u32,
     );
+    fn nv_rs_ga10x_xid(line: *const u8, len: u32);
+    fn nv_rs_rmapi_pid_comm(pid: u32, out: *mut u8, len: u32) -> u32;
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -253,6 +255,17 @@ pub(crate) fn note(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u64
 
 pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
+}
+
+/// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]), rate-limited.
+pub(crate) fn xid_line(line: &[u8]) {
+    unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
+}
+
+/// The name (`comm`) of process `pid` (init PID namespace) into `out`: its length, 0 when the process is gone.
+pub(crate) fn pid_comm(pid: u32, out: &mut [u8]) -> usize {
+    let n = unsafe { nv_rs_rmapi_pid_comm(pid, out.as_mut_ptr(), out.len() as u32) };
+    (n as usize).min(out.len())
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -703,6 +716,8 @@ pub(crate) struct Ga10xGsp {
     posted_events: [PostedEvent; POSTED_EVENT_RING],
     posted_head: u16,
     posted_count: u16,
+    /// Xids from `EVENT_OS_ERROR_LOG` / `EVENT_RC_TRIGGERED`, printed by `Ga10xGpu::log_gsp_xids`.
+    pub(crate) xid: gsp_xid::XidQueue,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
@@ -2382,38 +2397,38 @@ impl Ga10xGsp {
             }
             function::EVENT_OS_ERROR_LOG => {
                 // rpc_os_error_log_v17_00: exceptType, prevXid, runlistId, chid, errString
-                if n >= 16 {
-                    self.last_os_error = fw::rd32(p, 0).unwrap_or(0);
-                    let text = &p[16..];
-                    let len = text
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(text.len())
-                        .min(256);
-                    unsafe {
-                        nv_rs_ga10x_text(
-                            self.pci,
-                            b"GSP-RM error log: Xid, runlist, chid\0".as_ptr(),
-                            self.last_os_error,
-                            fw::rd32(p, 8).unwrap_or(0),
-                            fw::rd32(p, 12).unwrap_or(0),
-                            text.as_ptr(),
-                            len as u32,
-                        )
-                    };
+                if let Some(e) = gsp_xid::OsErrorLog::parse(p) {
+                    self.last_os_error = e.xid;
+                    if self.xid.push_os_error_log(&e) {
+                        self.xids_later();
+                    } else {
+                        unsafe {
+                            nv_rs_ga10x_text(
+                                self.pci,
+                                b"GSP-RM error log: Xid, runlist, chid\0".as_ptr(),
+                                e.xid,
+                                e.runlist,
+                                e.chid,
+                                e.text.as_ptr(),
+                                e.text.len() as u32,
+                            )
+                        };
+                    }
                 }
             }
             function::EVENT_RC_TRIGGERED => {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
-                if n >= 0x2c {
-                    let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
+                if let Some(rc) = gsp_xid::RcTriggered::parse(p).filter(|_| n >= 0x2c) {
                     self.error(
                         b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
-                        r(0),
-                        r(4),
-                        r(16),
-                        r(32) << 32 | r(28),
+                        u64::from(rc.engine),
+                        u64::from(rc.chid),
+                        u64::from(rc.xid),
+                        rc.fault_va,
                     );
+                    if self.xid.push_rc_triggered(&rc) {
+                        self.xids_later();
+                    }
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {
@@ -2483,6 +2498,13 @@ impl Ga10xGsp {
             ),
         }
         Ok(())
+    }
+
+    /// A queued Xid is printed by the next event pass even when an RPC wait read it from MSGQ.
+    fn xids_later(&self) {
+        if self.running {
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
     }
 
     fn push_posted_event(&mut self, ev: PostedEvent) -> bool {

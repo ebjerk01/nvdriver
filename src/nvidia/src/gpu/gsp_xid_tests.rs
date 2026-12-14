@@ -1,0 +1,219 @@
+extern crate std;
+use super::*;
+use crate::le::set;
+use std::vec::Vec;
+
+/// TU117 (`0000:01:00.0`) as nvdriver's `nv_rs_pci_gpu_id` gives it.
+const GPU: u32 = 0x0000_0100;
+
+/// The MMU fault text stock 580.178.04 logged for the soak test's injected fault on TU117 `[O]`
+/// (runs/20261213-2033-stock-580.178.04-baseline).
+const STOCK_MMU_TEXT: &[u8] =
+    b"channel 0x0000000a, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_0 \
+faulted @ 0xde_adbe0000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_READ";
+
+const SOAK: Owner<'static> = Owner {
+    pid: 3730,
+    name: b"cuda-soak-fault",
+};
+
+/// `rpc_rc_triggered_v17_02` as nvdriver logged it for the same fault: engine 1 (GR0), ChID 8, Xid 0x1f, VA
+/// 0xde_adbe0000 (runs/20261213-1956-c27a1d48-stress-rust).
+fn rc_payload(xid: u32, chid: u32, gfid: u32) -> Vec<u8> {
+    let mut p = std::vec![0u8; 0x30];
+    set::u32(&mut p, 0x00, 1);
+    set::u32(&mut p, 0x04, chid);
+    set::u32(&mut p, 0x08, gfid);
+    set::u32(&mut p, 0x0c, 2);
+    set::u32(&mut p, 0x10, xid);
+    set::u32(&mut p, 0x1c, 0xadbe_0000);
+    set::u32(&mut p, 0x20, 0xde);
+    p
+}
+
+fn log_payload(xid: u32, prev: u32, chid: u32, text: &[u8]) -> Vec<u8> {
+    let mut p = std::vec![0u8; 0x10 + TEXT_BYTES];
+    set::u32(&mut p, 0x00, xid);
+    set::u32(&mut p, 0x04, prev);
+    set::u32(&mut p, 0x08, 1);
+    set::u32(&mut p, 0x0c, chid);
+    p[0x10..0x10 + text.len()].copy_from_slice(text);
+    p
+}
+
+fn lines(q: &mut XidQueue, owner: Option<Owner<'_>>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while q.front().is_some() {
+        out.push(q.format_front(GPU, owner).unwrap().to_vec());
+        q.pop();
+    }
+    out
+}
+
+#[test]
+fn rc_triggered_decodes_the_observed_tu117_mmu_fault() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    assert_eq!(
+        rc,
+        RcTriggered {
+            engine: 1,
+            chid: 8,
+            gfid: 0,
+            xid: 31,
+            fault_va: 0xde_adbe_0000,
+        }
+    );
+    // ends before mmuFaultAddrHi
+    assert_eq!(RcTriggered::parse(&rc_payload(31, 8, 0)[..0x23]), None);
+}
+
+#[test]
+fn os_error_log_text_stops_at_nul_and_errstring() {
+    let p = log_payload(31, 0, 0xa, STOCK_MMU_TEXT);
+    let e = OsErrorLog::parse(&p).unwrap();
+    assert_eq!((e.xid, e.prev_xid, e.runlist, e.chid), (31, 0, 1, 0xa));
+    assert_eq!(e.text, STOCK_MMU_TEXT);
+    // no NUL inside errString: the text is cut at 0x100 bytes, not read into what follows
+    let mut long = std::vec![b'x'; 0x10 + TEXT_BYTES + 8];
+    long[..0x10].fill(0);
+    assert_eq!(OsErrorLog::parse(&long).unwrap().text.len(), TEXT_BYTES);
+    assert_eq!(OsErrorLog::parse(&p[..0x0f]), None);
+    assert_eq!(OsErrorLog::parse(&p[..0x10]).unwrap().text, b"");
+}
+
+#[test]
+fn error_log_text_gives_the_stock_line() {
+    let mut q = XidQueue::new();
+    let p = log_payload(31, 0, 0xa, STOCK_MMU_TEXT);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    let mut want = b"NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, ".to_vec();
+    want.extend_from_slice(STOCK_MMU_TEXT);
+    assert_eq!(lines(&mut q, Some(SOAK)), [want]);
+
+    // no owner: `NVRM: Xid (PCI:%04x:%02x:%02x): %d, %s%s`
+    assert!(q.push_os_error_log(
+        &OsErrorLog::parse(&log_payload(
+            79,
+            0,
+            u32::MAX,
+            b"GPU has fallen off the bus."
+        ))
+        .unwrap()
+    ));
+    assert!(!q.front().unwrap().has_channel);
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.".to_vec()]
+    );
+}
+
+#[test]
+fn rc_triggered_alone_gives_the_honest_subset() {
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    assert!(q.front().unwrap().has_channel);
+    assert_eq!(
+        lines(&mut q, Some(SOAK)),
+        [b"NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
+    );
+    // other Xids carry no fault address; a VF's ChID is not ours to look up
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(43, 0x1ff, 3)).unwrap()));
+    assert!(!q.front().unwrap().has_channel);
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 43, channel 0x000001ff, engine 0x00000001".to_vec()]
+    );
+    // the fast-path ack is no Xid
+    assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(XID_FAST_PATH, 8, 0)).unwrap()));
+    assert!(q.front().is_none());
+}
+
+#[test]
+fn one_line_per_channel_error_in_either_event_order() {
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let mut want = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    want.extend_from_slice(STOCK_MMU_TEXT);
+
+    // error log first (GSP-RM logs before it notifies): the RC adds nothing
+    let mut q = XidQueue::new();
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [want.clone()]);
+    // the latch is spent: the next RC of that channel is a new error
+    assert!(q.push_rc_triggered(&rc));
+    q.pop();
+
+    // RC first, both in one drain: the text replaces the queued RC report
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_eq!(lines(&mut q, None), [want]);
+
+    // a different channel's RC still gets its line
+    let mut q = XidQueue::new();
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 9, 0)).unwrap()));
+    assert_eq!(lines(&mut q, None).len(), 2);
+}
+
+#[test]
+fn preemptive_removal_names_its_root_cause() {
+    let mut q = XidQueue::new();
+    let p = log_payload(45, 31, 9, b"Ch 00000009, engmask 00000101");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    let p = log_payload(45, 0, 9, b"Ch 00000009");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(
+        lines(&mut q, None),
+        [
+            b"NVRM: Xid (PCI:0000:01:00): 45, Ch 00000009, engmask 00000101 caused by previous Xid 31".to_vec(),
+            b"NVRM: Xid (PCI:0000:01:00): 45, Ch 00000009".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn full_ring_drops_and_counts() {
+    let mut q = XidQueue::new();
+    for chid in 0..RING as u32 {
+        assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, chid, 0)).unwrap()));
+    }
+    assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 99, 0)).unwrap()));
+    let p = log_payload(13, 0, 99, b"Graphics Exception");
+    assert!(!q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(q.dropped, 2);
+    // the queued RC of the same (Xid, ChID) is still replaced in a full ring
+    let p = log_payload(31, 0, 2, STOCK_MMU_TEXT);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(lines(&mut q, None).len(), RING);
+    q.pop();
+    assert!(q.format_front(GPU, None).is_none());
+}
+
+#[test]
+fn line_formatting_bounds() {
+    let mut r = XidReport::EMPTY;
+    r.xid = u32::MAX;
+    r.text_len = TEXT_BYTES as u16;
+    r.text = [b'y'; TEXT_BYTES];
+    let owner = Owner {
+        pid: u32::MAX,
+        name: b"123456789012345",
+    };
+    let mut out = [0u8; LINE_BYTES];
+    let n = format_line(&mut out, 0xffff_ffff, &r, Some(owner));
+    assert!(out[..n].starts_with(
+        b"NVRM: Xid (PCI:ffff:ff:ff): 4294967295, pid=4294967295, name=123456789012345, yyy"
+    ));
+    assert_eq!(n, 78 + TEXT_BYTES);
+    // a short buffer truncates instead of panicking
+    let mut small = [0u8; 20];
+    assert_eq!(format_line(&mut small, GPU, &r, Some(owner)), 20);
+    assert_eq!(&small, b"NVRM: Xid (PCI:0000:");
+    // domain and bus are zero-padded, `%u` of 0 is one digit
+    r.xid = 0;
+    r.text_len = 0;
+    let n = format_line(&mut out, 0x0001_0a03, &r, None);
+    assert_eq!(&out[..n], b"NVRM: Xid (PCI:0001:0a:03): 0, ");
+}

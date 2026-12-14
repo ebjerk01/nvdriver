@@ -504,6 +504,15 @@ static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 
     return rc;
 }
 
+/* The comm of process init_pid for the NVRM: Xid line (gsp_xid.rs); 0 when the process is gone. */
+u32 nv_rs_rmapi_pid_comm(u32 init_pid, u8 *out, u32 len);
+u32 nv_rs_rmapi_pid_comm(u32 init_pid, u8 *out, u32 len)
+{
+    if (!out || !len || nv_rs_pid_info(init_pid, NULL, NULL, NULL, NULL, out, len, NULL))
+        return 0;
+    return (u32)strnlen((const char *)out, len);
+}
+
 static void nv_rs_gpu_nice_reap_dead_locked(void)
 {
     u32 pids[64];

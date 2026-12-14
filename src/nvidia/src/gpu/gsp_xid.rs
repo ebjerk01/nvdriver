@@ -1,0 +1,343 @@
+//! The stock `NVRM: Xid` kernel log line for the Xids GSP-RM raises.
+//!
+//! 580.178.04 CPU-RM prints no Xid of its own for a channel error GSP-RM recovers `[A]` (open-gpu-kernel-modules
+//! 580.178.04, `kernel_gsp.c` / `kernel_rc.c` / `os_init.c`):
+//! - GSP-RM formats the message and sends it as `EVENT_OS_ERROR_LOG` ([`OsErrorLog`]). `_kgspRpcOsErrorLog` looks
+//!   up the channel (`runlistId`, `chid`) and passes the text to `nvErrorLog2_va` -> `krcReportXid_IMPL`, which
+//!   prints `NVRM: Xid (PCI:%04x:%02x:%02x): %d, pid=%s, name=%s, %s%s` with the pid and name of the process that
+//!   allocated the channel, or `NVRM: Xid (PCI:%04x:%02x:%02x): %d, %s%s` without a channel. The last `%s` is
+//!   ` caused by previous Xid %d` for a preemptive removal (Xid 45) with a root cause, else empty.
+//! - GSP-RM's firmware reads `RmLogonRC`, which stock CPU-RM sends with the rest of its `nv-reg.h` defaults in
+//!   `SET_REGISTRY` (`RmPackageRegistry`).
+//! - `EVENT_RC_TRIGGERED` ([`RcTriggered`], `_kgspRpcRCTriggered`) carries the Xid number (`exceptType`), the ChID
+//!   and the MMU fault address of every RC. When no error-log text came for that (Xid, ChID), the line is built from
+//!   it with the part of the stock text nvdriver knows: `channel 0x%08x, engine 0x%08x`, plus
+//!   `, fault @ 0x%x_%08x` for an MMU fault (Xid 31).
+//!
+//! Observed stock line on TU117 `[O]`: `NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, channel
+//! 0x0000000a, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_0 faulted @ 0xde_adbe0000. ...`
+
+use crate::le::{get, idx};
+
+/// `ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`.
+pub const XID_MMU_FAULT: u32 = 31;
+/// `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`: the only Xid printed with its root cause.
+pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
+/// `ROBUST_CHANNEL_FAST_PATH_ERROR`: GSP-RM asking for the notifier-write ack, not an error
+/// (`_kgspRpcRCTriggered` returns before any channel lookup).
+pub const XID_FAST_PATH: u32 = 141;
+/// `rpc_os_error_log_v17_00.errString` (`char[0x100]`).
+pub const TEXT_BYTES: usize = 0x100;
+/// Reports queued between two event drains.
+pub const RING: usize = 4;
+/// The longest line: the prefix with a 10-digit Xid, `pid=` with 10 digits, a 15-byte name, the 255-byte text and the
+/// root cause.
+pub const LINE_BYTES: usize = 384;
+
+/// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
+/// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RcTriggered {
+    pub engine: u32,
+    pub chid: u32,
+    pub gfid: u32,
+    pub xid: u32,
+    pub fault_va: u64,
+}
+
+impl RcTriggered {
+    /// `None` when the payload ends before `mmuFaultAddrHi`.
+    pub fn parse(p: &[u8]) -> Option<Self> {
+        Some(Self {
+            engine: get::u32(p, 0x00)?,
+            chid: get::u32(p, 0x04)?,
+            gfid: get::u32(p, 0x08)?,
+            xid: get::u32(p, 0x10)?,
+            fault_va: u64::from(get::u32(p, 0x20)?) << 32 | u64::from(get::u32(p, 0x1c)?),
+        })
+    }
+}
+
+/// `rpc_os_error_log_v17_00`: `exceptType` +0x00, `preemptiveRemovalPreviousXid` +0x04, `runlistId` +0x08,
+/// `chid` +0x0c, `errString[0x100]` +0x10 (NUL-terminated).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsErrorLog<'a> {
+    pub xid: u32,
+    pub prev_xid: u32,
+    pub runlist: u32,
+    pub chid: u32,
+    pub text: &'a [u8],
+}
+
+impl<'a> OsErrorLog<'a> {
+    /// `None` when the payload ends before `errString`; the text stops at its NUL or after 0x100 bytes.
+    pub fn parse(p: &'a [u8]) -> Option<Self> {
+        let tail = p.get(0x10..)?;
+        let tail = &tail[..tail.len().min(TEXT_BYTES)];
+        let len = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+        Some(Self {
+            xid: get::u32(p, 0x00)?,
+            prev_xid: get::u32(p, 0x04)?,
+            runlist: get::u32(p, 0x08)?,
+            chid: get::u32(p, 0x0c)?,
+            text: &tail[..len],
+        })
+    }
+}
+
+/// The process a channel's RM client was allocated by (`RmClient::ProcID` and its name).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner<'a> {
+    pub pid: u32,
+    pub name: &'a [u8],
+}
+
+/// One Xid waiting for its line. Valid all-zero.
+#[derive(Clone, Copy)]
+pub struct XidReport {
+    pub xid: u32,
+    pub prev_xid: u32,
+    pub chid: u32,
+    /// `chid` names a channel of this function whose owner can be looked up (a PF `EVENT_RC_TRIGGERED`, or an error
+    /// log with a ChID other than `INVALID_CHID`).
+    pub has_channel: bool,
+    /// Built from `EVENT_RC_TRIGGERED`: no GSP-RM text.
+    from_rc: bool,
+    engine: u32,
+    fault_va: u64,
+    text_len: u16,
+    text: [u8; TEXT_BYTES],
+}
+
+impl XidReport {
+    const EMPTY: Self = Self {
+        xid: 0,
+        prev_xid: 0,
+        chid: 0,
+        has_channel: false,
+        from_rc: false,
+        engine: 0,
+        fault_va: 0,
+        text_len: 0,
+        text: [0; TEXT_BYTES],
+    };
+}
+
+/// The Xids GSP-RM raised, from the event drain to the place that can name the channel's process. Valid all-zero, so
+/// it embeds directly in a zero-initialized owner.
+pub struct XidQueue {
+    ring: [XidReport; RING],
+    head: u8,
+    count: u8,
+    /// The (Xid, ChID) of the last error-log text: the `EVENT_RC_TRIGGERED` of the same channel error adds no line.
+    texted: bool,
+    texted_xid: u32,
+    texted_chid: u32,
+    /// Reports lost to a full ring.
+    pub dropped: u32,
+    line: [u8; LINE_BYTES],
+}
+
+impl Default for XidQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XidQueue {
+    /// An empty queue: the all-zero value.
+    pub const fn new() -> Self {
+        Self {
+            ring: [XidReport::EMPTY; RING],
+            head: 0,
+            count: 0,
+            texted: false,
+            texted_xid: 0,
+            texted_chid: 0,
+            dropped: 0,
+            line: [0; LINE_BYTES],
+        }
+    }
+
+    /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued is replaced by it.
+    /// `false` (and counted in `dropped`) when the ring is full.
+    pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
+        let Some(i) = self.queued_rc(e.xid, e.chid).or_else(|| self.alloc()) else {
+            return false;
+        };
+        let r = &mut self.ring[i];
+        r.xid = e.xid;
+        r.prev_xid = e.prev_xid;
+        r.chid = e.chid;
+        r.has_channel = e.chid != u32::MAX;
+        r.from_rc = false;
+        r.engine = 0;
+        r.fault_va = 0;
+        idx::copy(&mut r.text, e.text);
+        r.text_len = e.text.len().min(TEXT_BYTES) as u16;
+        self.texted = r.has_channel;
+        self.texted_xid = e.xid;
+        self.texted_chid = e.chid;
+        true
+    }
+
+    /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
+    /// fast-path ack. `false` when nothing was queued.
+    pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
+        let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
+        self.texted = false;
+        if texted || rc.xid == XID_FAST_PATH {
+            return false;
+        }
+        let Some(i) = self.alloc() else {
+            return false;
+        };
+        let r = &mut self.ring[i];
+        r.xid = rc.xid;
+        r.prev_xid = 0;
+        r.chid = rc.chid;
+        r.has_channel = rc.gfid == 0;
+        r.from_rc = true;
+        r.engine = rc.engine;
+        r.fault_va = rc.fault_va;
+        r.text_len = 0;
+        true
+    }
+
+    /// The oldest queued report.
+    pub fn front(&self) -> Option<&XidReport> {
+        (self.count != 0).then(|| &self.ring[usize::from(self.head)])
+    }
+
+    /// Drops the oldest queued report.
+    pub fn pop(&mut self) {
+        if self.count != 0 {
+            self.head = ((usize::from(self.head) + 1) % RING) as u8;
+            self.count -= 1;
+        }
+    }
+
+    /// The stock line of the oldest queued report (see [`format_line`]), in the queue's own buffer.
+    pub fn format_front(&mut self, gpu_id: u32, owner: Option<Owner<'_>>) -> Option<&[u8]> {
+        if self.count == 0 {
+            return None;
+        }
+        let n = format_line(
+            &mut self.line,
+            gpu_id,
+            &self.ring[usize::from(self.head)],
+            owner,
+        );
+        Some(&self.line[..n])
+    }
+
+    fn queued_rc(&self, xid: u32, chid: u32) -> Option<usize> {
+        (0..usize::from(self.count))
+            .map(|off| (usize::from(self.head) + off) % RING)
+            .find(|&i| {
+                let r = &self.ring[i];
+                r.from_rc && r.xid == xid && r.chid == chid
+            })
+    }
+
+    fn alloc(&mut self) -> Option<usize> {
+        if usize::from(self.count) == RING {
+            self.dropped = self.dropped.saturating_add(1);
+            return None;
+        }
+        let i = (usize::from(self.head) + usize::from(self.count)) % RING;
+        self.count += 1;
+        Some(i)
+    }
+}
+
+/// Writes `krcReportXid_IMPL`'s line for `r` (no trailing newline) into `out`, truncated to its length, and returns
+/// the length. `gpu_id` is nvdriver's `domain << 16 | bus << 8 | device`.
+pub fn format_line(out: &mut [u8], gpu_id: u32, r: &XidReport, owner: Option<Owner<'_>>) -> usize {
+    let mut w = Line { out, len: 0 };
+    w.put(b"NVRM: Xid (PCI:");
+    w.hex(u64::from(gpu_id >> 16), 4);
+    w.put(b":");
+    w.hex(u64::from(gpu_id >> 8 & 0xff), 2);
+    w.put(b":");
+    w.hex(u64::from(gpu_id & 0xff), 2);
+    w.put(b"): ");
+    w.dec(r.xid);
+    w.put(b", ");
+    if let Some(o) = owner {
+        w.put(b"pid=");
+        w.dec(o.pid);
+        w.put(b", name=");
+        w.put(o.name);
+        w.put(b", ");
+    }
+    if r.from_rc {
+        w.put(b"channel 0x");
+        w.hex(u64::from(r.chid), 8);
+        w.put(b", engine 0x");
+        w.hex(u64::from(r.engine), 8);
+        if r.xid == XID_MMU_FAULT && r.fault_va != 0 {
+            w.put(b", fault @ 0x");
+            w.hex(r.fault_va >> 32, 1);
+            w.put(b"_");
+            w.hex(r.fault_va & 0xffff_ffff, 8);
+        }
+    } else {
+        w.put(&r.text[..usize::from(r.text_len).min(TEXT_BYTES)]);
+    }
+    if r.xid == XID_PREEMPTIVE_REMOVAL && r.prev_xid != 0 {
+        w.put(b" caused by previous Xid ");
+        w.dec(r.prev_xid);
+    }
+    w.len
+}
+
+/// A byte line that stops at the end of its buffer.
+struct Line<'a> {
+    out: &'a mut [u8],
+    len: usize,
+}
+
+impl Line<'_> {
+    fn byte(&mut self, c: u8) {
+        if let Some(slot) = self.out.get_mut(self.len) {
+            *slot = c;
+            self.len += 1;
+        }
+    }
+
+    fn put(&mut self, s: &[u8]) {
+        for &c in s {
+            self.byte(c);
+        }
+    }
+
+    /// `%u`.
+    fn dec(&mut self, v: u32) {
+        let mut div = 1_000_000_000u32;
+        while div > 1 && v / div == 0 {
+            div /= 10;
+        }
+        while div != 0 {
+            self.byte(b'0' + (v / div % 10) as u8);
+            div /= 10;
+        }
+    }
+
+    /// `%0{width}x`.
+    fn hex(&mut self, v: u64, width: u32) {
+        let mut digits = 1u32;
+        while digits < 16 && v >> (4 * digits) != 0 {
+            digits += 1;
+        }
+        let mut i = digits.max(width.min(16));
+        while i != 0 {
+            i -= 1;
+            self.byte(b"0123456789abcdef"[(v >> (4 * i) & 0xf) as usize]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "gsp_xid_tests.rs"]
+mod tests;
