@@ -215,20 +215,69 @@ impl XidReport {
     }
 }
 
-/// The (Xid, ChID) of an RC report that printed before its error log came. Valid all-zero (none).
+/// The (Xid, ChID) of a report that printed before the other event of its error came. Valid all-zero (none).
 #[derive(Clone, Copy)]
-struct PrintedRc {
+struct Printed {
     xid: u32,
     chid: u32,
     live: bool,
 }
 
-impl PrintedRc {
+impl Printed {
     const NONE: Self = Self {
         xid: 0,
         chid: 0,
         live: false,
     };
+}
+
+/// Printed reports waiting for the other event of their error, oldest overwritten first: a print pass can run between
+/// the two events (the event drain stops after 64 messages and the pass follows it). One pass prints at most [`RING`]
+/// lines. Valid all-zero.
+struct PrintedRing {
+    slots: [Printed; RING],
+    next: u8,
+}
+
+impl PrintedRing {
+    const NONE: Self = Self {
+        slots: [Printed::NONE; RING],
+        next: 0,
+    };
+
+    fn remember(&mut self, xid: u32, chid: u32) {
+        let next = usize::from(self.next);
+        self.slots[next] = Printed {
+            xid,
+            chid,
+            live: true,
+        };
+        self.next = ((next + 1) % RING) as u8;
+    }
+
+    /// Takes the printed report of (`xid`, `chid`), so it holds back one event.
+    fn take(&mut self, xid: u32, chid: u32) -> bool {
+        let p = self
+            .slots
+            .iter_mut()
+            .find(|p| p.live && p.xid == xid && p.chid == chid);
+        match p {
+            Some(p) => {
+                p.live = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A new channel holds `chid`: its events are not the printed reports'.
+    fn channel_allocated(&mut self, chid: u32) {
+        for p in self.slots.iter_mut() {
+            if p.chid == chid {
+                p.live = false;
+            }
+        }
+    }
 }
 
 /// The Xids GSP-RM raised, from the event drain to the place that can name the channel's process. Valid all-zero, so
@@ -241,11 +290,12 @@ pub struct XidQueue {
     texted: bool,
     texted_xid: u32,
     texted_chid: u32,
-    /// RC reports that printed before their error log came, oldest overwritten first: a print pass can run between
-    /// the two events (the event drain stops after 64 messages and the pass follows it), and the log then adds no
-    /// second line for the error ([`Self::push_os_error_log`]). One pass prints at most [`RING`] lines.
-    rc_printed: [PrintedRc; RING],
-    rc_printed_next: u8,
+    /// RC reports that printed before their error log came: the log then adds no second line for the error
+    /// ([`Self::push_os_error_log`]).
+    rc_printed: PrintedRing,
+    /// Empty error-log reports that printed before their RC came: the RC then adds no second line for the error
+    /// ([`Self::push_rc_triggered`]).
+    log_printed: PrintedRing,
     /// Reports lost to a full ring: more than one rate-limit burst waited for a print pass.
     pub dropped: u32,
     /// [`Self::admit`]'s window: its start, the lines it printed and the lines it suppressed.
@@ -271,8 +321,8 @@ impl XidQueue {
             texted: false,
             texted_xid: 0,
             texted_chid: 0,
-            rc_printed: [PrintedRc::NONE; RING],
-            rc_printed_next: 0,
+            rc_printed: PrintedRing::NONE,
+            log_printed: PrintedRing::NONE,
             dropped: 0,
             limit_begin_ns: 0,
             limit_printed: 0,
@@ -287,7 +337,8 @@ impl XidQueue {
     /// An empty text (`errString` starting with its NUL) neither replaces that RC report, which takes only the log's
     /// previous Xid, nor holds back the RC still to come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
     /// `krcReportXid_IMPL` prints the Xid with an empty `%s`, and an RC of its pair that follows fills it in
-    /// ([`Self::push_rc_triggered`]), so either order gives one line.
+    /// ([`Self::push_rc_triggered`]), so either order gives one line. Once the empty report printed, that RC adds no
+    /// line.
     ///
     /// A report whose ChID went to a new channel since is not replaced or filled in: the event is the new channel's.
     ///
@@ -299,7 +350,7 @@ impl XidQueue {
     /// A log goes with the oldest RC report of its (Xid, ChID) whose log has not come: a printed one is older than
     /// any still queued, so a second RC of the same (Xid, ChID) queued before the first one's log keeps its own line.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> LogPush {
-        if self.take_printed_rc(e.xid, e.chid) {
+        if self.rc_printed.take(e.xid, e.chid) {
             return LogPush::RcPrinted;
         }
         let queued = self.queued(e.xid, e.chid, |r| r.from_rc && !r.logged);
@@ -338,10 +389,14 @@ impl XidQueue {
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
     /// fast-path ack. A queued error log of the same (Xid, ChID) with empty text takes the RC's details instead (it
     /// keeps its `preemptiveRemovalPreviousXid`). `false` when nothing was queued.
+    ///
+    /// When an empty error log of this (Xid, ChID) already printed its line without an RC, of the channel that holds
+    /// or last held the ChID, the RC is that error's and adds no line: the empty log's line is the one stock prints
+    /// for the error. It holds back one RC; the next RC still prints.
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
         let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
         self.texted = false;
-        if texted || rc.xid == XID_FAST_PATH {
+        if texted || rc.xid == XID_FAST_PATH || self.log_printed.take(rc.xid, rc.chid) {
             return false;
         }
         let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0);
@@ -396,11 +451,8 @@ impl XidQueue {
         if self.texted && self.texted_chid == chid {
             self.texted = false;
         }
-        for p in self.rc_printed.iter_mut() {
-            if p.chid == chid {
-                p.live = false;
-            }
-        }
+        self.rc_printed.channel_allocated(chid);
+        self.log_printed.channel_allocated(chid);
     }
 
     /// `___ratelimit` with the `printk` defaults, kept per GPU: whether a line at `now_ns` prints, and the number of
@@ -431,18 +483,17 @@ impl XidQueue {
     }
 
     /// Drops the oldest queued report. A printed RC report whose error log has not come is remembered for that log
-    /// (see [`Self::push_os_error_log`]).
+    /// (see [`Self::push_os_error_log`]), and a printed empty error-log report no RC filled in for that RC (see
+    /// [`Self::push_rc_triggered`]).
     pub fn pop(&mut self) {
         if self.count != 0 {
             let r = &self.ring[usize::from(self.head)];
-            if r.printed && r.from_rc && !r.logged && !r.reused {
-                let next = usize::from(self.rc_printed_next);
-                self.rc_printed[next] = PrintedRc {
-                    xid: r.xid,
-                    chid: r.chid,
-                    live: true,
-                };
-                self.rc_printed_next = ((next + 1) % RING) as u8;
+            if r.printed && !r.reused {
+                if r.from_rc && !r.logged {
+                    self.rc_printed.remember(r.xid, r.chid);
+                } else if !r.from_rc && r.text_len == 0 && r.has_channel {
+                    self.log_printed.remember(r.xid, r.chid);
+                }
             }
             self.head = ((usize::from(self.head) + 1) % RING) as u8;
             self.count -= 1;
@@ -473,21 +524,6 @@ impl XidQueue {
                 let r = &self.ring[i];
                 r.xid == xid && r.chid == chid && !r.reused && kind(r)
             })
-    }
-
-    /// Takes the printed RC report of (`xid`, `chid`) still waiting for its error log ([`Self::rc_printed`]).
-    fn take_printed_rc(&mut self, xid: u32, chid: u32) -> bool {
-        let p = self
-            .rc_printed
-            .iter_mut()
-            .find(|p| p.live && p.xid == xid && p.chid == chid);
-        match p {
-            Some(p) => {
-                p.live = false;
-                true
-            }
-            None => false,
-        }
     }
 
     fn alloc(&mut self) -> Option<usize> {

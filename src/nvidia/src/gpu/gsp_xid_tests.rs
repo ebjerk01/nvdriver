@@ -238,6 +238,9 @@ fn empty_error_log_without_rc_still_names_the_xid() {
             b"NVRM: Xid (PCI:0000:01:00): 45,  caused by previous Xid 31".to_vec(),
         ]
     );
+    // the RC of the empty log, after its line printed, adds none
+    assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(45, 9, 0)).unwrap()));
+    assert!(q.front().is_none());
     // the RC that fills in an empty report keeps its root cause
     assert_ne!(
         q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
@@ -710,6 +713,60 @@ fn error_log_goes_with_the_oldest_rc_of_its_xid_and_chid() {
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(q.push_os_error_log(&log), LogPush::Queued);
     assert_eq!(lines(&mut q, None), [&fallback[..], &text[..]]);
+}
+
+#[test]
+fn rc_after_its_empty_error_log_printed_adds_no_second_line() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let empty = OsErrorLog::parse(&empty).unwrap();
+    let bare = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    let fallback =
+        b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec();
+
+    // A print pass ran between the empty log and its RC: the log's line is the error's line and its RC adds none
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert_eq!(lines(&mut q, None), [&bare[..]]);
+    assert!(!q.push_rc_triggered(&rc));
+    assert!(q.front().is_none());
+    // the RC took it: the next RC is a new error and prints
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+
+    // one printed log holds back one RC: a second RC of the same (Xid, ChID) is a new error and prints
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert_eq!(lines(&mut q, None), [&bare[..]]);
+    assert!(!q.push_rc_triggered(&rc));
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+
+    // a standalone empty log still prints its line, and an RC of another ChID still prints its own
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert_eq!(lines(&mut q, None), [&bare[..]]);
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 9, 0)).unwrap()));
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000009, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
+    );
+
+    // once ChID 8 goes to a new channel, an RC of it is the new channel's error and prints
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert_eq!(lines(&mut q, None), [&bare[..]]);
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+
+    // an empty log the rate limit suppressed printed nothing: its RC gives the error's line
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    q.pop();
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
 }
 
 /// The oldest report's line, owned as `log_xids` owns it: by the process `chid_process` gives for a live channel.
