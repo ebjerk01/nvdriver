@@ -7755,9 +7755,13 @@ unsafe fn gpu_events(
                 }
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
-                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx =
-                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
+                    // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same
+                    // (hClient, hEvent) can name another owner's event on another GPU: a client whose free
+                    // this GSP-RM refused keeps its firmware events (and their posts) after `close` forgets
+                    // it, and its handles are free for reuse.
+                    let on_gpu = e.gpu_id == gpu && e.client == pe.client;
+                    let exact = on_gpu && pe.event != 0 && e.handle == pe.event;
+                    let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
@@ -10102,6 +10106,67 @@ mod tests {
         assert_eq!(after_event_free, [(other, event), (client, event2)]);
         // the freed client's posts go
         assert_eq!(after_client_free, [(other, event)]);
+    }
+
+    #[test]
+    fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        unsafe extern "C" {
+            fn nv_rs_test_fast_nonstall_clear_posts();
+            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+        }
+        let gpu = 0x0007_000au32;
+        let other_gpu = 0x0007_000bu32;
+        let client = 0xc1e0_000au32;
+        let stale = 0x0079_000au32;
+        let live = 0x0079_000bu32;
+        let (file_other, file_ours) = (0x7779u64, 0x777au64);
+        let mut node = Node::new();
+        // `(client, stale)` is another owner's event on `other_gpu` (the handles of a client whose free
+        // `gpu`'s GSP-RM refused, reused there); `(client, live)` is an event on `gpu`
+        let registered = [(1, file_other, stale, other_gpu), (2, file_ours, live, gpu)];
+        for (serial, file, handle, gpu_id) in registered {
+            let fd = serial as u32;
+            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
+                client,
+                fd,
+                file,
+                serial,
+            });
+            *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0x2080_000a,
+                notify_index: 0,
+                record: serial,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: false,
+                gpu_id,
+            });
+        }
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            // by handle, then by notifier index (hEvent 0)
+            for e in [stale, live, 0] {
+                gsp.test_post_event(client, e);
+            }
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                unsafe { gpu_events((&raw mut node).cast(), gpu, 0, &mut remaining) };
+                assert!(!ga10x::get(gpu).unwrap().has_posted_events());
+            });
+        });
+        let posted = unsafe {
+            [
+                nv_rs_test_fast_nonstall_posted_count(file_other),
+                nv_rs_test_fast_nonstall_posted_count(file_ours),
+            ]
+        };
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
+        assert_eq!(posted, [0, 2]);
     }
 
     #[test]
