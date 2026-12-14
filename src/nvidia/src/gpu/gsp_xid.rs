@@ -189,13 +189,15 @@ impl XidQueue {
     /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued is replaced by it.
     /// `false` (and counted in `dropped`) when the ring is full.
     ///
-    /// An empty text (`errString` starting with its NUL) neither replaces that RC report nor holds back the RC still to
-    /// come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
+    /// An empty text (`errString` starting with its NUL) neither replaces that RC report, which takes only the log's
+    /// previous Xid, nor holds back the RC still to come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
     /// `krcReportXid_IMPL` prints the Xid with an empty `%s`, and an RC of its pair that follows fills it in
     /// ([`Self::push_rc_triggered`]), so either order gives one line.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
         let queued = self.queued(e.xid, e.chid, |r| r.from_rc);
-        if queued.is_some() && e.text.is_empty() {
+        if let Some(i) = queued.filter(|_| e.text.is_empty()) {
+            // The RC report keeps its details and client; the log adds its `preemptiveRemovalPreviousXid`.
+            self.ring[i].prev_xid = e.prev_xid;
             return true;
         }
         let Some(i) = queued.or_else(|| self.alloc()) else {

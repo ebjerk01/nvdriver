@@ -202,6 +202,13 @@ fn empty_error_log_without_rc_still_names_the_xid() {
         lines(&mut q, None),
         [b"NVRM: Xid (PCI:0000:01:00): 45, channel 0x00000009, engine 0x00000001 caused by previous Xid 31".to_vec()]
     );
+    // RC first: the empty log that follows adds its root cause to the RC report
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(45, 9, 0)).unwrap()));
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 45, channel 0x00000009, engine 0x00000001 caused by previous Xid 31".to_vec()]
+    );
 }
 
 #[test]
