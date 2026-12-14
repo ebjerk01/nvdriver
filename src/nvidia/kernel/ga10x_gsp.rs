@@ -5494,6 +5494,17 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 }
 
 #[cfg(test)]
+impl Ga10xGsp {
+    /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
+    pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
+        let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
+        let mut b = std::vec![0u8; off + len];
+        self.shm_read(self.queues.cmdq_entry(page), &mut b).unwrap();
+        b.split_off(off)
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();

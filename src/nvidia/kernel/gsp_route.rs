@@ -5573,6 +5573,13 @@ fn post_alloc(
                 }
                 wr(p, 0x10, 0);
                 wr(p, 0x14, 0);
+                // As NVIDIA's GSP client does (`NV_RM_RPC_ALLOC_EVENT` on FW clients, 580.196.07
+                // through 621.73.04): with `NV01_EVENT_CLIENT_RM` GSP-RM posts the event back to the
+                // client RM as `EVENT_POST_EVENT` (hClient, hEvent; `_kgspRpcPostEvent`), which the
+                // posted-event path delivers. Without it the compute object's SM-exception notifiers
+                // never reach libcuda, and a CUDA trap, breakpoint or misaligned-address fault leaves
+                // it waiting forever.
+                wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
             }
             let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
@@ -9970,6 +9977,54 @@ mod tests {
         assert_eq!(rec_res, Err(ST_NO_MEMORY));
         assert_eq!(retry_st, Ok(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0));
         assert_eq!(chan_records, 1);
+    }
+
+    #[test]
+    fn post_alloc_forwards_events_to_gsp_rm_as_client_rm() {
+        use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::event::FLAG_CLIENT_RM;
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let compute = 0xc5c0_0007u32;
+        let event = 0x0079_0007u32;
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: compute,
+            class: 0xc5c0,
+            ..EMPTY
+        }));
+        // NV0005_ALLOC_PARAMETERS: hParentClient, hSrcResource, hClass, notifyIndex, data (OS event pointer).
+        // TURING_COMPUTE_A notifier 1 is one of the SM-exception events libcuda waits on after a trap.
+        let mut params = [0u8; 0x18];
+        wr(&mut params, 0x08, 0x79);
+        wr(&mut params, 0x0c, 1);
+        wr(&mut params, 0x10, 0xdead_beef);
+        let reply = [0u8; H];
+        let mut node = Node::new();
+        let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_ALLOC, &reply)],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    post_alloc(&mut node, client, compute, event, 0x79, &mut params, 1)
+                });
+                (st, gsp.test_cmdq_payload(0, H + 0x18))
+            },
+        );
+        drop_client(gpu, client);
+        assert_eq!(st, Some(0));
+        // GSP_RM_ALLOC (client, parent, object, class), then the event's parameters
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 12)],
+            [client, compute, event, 0x79]
+        );
+        // hSrcResource filled in, the OS-event pointer stays kernel-side, and GSP-RM is asked to post the event
+        // back to the client RM (`EVENT_POST_EVENT`) as NVIDIA's GSP client does
+        assert_eq!(rd(&sent, H + 4), compute);
+        assert_eq!(rd(&sent, H + 0x10), 0);
+        assert_eq!(rd(&sent, H + 0x0c), FLAG_CLIENT_RM | 1);
     }
 
     #[test]
