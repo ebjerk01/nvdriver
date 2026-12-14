@@ -1,0 +1,155 @@
+"""Offline tests for tools/hda_audio_probe.py: synthetic sysfs/procfs trees, no device access.
+
+The codec and ELD text follows the format of Linux's /proc/asound files; the pin block is
+trimmed from a GP102 HDMI/DP codec (0x10de0082) with one sink connected under a display driver.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import hda_audio_probe as hp
+
+CODEC = """Codec: Nvidia GPU 82 HDMI/DP
+Address: 0
+AFG Function Id: 0x1 (unsol 0)
+Vendor Id: 0x10de0082
+Subsystem Id: 0x14623602
+Revision Id: 0x100100
+No Modem Function Group found
+Node 0x04 [Pin Complex] wcaps 0x407381: 8-Channels Digital CP
+  Pincap 0x09000094: OUT Detect HBR HDMI DP
+  Pin Default 0x185600f0: [Jack] Digital Out at Int HDMI
+    Conn = Digital, Color = Unknown
+    DefAssociation = 0xf, Sequence = 0x0
+  Pin-ctls: 0x00:
+  Unsolicited: tag=04, enabled=1
+  Devices: 4
+    *Dev 00: PD = 0, ELDV = 0, IA = 0, Connections [ 0x0a* 0x0b 0x0c 0x0d ]
+     Dev 01: PD = 0, ELDV = 0, IA = 0, Connections [ 0x0a* 0x0b 0x0c 0x0d ]
+  Connection: 4
+     0x0a* 0x0b 0x0c 0x0d
+Node 0x05 [Pin Complex] wcaps 0x407381: 8-Channels Digital CP
+  Pincap 0x09000094: OUT Detect HBR HDMI DP
+  Pin Default 0x185600f0: [Jack] Digital Out at Int HDMI
+    Conn = Digital, Color = Unknown
+    DefAssociation = 0xf, Sequence = 0x0
+  Pin-ctls: 0x40: OUT
+  Unsolicited: tag=05, enabled=1
+  Devices: 4
+    *Dev 00: PD = 1, ELDV = 1, IA = 0, Connections [ 0x0a* 0x0b 0x0c 0x0d ]
+     Dev 01: PD = 0, ELDV = 0, IA = 0, Connections [ 0x0a* 0x0b 0x0c 0x0d ]
+  Connection: 4
+     0x0a* 0x0b 0x0c 0x0d
+Node 0x08 [Pin Complex] wcaps 0x407381: 8-Channels Digital CP
+  Pincap 0x09000094: OUT Detect HBR HDMI DP
+  Pin Default 0x585600f0: [N/A] Digital Out at Int HDMI
+  Pin-ctls: 0x00:
+  Unsolicited: tag=00, enabled=0
+Node 0x0a [Audio Output] wcaps 0x62b1: 8-Channels Digital Stripe
+  Converter: stream=0, channel=0
+"""
+
+ELD_VALID = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tTest Sink\nconnection_type\t\tHDMI\n" \
+    "eld_version\t\t[0x2] CEA-861D or below\nsad_count\t\t9\n"
+ELD_EMPTY = "monitor_present\t\t0\neld_valid\t\t0\n"
+
+
+def tree(root, driver="snd_hda_intel", card=1, with_fn1=True):
+    sysr, procr = Path(root, "sys"), Path(root, "proc")
+    if with_fn1:
+        dev = sysr / "bus/pci/devices/0000:01:00.1"
+        (dev / "sound" / f"card{card}").mkdir(parents=True)
+        (dev / "vendor").write_text("0x10de\n")
+        (dev / "device").write_text("0x10ef\n")
+        drvdir = sysr / "bus/pci/drivers" / driver
+        drvdir.mkdir(parents=True)
+        os.symlink(drvdir, dev / "driver")
+        asound = procr / "asound" / f"card{card}"
+        asound.mkdir(parents=True)
+        (asound / "codec#0").write_text(CODEC)
+        (asound / "eld#0.0").write_text(ELD_EMPTY)
+        (asound / "eld#0.4").write_text(ELD_VALID)
+        for d in (3, 7):
+            (asound / f"pcm{d}p").mkdir()
+        (asound / "pcm2c").mkdir()
+    else:
+        (sysr / "bus/pci/devices").mkdir(parents=True)
+    return str(sysr), str(procr)
+
+
+class ParseTests(unittest.TestCase):
+    def test_codec_identity_and_pins(self):
+        c = hp.parse_codec(CODEC)
+        self.assertEqual(c["name"], "Nvidia GPU 82 HDMI/DP")
+        self.assertEqual(c["vendor_id"], 0x10de0082)
+        self.assertEqual(c["subsystem_id"], 0x14623602)
+        self.assertEqual([p["nid"] for p in c["pins"]], [0x04, 0x05, 0x08])
+        live = c["pins"][1]
+        self.assertEqual(live["connectivity"], "Jack")
+        self.assertEqual(live["pin_ctls"], 0x40)
+        self.assertTrue(live["unsol_enabled"])
+        self.assertEqual(live["devices"][0], {"dev": 0, "pd": 1, "eldv": 1, "ia": 0})
+        self.assertEqual(c["pins"][2]["connectivity"], "N/A")
+        self.assertEqual(c["pins"][2]["devices"], [])
+
+    def test_audio_output_node_is_not_a_pin(self):
+        c = hp.parse_codec(CODEC)
+        self.assertNotIn(0x0a, [p["nid"] for p in c["pins"]])
+
+    def test_eld(self):
+        self.assertEqual(hp.parse_eld(ELD_VALID), {"monitor_present": 1, "eld_valid": 1, "monitor_name": "Test Sink",
+                                                   "connection_type": "HDMI", "sad_count": 9})
+        e = hp.parse_eld(ELD_EMPTY)
+        self.assertEqual((e["monitor_present"], e["eld_valid"], e["sad_count"]), (0, 0, None))
+
+    def test_bad_bdf(self):
+        with self.assertRaises(ValueError):
+            hp.audio_bdf("01:00.0")
+        self.assertEqual(hp.audio_bdf("0000:01:00.0"), "0000:01:00.1")
+
+
+class ProbeTests(unittest.TestCase):
+    def test_probe_and_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            r = hp.probe("0000:01:00.0", s, p)
+        self.assertTrue(r["present"])
+        self.assertEqual((r["driver"], r["card"], r["pcm"]), ("snd_hda_intel", 1, [3, 7]))
+        self.assertEqual(r["elds"]["0.4"]["eld_valid"], 1)
+        self.assertEqual(hp.summary(r), "0000:01:00.1 driver=snd_hda_intel card=1 codec=0x10de0082 pins=3 "
+                                        "presence=1 eld_valid=1/2 pcm=[3 7]")
+
+    def test_pcm_test_uses_runner_per_playback_device(self):
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if cmd[3] == "hw:1,7" else 0, "", "busy")
+
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=runner)
+        self.assertEqual([c[3] for c in calls], ["hw:1,3", "hw:1,7"])
+        self.assertEqual(r["pcm_test"]["7"], {"rc": 1, "stderr": "busy"})
+        self.assertTrue(hp.summary(r).endswith("pcm=[3:rc0 7:rc1]"))
+
+    def test_unbound_function_has_no_card(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            os.unlink(Path(s, "bus/pci/devices/0000:01:00.1/driver"))
+            os.rmdir(Path(s, "bus/pci/devices/0000:01:00.1/sound/card1"))
+            r = hp.probe("0000:01:00.0", s, p)
+        self.assertEqual((r["driver"], r["card"], r["codecs"]), (None, None, []))
+
+    def test_missing_function_exits_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d, with_fn1=False)
+            self.assertEqual(hp.main(["--bdf", "0000:01:00.0", "--summary", "--sys-root", s, "--proc-root", p]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
