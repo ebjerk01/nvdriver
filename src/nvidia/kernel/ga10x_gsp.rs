@@ -20,6 +20,7 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
+use crate::kernel_vec::AutoKernelVec;
 use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
@@ -703,6 +704,10 @@ pub(crate) struct Ga10xGsp {
     posted_events: [PostedEvent; POSTED_EVENT_RING],
     posted_head: u16,
     posted_count: u16,
+    /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
+    /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
+    posted_spill: AutoKernelVec<PostedEvent>,
+    posted_spill_head: usize,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
@@ -2445,11 +2450,11 @@ impl Ga10xGsp {
                     };
                     if !self.push_posted_event(ev) {
                         self.error(
-                            b"msgq: posted_events FIFO full (client, event, notify_index, count)\0",
+                            b"msgq: posted_events FIFO full and its overflow not grown: post lost (client, event, notify_index, overflow)\0",
                             u64::from(ev.client),
                             u64::from(ev.event),
                             u64::from(ev.notify_index),
-                            u64::from(self.posted_count),
+                            (self.posted_spill.0.len() - self.posted_spill_head) as u64,
                         );
                     }
                     unsafe { nv_rs_rmapi_engine_events_later() };
@@ -2485,19 +2490,20 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Queues `ev` behind every queued record. `false` only when the ring is full, no queued record is identical
+    /// and the overflow could not grow: the post is lost.
     fn push_posted_event(&mut self, ev: PostedEvent) -> bool {
-        let cap = POSTED_EVENT_RING;
-        if (self.posted_count as usize) < cap {
-            let tail = (usize::from(self.posted_head) + usize::from(self.posted_count)) % cap;
-            self.posted_events[tail] = ev;
-            self.posted_count += 1;
+        if self.push_posted_ring(ev) {
             return true;
         }
-        // Full (can only happen while an RPC `wait()` must keep reading MSGQ to reach its reply):
-        // never overwrite a distinct completion; coalesce only with an identical pending entry.
-        for off in 0..usize::from(self.posted_count) {
-            let idx = (usize::from(self.posted_head) + off) % cap;
-            let cur = &mut self.posted_events[idx];
+        // Full (can only happen while an RPC `wait()` must keep reading MSGQ to reach its reply). The read pointer
+        // has already moved past this record, and stock handles each post as it reads it (`_kgspRpcDrainEvents`),
+        // so a distinct one is never dropped: an identical queued record absorbs it, else it goes to the overflow.
+        let (wrapped, from_head) = self
+            .posted_events
+            .split_at_mut(usize::from(self.posted_head));
+        let spilled = &mut self.posted_spill.0.as_mut_slice()[self.posted_spill_head..];
+        for cur in from_head.iter_mut().chain(wrapped).chain(spilled) {
             if cur.client == ev.client
                 && cur.event == ev.event
                 && cur.notify_index == ev.notify_index
@@ -2511,7 +2517,31 @@ impl Ga10xGsp {
                 return true;
             }
         }
-        false
+        self.posted_spill.0.push(ev).is_some()
+    }
+
+    /// Appends `ev` at the ring's tail; `false` when the ring is full.
+    fn push_posted_ring(&mut self, ev: PostedEvent) -> bool {
+        let cap = POSTED_EVENT_RING;
+        if usize::from(self.posted_count) >= cap {
+            return false;
+        }
+        let tail = (usize::from(self.posted_head) + usize::from(self.posted_count)) % cap;
+        self.posted_events[tail] = ev;
+        self.posted_count += 1;
+        true
+    }
+
+    /// Takes the oldest overflow record, if any.
+    fn pop_spilled(&mut self) -> Option<PostedEvent> {
+        let ev = *self.posted_spill.0.as_slice().get(self.posted_spill_head)?;
+        self.posted_spill_head += 1;
+        if self.posted_spill_head == self.posted_spill.0.len() {
+            // all taken: the allocation stays for the next burst
+            self.posted_spill.0.clear_len();
+            self.posted_spill_head = 0;
+        }
+        Some(ev)
     }
 
     /// True if any decoded `EVENT_POST_EVENT` records are queued in `posted_events`.
@@ -2540,6 +2570,10 @@ impl Ga10xGsp {
         let ev = self.posted_events[usize::from(self.posted_head)];
         self.posted_head = ((usize::from(self.posted_head) + 1) % cap) as u16;
         self.posted_count -= 1;
+        // the oldest overflow record takes the freed slot, so the ring stays ahead of the overflow
+        if let Some(next) = self.pop_spilled() {
+            self.push_posted_ring(next);
+        }
         if self.has_pending_msgq() && (self.posted_count as usize) < cap {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
@@ -2555,17 +2589,34 @@ impl Ga10xGsp {
         let cap = POSTED_EVENT_RING;
         let head = usize::from(self.posted_head);
         let count = usize::from(self.posted_count);
+        let purged = |ev: &PostedEvent| ev.client == client && event.is_none_or(|h| ev.event == h);
         let mut kept = 0usize;
         for off in 0..count {
             let ev = self.posted_events[(head + off) % cap];
-            if ev.client == client && event.is_none_or(|h| ev.event == h) {
+            if purged(&ev) {
                 continue;
             }
             self.posted_events[(head + kept) % cap] = ev;
             kept += 1;
         }
         self.posted_count = kept as u16;
-        count - kept
+        // the overflow likewise (and without the records already taken), then it tops the ring up in order
+        let taken = self.posted_spill_head;
+        let spilled = self.posted_spill.0.len() - taken;
+        let mut idx = 0usize;
+        self.posted_spill.0.retain(|ev| {
+            idx += 1;
+            idx > taken && !purged(ev)
+        });
+        self.posted_spill_head = 0;
+        let dropped = count - kept + spilled - self.posted_spill.0.len();
+        while usize::from(self.posted_count) < cap {
+            let Some(ev) = self.pop_spilled() else {
+                break;
+            };
+            self.push_posted_ring(ev);
+        }
+        dropped
     }
 
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
@@ -5425,7 +5476,8 @@ pub(crate) fn gmc_active() -> bool {
 
 /// The zeroed state [`boot`] runs on, or `None` when the allocation fails (nothing touched).
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
-    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
+    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context, an
+    // empty `AutoKernelVec`).
     unsafe { Heap::<Ga10xGsp>::zeroed() }
 }
 
@@ -5557,6 +5609,88 @@ fn purge_posted_events_keeps_the_order_of_other_records_across_the_wrap() {
     }
     assert_eq!(left, [(2, 0xa), (1, 0xb)]);
     assert!(!gsp.has_posted_events());
+}
+
+/// An `EVENT_POST_EVENT` payload (`rpc_post_event_v17_00`, no event data) for `(client, event)`.
+#[cfg(test)]
+fn test_post_event_payload(client: u32, event: u32) -> [u8; 0x1d] {
+    let mut p = [0u8; 0x1d];
+    fw::wr32(&mut p, 0x00, client).unwrap();
+    fw::wr32(&mut p, 0x04, event).unwrap();
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_keeps_distinct_posts_read_while_the_posted_ring_is_full() {
+    let first = test_post_event_payload(2, 0x100);
+    let second = test_post_event_payload(2, 0x101);
+    // GSP-RM posts two events, then answers the request sent with sequence 2
+    let replies: [(u32, &[u8]); 3] = [
+        (function::EVENT_POST_EVENT, &first),
+        (function::EVENT_POST_EVENT, &second),
+        (function::GSP_RM_CONTROL, &[]),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        // 255 records queued across the ring's end: the first post fills the ring, the second finds it full
+        gsp.posted_head = (POSTED_EVENT_RING - 2) as u16;
+        for event in 0..(POSTED_EVENT_RING - 1) as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        assert_eq!(
+            gsp.wait(function::GSP_RM_CONTROL, 2, &mut rx, 1000),
+            Ok((0, 0))
+        );
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 1);
+        let mut got = std::vec::Vec::new();
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..(POSTED_EVENT_RING - 1) as u32)
+            .map(|e| (1, e))
+            .collect();
+        want.extend([(2, 0x100), (2, 0x101)]);
+        assert_eq!(got, want);
+        assert!(!gsp.has_posted_events());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn posted_overflow_refills_the_ring_in_order_through_takes_and_purges() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.posted_head = 5;
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+    // the ring is full: the distinct posts go to the overflow, the one identical to a queued record is absorbed
+    for (client, event) in [(2, 0xa), (3, 0xa), (2, 0xb), (1, 7)] {
+        gsp.test_post_event(client, event);
+    }
+    assert_eq!(gsp.posted_spill.0.len(), 3);
+    // a take moves the oldest overflow record into the ring
+    assert_eq!(
+        gsp.take_posted_event().map(|ev| (ev.client, ev.event)),
+        Some((1, 0))
+    );
+    assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+    // a purge drops from the ring and the overflow, then tops the ring up
+    assert_eq!(gsp.purge_posted_events(1, Some(7)), 1);
+    assert_eq!(gsp.purge_posted_events(2, None), 2);
+    let mut left = std::vec::Vec::new();
+    while let Some(ev) = gsp.take_posted_event() {
+        left.push((ev.client, ev.event));
+    }
+    let mut want: std::vec::Vec<_> = (1..POSTED_EVENT_RING as u32)
+        .filter(|&e| e != 7)
+        .map(|e| (1, e))
+        .collect();
+    want.push((3, 0xa));
+    assert_eq!(left, want);
+    assert_eq!(gsp.posted_spill.0.len(), 0);
 }
 
 #[cfg(test)]
