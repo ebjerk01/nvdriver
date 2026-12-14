@@ -158,6 +158,53 @@ fn one_line_per_channel_error_in_either_event_order() {
 }
 
 #[test]
+fn empty_error_log_keeps_the_rc_fallback_in_either_event_order() {
+    let empty = log_payload(31, 0, 8, b"");
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000";
+    assert_eq!(OsErrorLog::parse(&empty).unwrap().text, b"");
+
+    // error log first: the RC is not held back, it fills in the empty report
+    let mut q = XidQueue::new();
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [fallback.to_vec()]);
+
+    // RC first: the empty text does not replace the RC report
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_eq!(lines(&mut q, None), [fallback.to_vec()]);
+}
+
+#[test]
+fn empty_error_log_without_rc_still_names_the_xid() {
+    let mut q = XidQueue::new();
+    let text = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()));
+    let empty = log_payload(45, 31, 9, b"");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    // the empty log left the text's latch armed: its RC adds no line
+    assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    let mut want = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    want.extend_from_slice(STOCK_MMU_TEXT);
+    assert_eq!(
+        lines(&mut q, None),
+        [
+            want,
+            b"NVRM: Xid (PCI:0000:01:00): 45,  caused by previous Xid 31".to_vec(),
+        ]
+    );
+    // the RC that fills in an empty report keeps its root cause
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(45, 9, 0)).unwrap()));
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 45, channel 0x00000009, engine 0x00000001 caused by previous Xid 31".to_vec()]
+    );
+}
+
+#[test]
 fn preemptive_removal_names_its_root_cause() {
     let mut q = XidQueue::new();
     let p = log_payload(45, 31, 9, b"Ch 00000009, engmask 00000101");

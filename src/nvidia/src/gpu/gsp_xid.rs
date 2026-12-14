@@ -188,8 +188,16 @@ impl XidQueue {
 
     /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued is replaced by it.
     /// `false` (and counted in `dropped`) when the ring is full.
+    ///
+    /// An empty text (`errString` starting with its NUL) neither replaces that RC report nor holds back the RC still to
+    /// come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
+    /// `krcReportXid_IMPL` prints the Xid with an empty `%s`, and an RC of its pair that follows fills it in
+    /// ([`Self::push_rc_triggered`]), so either order gives one line.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
-        let queued = self.queued_rc(e.xid, e.chid);
+        let queued = self.queued(e.xid, e.chid, |r| r.from_rc);
+        if queued.is_some() && e.text.is_empty() {
+            return true;
+        }
         let Some(i) = queued.or_else(|| self.alloc()) else {
             return false;
         };
@@ -205,8 +213,10 @@ impl XidQueue {
         idx::copy(&mut r.text, e.text);
         r.text_len = e.text.len().min(TEXT_BYTES) as u16;
         if queued.is_none() {
-            // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
             r.client = 0;
+        }
+        if queued.is_none() && !e.text.is_empty() {
+            // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
             self.texted = has_channel;
             self.texted_xid = e.xid;
             self.texted_chid = e.chid;
@@ -215,23 +225,27 @@ impl XidQueue {
     }
 
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
-    /// fast-path ack. `false` when nothing was queued.
+    /// fast-path ack. A queued error log of the same (Xid, ChID) with empty text takes the RC's details instead (it
+    /// keeps its `preemptiveRemovalPreviousXid`). `false` when nothing was queued.
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
         let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
         self.texted = false;
         if texted || rc.xid == XID_FAST_PATH {
             return false;
         }
-        let Some(i) = self.alloc() else {
+        let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0);
+        let Some(i) = empty_log.or_else(|| self.alloc()) else {
             return false;
         };
         let r = &mut self.ring[i];
+        if empty_log.is_none() {
+            r.prev_xid = 0;
+            r.client = 0;
+        }
         r.xid = rc.xid;
-        r.prev_xid = 0;
         r.chid = rc.chid;
         r.has_channel = rc.gfid == 0;
         r.from_rc = true;
-        r.client = 0;
         r.engine = rc.engine;
         r.fault_va = rc.fault_va;
         r.text_len = 0;
@@ -298,12 +312,13 @@ impl XidQueue {
         Some(&self.line[..n])
     }
 
-    fn queued_rc(&self, xid: u32, chid: u32) -> Option<usize> {
+    /// The queued report of (`xid`, `chid`) that `kind` accepts.
+    fn queued(&self, xid: u32, chid: u32, kind: impl Fn(&XidReport) -> bool) -> Option<usize> {
         (0..usize::from(self.count))
             .map(|off| (usize::from(self.head) + off) % RING)
             .find(|&i| {
                 let r = &self.ring[i];
-                r.from_rc && r.xid == xid && r.chid == chid
+                r.xid == xid && r.chid == chid && kind(r)
             })
     }
 
