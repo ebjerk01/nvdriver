@@ -186,7 +186,7 @@ Order base, PR, PR, base, with the module reloaded between legs. `cuMemAlloc` is
 - NVML FB reserved: 258 MiB on nvdriver, 382 MiB on stock.
 - `tools/probe_fb_stats.py` under stock shows a 172.25 MiB driver carve at the top of the region, against nvdriver's 48.5 MiB kernel pool at the bottom.
 - Likely cause `[A]`: stock CPU-RM adds 120 MiB of GR-context reserve on chips without ctx-buf-in-PMA (pre-GA100, `memmgrGetMaxContextSize_GV100`).
-  - Upstream's `fb_heap_gmc::reserved_heap` model gives 51.27 MiB for this card's region. Adding the 120 MiB gives 171.31 MiB, against stock's observed 172.25 MiB carve.
+  - Upstream's `fb_heap_gmc::reserved_heap` model gives 51.31 MiB (`0x3350000`) for this card's region. Adding the 120 MiB (`0x7800000`) gives 171.31 MiB (`0xab50000`), against stock's observed 172.25 MiB carve (`0xac40000`).
   - The remaining 0.94 MiB (`0xF0000`) is Turing-specific: 64 KiB instead of 128 KiB big-page PTEs (`0x3d000`), the priv access map (`0x80000`, size assumed), 64 KiB rounding (`0x3000`) and CPU-RM reserved memory (`0x30000`).
   - With those terms, a model of the 580.178.04 sources reproduces stock's `total_mem` to the byte on this card and on the RTX 2060 from #436.
   - The gap to nvdriver is then 172.25 − 48.5 = 123.75 MiB.
