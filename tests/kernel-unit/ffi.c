@@ -70,9 +70,23 @@ bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
-void nv_rs_ga10x_xid(const uint8_t *, u32) {}
+static uint8_t last_xid_line[384];
+static u32 last_xid_len;
+void nv_rs_ga10x_xid(const uint8_t *line, u32 len)
+{
+    last_xid_len = len < sizeof(last_xid_line) ? len : (u32)sizeof(last_xid_line);
+    for (u32 i = 0; i < last_xid_len; i++)
+        last_xid_line[i] = line[i];
+}
+u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
+{
+    u32 n = last_xid_len < len ? last_xid_len : len;
+    for (u32 i = 0; i < n; i++)
+        out[i] = last_xid_line[i];
+    last_xid_len = 0;
+    return n;
+}
 u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
-u32 nv_rs_rmapi_pid_comm(u32, uint8_t *, u32) { return 0; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }

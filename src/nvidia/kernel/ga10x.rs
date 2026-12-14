@@ -21,6 +21,7 @@ use crate::pci::{
     nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
+use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -543,21 +544,23 @@ impl Ga10xGpu {
     }
 
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
-    /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`). The lines are
-    /// rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
+    /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`), the name as captured then
+    /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
     pub(crate) fn log_gsp_xids(&mut self, gpu: u32) {
         if self.gsp.is_null() {
             return;
         }
         let objs = &self.objs;
-        unsafe { &mut *self.gsp }.log_xids(gpu, |r| r.owner_pid(|chid| objs.chid_pid(chid)));
+        unsafe { &mut *self.gsp }.log_xids(gpu, |r| {
+            r.owner_process(|chid| objs.chid_process(chid))
+        });
     }
 
-    /// Channel `chid` with `ProcessID` `pid` is being freed: Xids of it still queued keep `pid` as their owner
+    /// Channel `chid` of `process` is being freed: Xids of it still queued keep `process` as their owner
     /// ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_freed`]).
-    pub(crate) fn xid_channel_freed(&mut self, chid: u32, pid: u32) {
+    pub(crate) fn xid_channel_freed(&mut self, chid: u32, process: ChannelProcess) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).xid.channel_freed(chid, pid) };
+            unsafe { (*self.gsp).xid.channel_freed(chid, process) };
         }
     }
 

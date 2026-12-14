@@ -66,7 +66,6 @@ unsafe extern "C" {
         len: u32,
     );
     fn nv_rs_ga10x_xid(line: *const u8, len: u32);
-    fn nv_rs_rmapi_pid_comm(pid: u32, out: *mut u8, len: u32) -> u32;
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -260,12 +259,6 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
 /// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]); the caller rate-limits per GPU ([`gsp_xid::XidQueue::admit`]).
 pub(crate) fn xid_line(line: &[u8]) {
     unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
-}
-
-/// The name (`comm`) of process `pid` (init PID namespace) into `out`: its length, 0 when the process is gone.
-pub(crate) fn pid_comm(pid: u32, out: &mut [u8]) -> usize {
-    let n = unsafe { nv_rs_rmapi_pid_comm(pid, out.as_mut_ptr(), out.len() as u32) };
-    (n as usize).min(out.len())
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -2512,12 +2505,12 @@ impl Ga10xGsp {
     }
 
     /// Prints the stock `NVRM: Xid` line of each queued Xid (`krcReportXid_IMPL`), rate-limited per GPU
-    /// ([`gsp_xid::XidQueue::admit`]). `owner_pid` gives the pid of the process whose RM client owned a report's
-    /// channel; the line names the process only when its name resolves too.
+    /// ([`gsp_xid::XidQueue::admit`]). `owner_process` gives the process that allocated a report's channel, with the
+    /// name captured then; the line names it only when both its pid and its name were captured.
     pub(crate) fn log_xids(
         &mut self,
         gpu: u32,
-        owner_pid: impl Fn(&gsp_xid::XidReport) -> Option<u32>,
+        owner_process: impl Fn(&gsp_xid::XidReport) -> Option<gsp_xid::ChannelProcess>,
     ) {
         while self.xid.front().is_some() {
             let (print, missed) = self.xid.admit(now_ns());
@@ -2531,22 +2524,8 @@ impl Ga10xGsp {
                 );
             }
             if print {
-                let pid = self
-                    .xid
-                    .front()
-                    .and_then(&owner_pid)
-                    .filter(|&pid| pid != 0);
-                let mut name = [0u8; 16];
-                let mut owner = None;
-                if let Some(pid) = pid {
-                    let n = pid_comm(pid, &mut name);
-                    if n != 0 {
-                        owner = Some(gsp_xid::Owner {
-                            pid,
-                            name: &name[..n],
-                        });
-                    }
-                }
+                let process = self.xid.front().and_then(&owner_process);
+                let owner = process.as_ref().and_then(gsp_xid::ChannelProcess::owner);
                 if let Some(line) = self.xid.format_front(gpu, owner) {
                     xid_line(line);
                 }

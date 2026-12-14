@@ -17,6 +17,22 @@ const SOAK: Owner<'static> = Owner {
     name: b"cuda-soak-fault",
 };
 
+/// A channel's process as its allocation captured it.
+const fn process(pid: u32, name: &[u8]) -> ChannelProcess {
+    let mut p = ChannelProcess::NONE;
+    p.pid = pid;
+    let mut i = 0;
+    while i < name.len() {
+        p.name[i] = name[i];
+        i += 1;
+    }
+    p
+}
+
+/// The soak test's process and the process that holds its ChID, its pid or its client handle later.
+const A: ChannelProcess = process(3730, b"cuda-soak-fault");
+const B: ChannelProcess = process(4242, b"proc-b");
+
 /// `rpc_rc_triggered_v17_02` as nvdriver logged it for the same fault: engine 1 (GR0), ChID 8, Xid 0x1f, VA
 /// 0xde_adbe0000 (runs/20261213-1956-c27a1d48-stress-rust).
 fn rc_payload(xid: u32, chid: u32, gfid: u32) -> Vec<u8> {
@@ -290,31 +306,31 @@ fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
 
 #[test]
 fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
-    const OLD: u32 = 3730;
-    const NEW: u32 = 4242;
+    const OLD: ChannelProcess = A;
+    const NEW: ChannelProcess = B;
     let now_owns = |_| Some(NEW);
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
     let p = log_payload(13, 0, 9, b"Graphics Exception");
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
     // while the channel lives, its owner is looked up by ChID
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_process(now_owns), Some(NEW));
     // ChID 8 is freed (and could go to another client) before the drain: the report keeps the old owner
     q.channel_freed(8, OLD);
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(OLD));
+    assert_eq!(q.front().unwrap().owner_process(now_owns), Some(OLD));
     // the error log of the same (Xid, ChID) replacing the RC report keeps it too
     let p = log_payload(31, 0, 8, STOCK_MMU_TEXT);
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(OLD));
+    assert_eq!(q.front().unwrap().owner_process(now_owns), Some(OLD));
     q.pop();
     // another channel's report is untouched
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_process(now_owns), Some(NEW));
     q.pop();
     // no channel, no owner
     let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
     q.channel_freed(u32::MAX, OLD);
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), None);
+    assert_eq!(q.front().unwrap().owner_process(now_owns), None);
     q.pop();
     // a slot reused by a new report does not carry the old owner
     for _ in 0..RING {
@@ -323,7 +339,7 @@ fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
         q.pop();
     }
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
-    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_process(now_owns), Some(NEW));
 }
 
 #[test]
@@ -378,11 +394,14 @@ fn ring_keeps_every_report_one_rate_limit_burst_admits() {
     assert_eq!(q.admit(t0), (false, 0));
 }
 
-/// Each queued report's owner pid (as [`XidReport::owner_pid`] gives it with `now_owns` holding every ChID) and line.
-fn owned_lines(q: &mut XidQueue, now_owns: u32) -> Vec<(Option<u32>, Vec<u8>)> {
+/// Each queued report's owner (as [`XidReport::owner_process`] gives it with `now_owns` holding every ChID) and line.
+fn owned_lines(
+    q: &mut XidQueue,
+    now_owns: ChannelProcess,
+) -> Vec<(Option<ChannelProcess>, Vec<u8>)> {
     let mut out = Vec::new();
     while let Some(r) = q.front() {
-        let owner = r.owner_pid(|_| Some(now_owns));
+        let owner = r.owner_process(|_| Some(now_owns));
         out.push((owner, q.format_front(GPU, None).unwrap().to_vec()));
         q.pop();
     }
@@ -391,8 +410,6 @@ fn owned_lines(q: &mut XidQueue, now_owns: u32) -> Vec<(Option<u32>, Vec<u8>)> {
 
 #[test]
 fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
-    const A: u32 = 3730;
-    const B: u32 = 4242;
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
     let empty = log_payload(31, 0, 8, b"");
@@ -443,8 +460,6 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
 
 #[test]
 fn reused_chid_rearms_nothing_from_the_earlier_channel() {
-    const A: u32 = 3730;
-    const B: u32 = 4242;
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
     text.extend_from_slice(STOCK_MMU_TEXT);
@@ -476,23 +491,66 @@ fn reused_chid_rearms_nothing_from_the_earlier_channel() {
 
 #[test]
 fn freed_channel_owner_is_its_process_not_a_client_handle() {
-    // The owner of a freed channel's report is the pid the channel was allocated with, kept in the report: an RM
+    // The owner of a freed channel's report is the process the channel was allocated by, kept in the report: an RM
     // client handle saved instead could be given to a new client (an explicit `hClient` of a new root) and name that
     // client's process.
-    const A_PID: u32 = 3730;
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
-    q.channel_freed(8, A_PID);
+    q.channel_freed(8, A);
     // whatever holds ChID 8 or any client handle now, the report names A's process
-    assert_eq!(q.front().unwrap().owner_pid(|_| Some(4242)), Some(A_PID));
-    assert_eq!(q.front().unwrap().owner_pid(|_| None), Some(A_PID));
+    assert_eq!(q.front().unwrap().owner_process(|_| Some(B)), Some(A));
+    assert_eq!(q.front().unwrap().owner_process(|_| None), Some(A));
     q.pop();
     // a channel freed without a known process (pid 0, a kernel-made channel) prints the no-owner form
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
-    q.channel_freed(8, 0);
-    assert_eq!(q.front().unwrap().owner_pid(|_| Some(4242)), None);
+    q.channel_freed(8, ChannelProcess::NONE);
+    assert_eq!(q.front().unwrap().owner_process(|_| Some(B)), None);
     assert_eq!(
         lines(&mut q, None),
         [b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
     );
+}
+
+/// The oldest report's line, owned as `log_xids` owns it: by the process `chid_process` gives for a live channel.
+fn front_line(q: &mut XidQueue, chid_process: Option<ChannelProcess>) -> Vec<u8> {
+    let process = q.front().unwrap().owner_process(|_| chid_process);
+    let line = q.format_front(GPU, process.as_ref().and_then(ChannelProcess::owner));
+    let line = line.unwrap().to_vec();
+    q.pop();
+    line
+}
+
+#[test]
+fn freed_channel_line_names_the_process_its_allocation_captured() {
+    // The name is the one captured with the pid when the channel was allocated (stock prints `RmClient::name`,
+    // stored when the client was made), so a pid the kernel gives to another process after the channel and its
+    // process went does not name that process: nothing is looked up by pid when the line is printed.
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_freed(8, A);
+    let a = front_line(&mut q, Some(B));
+    assert!(a.starts_with(
+        b"NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, channel 0x00000008"
+    ));
+    // a live channel's line names its own captured process
+    assert!(q.push_rc_triggered(&rc));
+    let b = front_line(&mut q, Some(B));
+    assert!(
+        b.starts_with(b"NVRM: Xid (PCI:0000:01:00): 31, pid=4242, name=proc-b, channel 0x00000008")
+    );
+    // a pid without a captured name (or a name without a pid) prints the no-owner form, live or freed
+    let no_name = process(4242, b"");
+    assert!(q.push_rc_triggered(&rc));
+    let live = front_line(&mut q, Some(no_name));
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_freed(8, no_name);
+    let freed = front_line(&mut q, Some(B));
+    assert!(q.push_rc_triggered(&rc));
+    let no_pid = front_line(&mut q, Some(process(0, b"proc-b")));
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000";
+    assert_eq!([live, freed, no_pid], [fallback; 3].map(|l| l.to_vec()));
+    // a full 16-byte name without its NUL is printed whole
+    let long = process(1, b"0123456789abcdef");
+    assert_eq!(long.owner().unwrap().name, b"0123456789abcdef");
 }
