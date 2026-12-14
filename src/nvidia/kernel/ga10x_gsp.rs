@@ -5568,6 +5568,8 @@ fn fini_prints_the_xids_a_failed_boot_queued() {
 unsafe extern "C" {
     /// The last line `nv_rs_ga10x_text` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
     fn nv_rs_test_last_text_line(out: *mut u8, len: u32) -> u32;
+    /// The last line `nv_rs_ga10x_xid` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
+    fn nv_rs_test_last_xid_line(out: *mut u8, len: u32) -> u32;
 }
 
 #[cfg(test)]
@@ -5580,6 +5582,12 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
         let n = unsafe { nv_rs_test_last_text_line(line.as_mut_ptr(), line.len() as u32) };
         std::vec::Vec::from(&line[..n as usize])
     };
+    let last_xid_line = || {
+        let mut line = [0u8; gsp_xid::LINE_BYTES];
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    let fallback = b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000000";
     let mut rc = [0u8; 0x30];
     fw::wr32(&mut rc, 0x04, 8).unwrap();
     fw::wr32(&mut rc, 0x10, 31).unwrap();
@@ -5594,12 +5602,15 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
     let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
     let empty = gsp_xid::OsErrorLog::parse(&empty).unwrap();
     let _ = last_text();
+    let _ = last_xid_line();
 
     // the RC printed its fallback line before its log came: the log adds no Xid line and its text is kept
     assert!(gsp.xid.push_rc_triggered(&rc));
     gsp.log_xids(0x0000_0100, |_| None);
+    assert_eq!(last_xid_line(), fallback);
     gsp.os_error_log(&log);
     assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"");
     assert_eq!(
         last_text(),
         b"ga10x: GSP-RM error log of a printed Xid: Xid, previous Xid, chid 31 0 8: late"
@@ -5607,13 +5618,16 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
     // an empty late log has nothing to keep
     assert!(gsp.xid.push_rc_triggered(&rc));
     gsp.log_xids(0x0000_0100, |_| None);
+    assert_eq!(last_xid_line(), fallback);
     gsp.os_error_log(&empty);
     assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"");
     assert_eq!(last_text(), b"");
     // a log whose RC is still queued gives that report its Xid line, not a text line
     assert!(gsp.xid.push_rc_triggered(&rc));
     gsp.os_error_log(&log);
     assert!(gsp.xid.front().is_some());
+    assert_eq!(last_xid_line(), b"");
     assert_eq!(last_text(), b"");
 }
 
