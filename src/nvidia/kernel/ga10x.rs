@@ -545,13 +545,14 @@ impl Ga10xGpu {
 
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
     /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`), the name as captured then
-    /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
+    /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]). An
+    /// empty error log can wait a few passes for its RC ([`nv_rs_core::gpu::gsp_xid::XidQueue::hold_front`]).
     pub(crate) fn log_gsp_xids(&mut self, gpu: u32) {
         if self.gsp.is_null() {
             return;
         }
         let objs = &self.objs;
-        unsafe { &mut *self.gsp }.log_xids(gpu, |r| {
+        unsafe { &mut *self.gsp }.log_xids(gpu, false, |r| {
             r.owner_process(|chid| objs.chid_process(chid))
         });
     }

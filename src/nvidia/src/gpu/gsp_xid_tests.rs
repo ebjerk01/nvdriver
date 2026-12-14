@@ -769,6 +769,134 @@ fn rc_after_its_empty_error_log_printed_adds_no_second_line() {
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
 }
 
+/// One print pass at `now_ns` as `Ga10xGsp::log_xids` runs it without draining: it ends at a held report.
+fn pass(q: &mut XidQueue, now_ns: u64) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while q.front().is_some() && !q.hold_front(now_ns) {
+        out.push(q.format_front(GPU, None).unwrap().to_vec());
+        q.pop();
+    }
+    out
+}
+
+#[test]
+fn empty_error_log_waits_for_its_rc_before_printing() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let empty = OsErrorLog::parse(&empty).unwrap();
+    let fallback =
+        b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec();
+    let t0 = 1_000_000_000;
+
+    // the RC comes after a pass held the empty log: one line, with the RC's details
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert!(pass(&mut q, t0).is_empty());
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(pass(&mut q, t0 + 1), [&fallback[..]]);
+    assert!(q.front().is_none());
+    // the error had its log: the next RC is a new error and prints
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(pass(&mut q, t0 + 2), [&fallback[..]]);
+
+    // the reports queued after a held one wait with it, so the lines keep their order
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    let text = log_payload(13, 0, 9, b"Graphics Exception");
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()),
+        LogPush::Queued
+    );
+    assert!(pass(&mut q, t0).is_empty());
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(
+        pass(&mut q, t0 + 1),
+        [
+            fallback.clone(),
+            b"NVRM: Xid (PCI:0000:01:00): 13, Graphics Exception".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn empty_error_log_without_rc_prints_after_its_hold() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let empty = OsErrorLog::parse(&empty).unwrap();
+    let bare = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    let fallback =
+        b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec();
+    let t0 = 1_000_000_000;
+
+    // held from the first pass that found it until EMPTY_LOG_HOLD_NS later, then printed unchanged
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert!(pass(&mut q, t0).is_empty());
+    assert!(pass(&mut q, t0).is_empty());
+    assert!(pass(&mut q, t0 + EMPTY_LOG_HOLD_NS - 1).is_empty());
+    assert_eq!(pass(&mut q, t0 + EMPTY_LOG_HOLD_NS), [&bare[..]]);
+    // its RC, after the line printed, adds none
+    assert!(!q.push_rc_triggered(&rc));
+    assert!(q.front().is_none());
+
+    // the hold starts at the first pass, not when the log was queued
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert!(pass(&mut q, t0 + EMPTY_LOG_HOLD_NS).is_empty());
+    assert_eq!(pass(&mut q, t0 + 2 * EMPTY_LOG_HOLD_NS), [&bare[..]]);
+
+    // an empty log without a channel has no RC to wait for
+    let mut q = XidQueue::new();
+    let no_channel = log_payload(79, 0, u32::MAX, b"");
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&no_channel).unwrap()),
+        LogPush::Queued
+    );
+    assert_eq!(
+        pass(&mut q, t0),
+        [b"NVRM: Xid (PCI:0000:01:00): 79, ".to_vec()]
+    );
+
+    // once its ChID goes to a new channel, no RC of it pairs: it prints at the next pass and the new channel's RC
+    // prints its own line
+    let mut q = XidQueue::new();
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert!(pass(&mut q, t0).is_empty());
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert_eq!(pass(&mut q, t0 + 1), [&bare[..]]);
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(pass(&mut q, t0 + 2), [&fallback[..]]);
+
+    // a slot reused by a new report starts a new hold
+    let mut q = XidQueue::new();
+    for i in 0..RING as u64 {
+        assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+        assert!(pass(&mut q, t0 + i * EMPTY_LOG_HOLD_NS).is_empty());
+        assert_eq!(pass(&mut q, t0 + (i + 1) * EMPTY_LOG_HOLD_NS), [&bare[..]]);
+        assert!(!q.push_rc_triggered(&rc));
+    }
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
+    assert!(pass(&mut q, t0 + 100 * EMPTY_LOG_HOLD_NS).is_empty());
+}
+
+#[test]
+fn draining_pass_prints_a_held_empty_error_log() {
+    // A teardown drain (`log_xids` with `drain`) asks nothing of `hold_front`: it prints the held report as it is
+    let empty = log_payload(31, 0, 8, b"");
+    let mut q = XidQueue::new();
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Queued
+    );
+    assert!(q.hold_front(1));
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec()]
+    );
+    assert!(!q.hold_front(2));
+}
+
 /// The oldest report's line, owned as `log_xids` owns it: by the process `chid_process` gives for a live channel.
 fn front_line(q: &mut XidQueue, chid_process: Option<ChannelProcess>) -> Vec<u8> {
     let process = q.front().unwrap().owner_process(|_| chid_process);

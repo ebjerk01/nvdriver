@@ -41,6 +41,12 @@ pub const LINE_BYTES: usize = 384;
 /// [`XidQueue::admit`] so one GPU's Xid burst does not hide another GPU's lines.
 pub const RATELIMIT_INTERVAL_NS: u64 = 5_000_000_000;
 pub const RATELIMIT_BURST: u32 = 10;
+/// How long an empty error-log report of a channel waits at the front of the queue for its `EVENT_RC_TRIGGERED`
+/// ([`XidQueue::hold_front`]), from the first print pass that found it: GSP-RM sends the RC right after the log, but
+/// a print pass can run between them (the event drain stops after 64 messages, an RPC wait reads the log alone, and
+/// the deferred retry runs two passes in a row). Several deferred event passes (`nv_rs_rmapi_engine_events_later`,
+/// one jiffy apart) fit in it.
+pub const EMPTY_LOG_HOLD_NS: u64 = 10_000_000;
 
 /// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
 /// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20.
@@ -163,6 +169,10 @@ pub struct XidReport {
     logged: bool,
     /// The report's line was printed ([`XidQueue::format_front`]), not suppressed by the rate limit.
     printed: bool,
+    /// A print pass found the report as an empty error log waiting for its RC, at `held_ns`
+    /// ([`XidQueue::hold_front`]).
+    held: bool,
+    held_ns: u64,
     /// The process of the channel when it was freed, with the name captured at the channel's allocation: not an RM
     /// client handle a new client can be given, nor a pid looked up again. None while the channel still holds `chid`.
     process: ChannelProcess,
@@ -183,6 +193,8 @@ impl XidReport {
         reused: false,
         logged: false,
         printed: false,
+        held: false,
+        held_ns: 0,
         process: ChannelProcess::NONE,
         engine: 0,
         fault_va: 0,
@@ -211,6 +223,7 @@ impl XidReport {
         self.reused = false;
         self.logged = false;
         self.printed = false;
+        self.held = false;
         self.process = ChannelProcess::NONE;
     }
 }
@@ -337,8 +350,9 @@ impl XidQueue {
     /// An empty text (`errString` starting with its NUL) neither replaces that RC report, which takes only the log's
     /// previous Xid, nor holds back the RC still to come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
     /// `krcReportXid_IMPL` prints the Xid with an empty `%s`, and an RC of its pair that follows fills it in
-    /// ([`Self::push_rc_triggered`]), so either order gives one line. Once the empty report printed, that RC adds no
-    /// line.
+    /// ([`Self::push_rc_triggered`]), so either order gives one line. A print pass leaves the empty report queued for
+    /// up to [`EMPTY_LOG_HOLD_NS`] so that RC can still fill it in ([`Self::hold_front`]). Once the empty report
+    /// printed, that RC adds no line.
     ///
     /// A report whose ChID went to a new channel since is not replaced or filled in: the event is the new channel's.
     ///
@@ -475,6 +489,28 @@ impl XidQueue {
             self.limit_missed = self.limit_missed.saturating_add(1);
             (false, missed)
         }
+    }
+
+    /// Whether a print pass at `now_ns` leaves the oldest report queued, and the reports after it, for a later pass:
+    /// an empty error-log report of a channel that no RC filled in yet waits [`EMPTY_LOG_HOLD_NS`] from the first
+    /// pass that found it, so the RC of its error, which GSP-RM sends right after it, can still give the line its
+    /// channel, engine and fault address ([`Self::push_rc_triggered`]). After that it prints as it is. A report
+    /// without a channel, or whose ChID went to a new channel, has no RC to wait for. A held report neither counts
+    /// against the rate limit nor prints; a teardown drain prints it without asking.
+    pub fn hold_front(&mut self, now_ns: u64) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let r = &mut self.ring[usize::from(self.head)];
+        if r.from_rc || r.text_len != 0 || !r.has_channel || r.reused {
+            return false;
+        }
+        if !r.held {
+            r.held = true;
+            r.held_ns = now_ns;
+            return true;
+        }
+        now_ns.saturating_sub(r.held_ns) < EMPTY_LOG_HOLD_NS
     }
 
     /// The oldest queued report.

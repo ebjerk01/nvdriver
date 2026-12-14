@@ -2522,12 +2522,20 @@ impl Ga10xGsp {
     /// Prints the stock `NVRM: Xid` line of each queued Xid (`krcReportXid_IMPL`), rate-limited per GPU
     /// ([`gsp_xid::XidQueue::admit`]). `owner_process` gives the process that allocated a report's channel, with the
     /// name captured then; the line names it only when both its pid and its name were captured.
+    ///
+    /// Without `drain`, an empty error log still waiting for its RC ([`gsp_xid::XidQueue::hold_front`]) ends the
+    /// pass, keeping the lines in order, and a later pass is scheduled for it. `drain` (teardown) prints every report.
     pub(crate) fn log_xids(
         &mut self,
         gpu: u32,
+        drain: bool,
         owner_process: impl Fn(&gsp_xid::XidReport) -> Option<gsp_xid::ChannelProcess>,
     ) {
         while self.xid.front().is_some() {
+            if !drain && self.xid.hold_front(now_ns()) {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                break;
+            }
             let (print, missed) = self.xid.admit(now_ns());
             if missed != 0 {
                 self.error(
@@ -4322,7 +4330,7 @@ impl Ga10xGsp {
         // printed them, and the RPC waits of a teardown may have queued more. No process is named: the RM clients are
         // gone or were never made
         if self.xid.front().is_some() {
-            self.log_xids(unsafe { nv_rs_pci_gpu_id(self.pci) }, |_| None);
+            self.log_xids(unsafe { nv_rs_pci_gpu_id(self.pci) }, true, |_| None);
         }
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
@@ -5565,6 +5573,46 @@ fn fini_prints_the_xids_a_failed_boot_queued() {
 }
 
 #[cfg(test)]
+#[test]
+fn teardown_prints_an_empty_error_log_still_waiting_for_its_rc() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    let last_xid_line = || {
+        let mut line = [0u8; gsp_xid::LINE_BYTES];
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    // rpc_os_error_log_v17_00 of Xid 31 on ChID 8 with an empty errString
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 31).unwrap();
+    fw::wr32(&mut p, 0x08, 1).unwrap();
+    fw::wr32(&mut p, 0x0c, 8).unwrap();
+    let empty = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    let _ = last_xid_line();
+    // a print pass leaves it queued for its RC, a draining pass prints it as it is
+    assert_eq!(gsp.xid.push_os_error_log(&empty), gsp_xid::LogPush::Queued);
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert!(gsp.xid.front().is_some());
+    assert_eq!(last_xid_line(), b"");
+    gsp.log_xids(0x0000_0100, true, |_| None);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"NVRM: Xid (PCI:0000:01:00): 31, ");
+    // its RC, after the line printed, adds none
+    let mut rc = [0u8; 0x30];
+    fw::wr32(&mut rc, 0x04, 8).unwrap();
+    fw::wr32(&mut rc, 0x10, 31).unwrap();
+    assert!(!gsp.xid.push_rc_triggered(&gsp_xid::RcTriggered::parse(&rc).unwrap()));
+    // the teardown prints one that a pass held
+    assert_eq!(gsp.xid.push_os_error_log(&empty), gsp_xid::LogPush::Queued);
+    gsp.log_xids(0x0000_0100, false, |_| None);
+    assert_eq!(last_xid_line(), b"");
+    assert!(gsp.fini().dma_closed);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_xid_line(), b"NVRM: Xid (PCI:ffff:ff:ff): 31, ");
+}
+
+#[cfg(test)]
 unsafe extern "C" {
     /// The last line `nv_rs_ga10x_text` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
     fn nv_rs_test_last_text_line(out: *mut u8, len: u32) -> u32;
@@ -5606,7 +5654,7 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
 
     // the RC printed its fallback line before its log came: the log adds no Xid line and its text is kept
     assert!(gsp.xid.push_rc_triggered(&rc));
-    gsp.log_xids(0x0000_0100, |_| None);
+    gsp.log_xids(0x0000_0100, false, |_| None);
     assert_eq!(last_xid_line(), fallback);
     gsp.os_error_log(&log);
     assert!(gsp.xid.front().is_none());
@@ -5617,7 +5665,7 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
     );
     // an empty late log has nothing to keep
     assert!(gsp.xid.push_rc_triggered(&rc));
-    gsp.log_xids(0x0000_0100, |_| None);
+    gsp.log_xids(0x0000_0100, false, |_| None);
     assert_eq!(last_xid_line(), fallback);
     gsp.os_error_log(&empty);
     assert!(gsp.xid.front().is_none());
