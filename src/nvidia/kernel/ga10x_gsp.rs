@@ -706,6 +706,7 @@ pub(crate) struct Ga10xGsp {
     posted_count: u16,
     /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
     /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
+    /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
     posted_spill: AutoKernelVec<PostedEvent>,
     posted_spill_head: usize,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
@@ -2218,6 +2219,10 @@ impl Ga10xGsp {
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
+            if let Err(e) = self.posted_room_for_read(function, seq) {
+                self.mark_stale(function, seq);
+                return Err(e);
+            }
             let m = match self.recv(left) {
                 Ok(Some(m)) => m,
                 Ok(None) => continue,
@@ -2491,7 +2496,8 @@ impl Ga10xGsp {
     }
 
     /// Queues `ev` behind every queued record. `false` only when the ring is full, no queued record is identical
-    /// and the overflow could not grow: the post is lost.
+    /// and the overflow could not grow: the post is lost. A reader that goes on past a full ring checks
+    /// [`Self::posted_room_for_read`] before it takes a record, so it never gets here without a free slot.
     fn push_posted_event(&mut self, ev: PostedEvent) -> bool {
         if self.push_posted_ring(ev) {
             return true;
@@ -2517,7 +2523,48 @@ impl Ga10xGsp {
                 return true;
             }
         }
-        self.posted_spill.0.push(ev).is_some()
+        self.reserve_spill_slot() && self.posted_spill.0.push(ev).is_some()
+    }
+
+    /// A free overflow slot for one more record. When the allocation is full, the records already taken are dropped
+    /// from its front first (the others keep their order), so it grows with the records not yet taken, not with all
+    /// those that passed through it while the event pass took only some of them each time. `false` when every slot
+    /// holds such a record and the allocation cannot grow.
+    fn reserve_spill_slot(&mut self) -> bool {
+        if self.posted_spill.0.len() == self.posted_spill.0.cap() && self.posted_spill_head > 0 {
+            self.retain_spilled(|_| true);
+        }
+        self.posted_spill.0.reserve_one()
+    }
+
+    /// Keeps the overflow records not yet taken that `keep` accepts, in order, from the overflow's front.
+    fn retain_spilled(&mut self, mut keep: impl FnMut(&PostedEvent) -> bool) {
+        let taken = self.posted_spill_head;
+        let mut idx = 0usize;
+        self.posted_spill.0.retain(|ev| {
+            idx += 1;
+            idx > taken && keep(ev)
+        });
+        self.posted_spill_head = 0;
+    }
+
+    /// Before a reader that goes on past a full ring (an RPC wait reaching its reply) takes the next record off
+    /// GSP-RM's queue: an `EVENT_POST_EVENT` read then needs a free overflow slot, and the queue's read pointer moves
+    /// past the record when it is read. Without one (`ENOMEM`), the record is left in the queue for the event pass,
+    /// which reads only while the ring has room, and the reader ends as when an event it handles fails: the post is
+    /// delivered later, not read and lost with whatever waits for it (an OS event, a kernel callback).
+    fn posted_room_for_read(&mut self, function: u32, seq: u32) -> Result<(), i32> {
+        if usize::from(self.posted_count) < POSTED_EVENT_RING || self.reserve_spill_slot() {
+            return Ok(());
+        }
+        self.error(
+            b"msgq: posted_events FIFO full and its overflow not grown: wait ended before the next record (function, seq, overflow)\0",
+            u64::from(function),
+            u64::from(seq),
+            (self.posted_spill.0.len() - self.posted_spill_head) as u64,
+            0,
+        );
+        Err(ENOMEM)
     }
 
     /// Appends `ev` at the ring's tail; `false` when the ring is full.
@@ -2601,14 +2648,8 @@ impl Ga10xGsp {
         }
         self.posted_count = kept as u16;
         // the overflow likewise (and without the records already taken), then it tops the ring up in order
-        let taken = self.posted_spill_head;
-        let spilled = self.posted_spill.0.len() - taken;
-        let mut idx = 0usize;
-        self.posted_spill.0.retain(|ev| {
-            idx += 1;
-            idx > taken && !purged(ev)
-        });
-        self.posted_spill_head = 0;
+        let spilled = self.posted_spill.0.len() - self.posted_spill_head;
+        self.retain_spilled(|ev| !purged(ev));
         let dropped = count - kept + spilled - self.posted_spill.0.len();
         while usize::from(self.posted_count) < cap {
             let Some(ev) = self.pop_spilled() else {
@@ -4804,6 +4845,10 @@ impl Ga10xGsp {
             if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
+            // an awaited record can sit behind posts read while the ring is full, as in `wait`
+            if expected != u32::MAX {
+                self.posted_room_for_read(expected, seq)?;
+            }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
                 GmcRx::Empty => {
@@ -5691,6 +5736,93 @@ fn posted_overflow_refills_the_ring_in_order_through_takes_and_purges() {
     want.push((3, 0xa));
     assert_eq!(left, want);
     assert_eq!(gsp.posted_spill.0.len(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn posted_overflow_stays_within_its_live_records_through_partial_takes() {
+    use crate::kernel_vec::{Heap as _, UvmHeap};
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+    // three overflow records stay queued: each pass reads two more posts, and the event pass takes only two
+    let mut next = 0u32;
+    let mut post = |gsp: &mut Ga10xGsp, n: u32| {
+        for _ in 0..n {
+            gsp.test_post_event(2, next);
+            next += 1;
+        }
+    };
+    post(gsp, 3);
+    let mut got = std::vec::Vec::new();
+    for _ in 0..1000 {
+        post(gsp, 2);
+        for _ in 0..2 {
+            let ev = gsp.take_posted_event().unwrap();
+            got.push((ev.client, ev.event));
+        }
+        assert_eq!(gsp.posted_spill.0.len() - gsp.posted_spill_head, 3);
+        // at most five live records: the first allocation holds them all, whatever has passed through it
+        assert_eq!(gsp.posted_spill.0.cap(), UvmHeap::INITIAL_CAP);
+    }
+    while let Some(ev) = gsp.take_posted_event() {
+        got.push((ev.client, ev.event));
+    }
+    let want: std::vec::Vec<_> = (0..POSTED_EVENT_RING as u32)
+        .map(|e| (1, e))
+        .chain((0..2003).map(|e| (2, e)))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(gsp.posted_spill.0.len(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
+    let first = test_post_event_payload(2, 0x100);
+    let second = test_post_event_payload(2, 0x101);
+    // GSP-RM posts two events, then answers the request sent with sequence 2
+    let replies: [(u32, &[u8]); 3] = [
+        (function::EVENT_POST_EVENT, &first),
+        (function::EVENT_POST_EVENT, &second),
+        (function::GSP_RM_CONTROL, &[]),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        // 255 records queued: the first post fills the ring, and the overflow cannot be allocated for the second
+        for event in 0..(POSTED_EVENT_RING - 1) as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                gsp.wait(function::GSP_RM_CONTROL, 2, &mut rx, 1000),
+                Err(ENOMEM)
+            );
+        }
+        // the second post and the reply are still in GSP-RM's queue, nothing was dropped
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+        assert!(gsp.has_pending_msgq());
+        // once the event pass has taken records, the next drain reads the post and drops the stale reply
+        let mut got = std::vec::Vec::new();
+        for _ in 0..2 {
+            let ev = gsp.take_posted_event().unwrap();
+            got.push((ev.client, ev.event));
+        }
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..(POSTED_EVENT_RING - 1) as u32)
+            .map(|e| (1, e))
+            .collect();
+        want.extend([(2, 0x100), (2, 0x101)]);
+        assert_eq!(got, want);
+    });
 }
 
 #[cfg(test)]
