@@ -5555,7 +5555,10 @@ fn post_alloc(
                 && par.class == 0x2080
                 && params.len() >= 16
                 && (rd(params, 12) & 0x0800_0000) != 0;
-            if is_subdev_nonstall || (is_event && is_gsp_display_class(par.class)) {
+            // Every event arms the GPU's event IRQ, not only non-stall and display ones: GSP-RM
+            // posts forwarded events back as `EVENT_POST_EVENT`, read from the MSGQ by the IRQ's
+            // GSP slot or the deferred retry, which skips GPUs whose events are off.
+            if is_event {
                 crate::ga10x_events::arm(g);
             }
             if is_subdev_nonstall {
