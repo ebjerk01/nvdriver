@@ -2815,6 +2815,9 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
+pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -2840,7 +2843,7 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
     write_registry_entries(out, &REGISTRY)
 }
 
-/// Encodes [`REGISTRY`], `RmLogonRC = 1`, and opt-in/default feature-unlock keys (`EnableResizableBar`,
+/// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
 /// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 ///
@@ -2854,7 +2857,7 @@ pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -
         entries[n] = (name, val);
         n += 1;
     }
-    entries[n] = (b"RmLogonRC\0", 1);
+    entries[n] = LOGON_RC;
     n += 1;
     if opts.enable_resizable_bar {
         entries[n] = (b"EnableResizableBar\0", 1);
