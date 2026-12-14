@@ -211,12 +211,12 @@ void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32
                 (int)min_t(u32, len, 256), text ? (const char *)text : "");
 }
 
-/* one stock-format "NVRM: Xid (PCI:...): ..." line (krcReportXid), built by gsp_xid.rs */
+/* one stock-format "NVRM: Xid (PCI:...): ..." line (krcReportXid), built and rate-limited per GPU by gsp_xid.rs */
 void nv_rs_ga10x_xid(const u8 *line, u32 len);
 void nv_rs_ga10x_xid(const u8 *line, u32 len)
 {
     if (line && len)
-        pr_err_ratelimited("%.*s\n", (int)min_t(u32, len, 512), (const char *)line);
+        pr_err("%.*s\n", (int)min_t(u32, len, 512), (const char *)line);
 }
 
 /* process context only */

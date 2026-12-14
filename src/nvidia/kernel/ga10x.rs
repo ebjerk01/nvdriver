@@ -543,36 +543,56 @@ impl Ga10xGpu {
     }
 
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
-    /// pid and name of the process whose RM client allocated the channel when `client_pid` knows the client.
+    /// pid and name of the process whose RM client allocated the channel when `client_pid` knows the client. The
+    /// lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
     pub(crate) fn log_gsp_xids(&mut self, gpu: u32, client_pid: impl Fn(u32) -> Option<u32>) {
         if self.gsp.is_null() {
             return;
         }
         let gsp = unsafe { &mut *self.gsp };
-        while let Some(r) = gsp.xid.front() {
-            let pid = if r.has_channel {
-                self.objs
-                    .chid_client(r.chid)
+        while gsp.xid.front().is_some() {
+            let (print, missed) = gsp.xid.admit(ga10x_gsp::now_ns());
+            if missed != 0 {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"GSP-RM: Xid lines suppressed by the per-GPU rate limit (count)\0",
+                    u64::from(missed),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if print {
+                let pid = gsp
+                    .xid
+                    .front()
+                    .and_then(|r| r.owner_client(|chid| self.objs.chid_client(chid)))
                     .and_then(&client_pid)
-                    .filter(|&pid| pid != 0)
-            } else {
-                None
-            };
-            let mut name = [0u8; 16];
-            let mut owner = None;
-            if let Some(pid) = pid {
-                let n = ga10x_gsp::pid_comm(pid, &mut name);
-                if n != 0 {
-                    owner = Some(nv_rs_core::gpu::gsp_xid::Owner {
-                        pid,
-                        name: &name[..n],
-                    });
+                    .filter(|&pid| pid != 0);
+                let mut name = [0u8; 16];
+                let mut owner = None;
+                if let Some(pid) = pid {
+                    let n = ga10x_gsp::pid_comm(pid, &mut name);
+                    if n != 0 {
+                        owner = Some(nv_rs_core::gpu::gsp_xid::Owner {
+                            pid,
+                            name: &name[..n],
+                        });
+                    }
+                }
+                if let Some(line) = gsp.xid.format_front(gpu, owner) {
+                    ga10x_gsp::xid_line(line);
                 }
             }
-            if let Some(line) = gsp.xid.format_front(gpu, owner) {
-                ga10x_gsp::xid_line(line);
-            }
             gsp.xid.pop();
+        }
+    }
+
+    /// Channel `chid` of RM client `client` is being freed: Xids of it still queued keep `client` as their owner
+    /// ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_freed`]).
+    pub(crate) fn xid_channel_freed(&mut self, chid: u32, client: u32) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).xid.channel_freed(chid, client) };
         }
     }
 

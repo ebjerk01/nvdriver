@@ -217,3 +217,74 @@ fn line_formatting_bounds() {
     let n = format_line(&mut out, 0x0001_0a03, &r, None);
     assert_eq!(&out[..n], b"NVRM: Xid (PCI:0001:0a:03): 0, ");
 }
+
+#[test]
+fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_eq!(lines(&mut q, None).len(), 1);
+    // the error log replaced the RC report of its pair: a later RC of that channel is a new error with its own line
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
+    );
+}
+
+#[test]
+fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
+    const OLD: u32 = 0xc1d0_0001;
+    const NEW: u32 = 0xc1d0_0002;
+    let now_owns = |_| Some(NEW);
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    let p = log_payload(13, 0, 9, b"Graphics Exception");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    // while the channel lives, its owner is looked up by ChID
+    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+    // ChID 8 is freed (and could go to another client) before the drain: the report keeps the old owner
+    q.channel_freed(8, OLD);
+    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(OLD));
+    // the error log of the same (Xid, ChID) replacing the RC report keeps it too
+    let p = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(OLD));
+    q.pop();
+    // another channel's report is untouched
+    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+    q.pop();
+    // no channel, no owner
+    let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    q.channel_freed(u32::MAX, OLD);
+    assert_eq!(q.front().unwrap().owner_client(now_owns), None);
+    q.pop();
+    // a slot reused by a new report does not carry the old owner
+    for _ in 0..RING {
+        assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+        q.channel_freed(8, OLD);
+        q.pop();
+    }
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+}
+
+#[test]
+fn rate_limit_is_per_gpu_with_the_printk_defaults() {
+    let t0 = 1_000;
+    let mut a = XidQueue::new();
+    let mut b = XidQueue::new();
+    for _ in 0..RATELIMIT_BURST {
+        assert_eq!(a.admit(t0), (true, 0));
+    }
+    assert_eq!(a.admit(t0 + 1), (false, 0));
+    assert_eq!(a.admit(t0 + RATELIMIT_INTERVAL_NS), (false, 0));
+    // GPU A's burst does not suppress GPU B's first line
+    assert_eq!(b.admit(t0 + 2), (true, 0));
+    // the next window prints again and reports what the last one suppressed, once
+    assert_eq!(a.admit(t0 + RATELIMIT_INTERVAL_NS + 1), (true, 2));
+    assert_eq!(a.admit(t0 + RATELIMIT_INTERVAL_NS + 2), (true, 0));
+}

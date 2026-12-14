@@ -257,7 +257,7 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
 }
 
-/// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]), rate-limited.
+/// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]); the caller rate-limits per GPU ([`gsp_xid::XidQueue::admit`]).
 pub(crate) fn xid_line(line: &[u8]) {
     unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
 }
@@ -2500,7 +2500,8 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// A queued Xid is printed by the next event pass even when an RPC wait read it from MSGQ.
+    /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
+    /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`).
     fn xids_later(&self) {
         if self.running {
             unsafe { nv_rs_rmapi_engine_events_later() };

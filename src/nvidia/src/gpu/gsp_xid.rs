@@ -33,6 +33,10 @@ pub const RING: usize = 4;
 /// The longest line: the prefix with a 10-digit Xid, `pid=` with 10 digits, a 15-byte name, the 255-byte text and the
 /// root cause.
 pub const LINE_BYTES: usize = 384;
+/// `printk_ratelimit`'s defaults (`DEFAULT_RATELIMIT_INTERVAL` 5 s, `DEFAULT_RATELIMIT_BURST` 10), applied per GPU by
+/// [`XidQueue::admit`] so one GPU's Xid burst does not hide another GPU's lines.
+pub const RATELIMIT_INTERVAL_NS: u64 = 5_000_000_000;
+pub const RATELIMIT_BURST: u32 = 10;
 
 /// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
 /// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20.
@@ -103,6 +107,9 @@ pub struct XidReport {
     pub has_channel: bool,
     /// Built from `EVENT_RC_TRIGGERED`: no GSP-RM text.
     from_rc: bool,
+    /// The RM client of the channel when it was freed before this report was printed ([`XidQueue::channel_freed`]);
+    /// 0 while the channel still holds `chid`.
+    client: u32,
     engine: u32,
     fault_va: u64,
     text_len: u16,
@@ -116,11 +123,24 @@ impl XidReport {
         chid: 0,
         has_channel: false,
         from_rc: false,
+        client: 0,
         engine: 0,
         fault_va: 0,
         text_len: 0,
         text: [0; TEXT_BYTES],
     };
+
+    /// The RM client that owned the report's channel: the one recorded when the channel was freed, else
+    /// `chid_client(chid)` for the channel that holds the ChID now. `None` without a channel.
+    pub fn owner_client(&self, chid_client: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
+        if !self.has_channel {
+            None
+        } else if self.client != 0 {
+            Some(self.client)
+        } else {
+            chid_client(self.chid)
+        }
+    }
 }
 
 /// The Xids GSP-RM raised, from the event drain to the place that can name the channel's process. Valid all-zero, so
@@ -135,6 +155,10 @@ pub struct XidQueue {
     texted_chid: u32,
     /// Reports lost to a full ring.
     pub dropped: u32,
+    /// [`Self::admit`]'s window: its start, the lines it printed and the lines it suppressed.
+    limit_begin_ns: u64,
+    limit_printed: u32,
+    limit_missed: u32,
     line: [u8; LINE_BYTES],
 }
 
@@ -155,6 +179,9 @@ impl XidQueue {
             texted_xid: 0,
             texted_chid: 0,
             dropped: 0,
+            limit_begin_ns: 0,
+            limit_printed: 0,
+            limit_missed: 0,
             line: [0; LINE_BYTES],
         }
     }
@@ -162,22 +189,28 @@ impl XidQueue {
     /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued is replaced by it.
     /// `false` (and counted in `dropped`) when the ring is full.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
-        let Some(i) = self.queued_rc(e.xid, e.chid).or_else(|| self.alloc()) else {
+        let queued = self.queued_rc(e.xid, e.chid);
+        let Some(i) = queued.or_else(|| self.alloc()) else {
             return false;
         };
+        let has_channel = e.chid != u32::MAX;
         let r = &mut self.ring[i];
         r.xid = e.xid;
         r.prev_xid = e.prev_xid;
         r.chid = e.chid;
-        r.has_channel = e.chid != u32::MAX;
+        r.has_channel = has_channel;
         r.from_rc = false;
         r.engine = 0;
         r.fault_va = 0;
         idx::copy(&mut r.text, e.text);
         r.text_len = e.text.len().min(TEXT_BYTES) as u16;
-        self.texted = r.has_channel;
-        self.texted_xid = e.xid;
-        self.texted_chid = e.chid;
+        if queued.is_none() {
+            // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
+            r.client = 0;
+            self.texted = has_channel;
+            self.texted_xid = e.xid;
+            self.texted_chid = e.chid;
+        }
         true
     }
 
@@ -198,10 +231,44 @@ impl XidQueue {
         r.chid = rc.chid;
         r.has_channel = rc.gfid == 0;
         r.from_rc = true;
+        r.client = 0;
         r.engine = rc.engine;
         r.fault_va = rc.fault_va;
         r.text_len = 0;
         true
+    }
+
+    /// Channel `chid` of RM client `client` is freed: its queued reports keep that client as their owner, so a channel
+    /// that is given the same ChID before they are printed is not named in their lines.
+    pub fn channel_freed(&mut self, chid: u32, client: u32) {
+        for off in 0..usize::from(self.count) {
+            let r = &mut self.ring[(usize::from(self.head) + off) % RING];
+            if r.has_channel && r.chid == chid && r.client == 0 {
+                r.client = client;
+            }
+        }
+    }
+
+    /// `___ratelimit` with the `printk` defaults, kept per GPU: whether a line at `now_ns` prints, and the number of
+    /// lines the window that just closed suppressed (reported once, when the next window opens).
+    pub fn admit(&mut self, now_ns: u64) -> (bool, u32) {
+        let mut missed = 0;
+        if self.limit_begin_ns == 0 {
+            self.limit_begin_ns = now_ns;
+        }
+        if now_ns.saturating_sub(self.limit_begin_ns) > RATELIMIT_INTERVAL_NS {
+            missed = self.limit_missed;
+            self.limit_begin_ns = now_ns;
+            self.limit_printed = 0;
+            self.limit_missed = 0;
+        }
+        if self.limit_printed < RATELIMIT_BURST {
+            self.limit_printed += 1;
+            (true, missed)
+        } else {
+            self.limit_missed = self.limit_missed.saturating_add(1);
+            (false, missed)
+        }
     }
 
     /// The oldest queued report.
