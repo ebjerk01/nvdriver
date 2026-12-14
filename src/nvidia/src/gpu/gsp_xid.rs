@@ -270,7 +270,8 @@ impl XidQueue {
         }
     }
 
-    /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued is replaced by it.
+    /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued without its log
+    /// is replaced by it.
     /// `false` (and counted in `dropped`) when the ring is full.
     ///
     /// An empty text (`errString` starting with its NUL) neither replaces that RC report, which takes only the log's
@@ -283,11 +284,14 @@ impl XidQueue {
     /// When the RC report of this (Xid, ChID) already printed its line, of the channel that holds or last held the
     /// ChID, the log is that error's and adds no line: either order of the two events gives one line, with a print
     /// pass between them too. The next RC still prints, as do logs once that RC report's log has come.
+    ///
+    /// A log goes with the oldest RC report of its (Xid, ChID) whose log has not come: a printed one is older than
+    /// any still queued, so a second RC of the same (Xid, ChID) queued before the first one's log keeps its own line.
     pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
-        let queued = self.queued(e.xid, e.chid, |r| r.from_rc);
-        if queued.is_none() && self.take_printed_rc(e.xid, e.chid) {
+        if self.take_printed_rc(e.xid, e.chid) {
             return true;
         }
+        let queued = self.queued(e.xid, e.chid, |r| r.from_rc && !r.logged);
         if let Some(i) = queued.filter(|_| e.text.is_empty()) {
             // The RC report keeps its details and client; the log adds its `preemptiveRemovalPreviousXid`.
             self.ring[i].prev_xid = e.prev_xid;

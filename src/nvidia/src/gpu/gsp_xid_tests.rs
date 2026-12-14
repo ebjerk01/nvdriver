@@ -589,6 +589,46 @@ fn error_log_after_its_rc_printed_adds_no_second_line() {
     }
 }
 
+#[test]
+fn error_log_goes_with_the_oldest_rc_of_its_xid_and_chid() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let log = OsErrorLog::parse(&log).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let empty = OsErrorLog::parse(&empty).unwrap();
+    let fallback =
+        b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec();
+    let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    text.extend_from_slice(STOCK_MMU_TEXT);
+
+    // RC1 printed, then RC2 of the same (Xid, ChID) came before LOG1: LOG1 is RC1's and adds no line, RC2 keeps its
+    // own line, and LOG2 after it adds none either
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&log));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&log));
+    assert!(q.front().is_none());
+
+    // LOG2 before the next pass gives RC2's error the stock text
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&log));
+    assert!(q.push_os_error_log(&log));
+    assert_eq!(lines(&mut q, None), [&text[..]]);
+
+    // a queued RC whose (empty) log came is not the next log's: each error keeps its line, in order
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&empty));
+    assert!(q.push_rc_triggered(&rc));
+    assert!(q.push_os_error_log(&log));
+    assert_eq!(lines(&mut q, None), [&fallback[..], &text[..]]);
+}
+
 /// The oldest report's line, owned as `log_xids` owns it: by the process `chid_process` gives for a live channel.
 fn front_line(q: &mut XidQueue, chid_process: Option<ChannelProcess>) -> Vec<u8> {
     let process = q.front().unwrap().owner_process(|_| chid_process);
