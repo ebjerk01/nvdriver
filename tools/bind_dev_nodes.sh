@@ -57,6 +57,16 @@ record_alias_failure() {
     ALIAS_FAILED=1
 }
 
+# A raw rmmod without --unbind lets udev delete our node but leaves the bind mount on the alias. mountinfo then
+# shows the alias mount's root as "/<node>//deleted" on the filesystem mounted at /dev. Only that exact source
+# (this alias's own nvidia-rs node, deleted) counts as stale; any other mount stays unrelated.
+stale_alias_mount() {
+    awk -v dst="$1" -v dir="${1%/*}" -v root="/${2##*/}//deleted" '
+        $5 == dir { dev = $3 }
+        $5 == dst { mnt = $3 " " $4 }
+        END { exit !(dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
+}
+
 bind_one() {
     local src="$1"
     local dst="$2"
@@ -70,7 +80,7 @@ bind_one() {
     if mountpoint -q "$dst" 2>/dev/null; then
         local dst_dev
         dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
-        if [ "$dst_dev" = "$src_dev" ]; then
+        if [ "$dst_dev" = "$src_dev" ] && ! stale_alias_mount "$dst" "$src"; then
             return 0
         fi
         umount "$dst" || return 1
@@ -118,7 +128,8 @@ case "$MODE" in
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
             if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
-                if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+                if { [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; } &&
+                    ! stale_alias_mount "$dst" "$src"; then
                     echo "refusing unrelated mount at $dst" >&2
                     exit 1
                 fi
