@@ -2501,10 +2501,55 @@ impl Ga10xGsp {
     }
 
     /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
-    /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`).
-    fn xids_later(&self) {
-        if self.running {
+    /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`). Called again once the GPU is published, for
+    /// the Xids its boot queued while the retry skipped it.
+    pub(crate) fn xids_later(&self) {
+        if self.running && self.xid.front().is_some() {
             unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+    }
+
+    /// Prints the stock `NVRM: Xid` line of each queued Xid (`krcReportXid_IMPL`), rate-limited per GPU
+    /// ([`gsp_xid::XidQueue::admit`]). `owner_pid` gives the pid of the process whose RM client owned a report's
+    /// channel; the line names the process only when its name resolves too.
+    pub(crate) fn log_xids(
+        &mut self,
+        gpu: u32,
+        owner_pid: impl Fn(&gsp_xid::XidReport) -> Option<u32>,
+    ) {
+        while self.xid.front().is_some() {
+            let (print, missed) = self.xid.admit(now_ns());
+            if missed != 0 {
+                self.error(
+                    b"GSP-RM: Xid lines suppressed by the per-GPU rate limit (count)\0",
+                    u64::from(missed),
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if print {
+                let pid = self
+                    .xid
+                    .front()
+                    .and_then(&owner_pid)
+                    .filter(|&pid| pid != 0);
+                let mut name = [0u8; 16];
+                let mut owner = None;
+                if let Some(pid) = pid {
+                    let n = pid_comm(pid, &mut name);
+                    if n != 0 {
+                        owner = Some(gsp_xid::Owner {
+                            pid,
+                            name: &name[..n],
+                        });
+                    }
+                }
+                if let Some(line) = self.xid.format_front(gpu, owner) {
+                    xid_line(line);
+                }
+            }
+            self.xid.pop();
         }
     }
 
@@ -4277,6 +4322,12 @@ impl Ga10xGsp {
     }
 
     pub(crate) fn release_os(&mut self) {
+        // the Xids still queued: a failed boot or kernel-side RM setup never published the GPU, so the event retry never
+        // printed them, and the RPC waits of a teardown may have queued more. No process is named: the RM clients are
+        // gone or were never made
+        if self.xid.front().is_some() {
+            self.log_xids(unsafe { nv_rs_pci_gpu_id(self.pci) }, |_| None);
+        }
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
             self.vbios = ptr::null_mut();
@@ -5514,6 +5565,23 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
 #[cfg(test)]
 pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     with_test_transport_inner(true, 0, 0, true, run)
+}
+
+#[cfg(test)]
+#[test]
+fn fini_prints_the_xids_a_failed_boot_queued() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1;
+    // rpc_os_error_log_v17_00 of Xid 79 without a channel, as an init RPC wait reads it while the slot is BOOTING
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 79).unwrap();
+    fw::wr32(&mut p, 0x0c, u32::MAX).unwrap();
+    p[0x10..0x15].copy_from_slice(b"boot\0");
+    let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    assert!(gsp.xid.push_os_error_log(&log));
+    assert!(gsp.fini().dma_closed);
+    assert!(gsp.xid.front().is_none());
 }
 
 #[cfg(test)]

@@ -549,43 +549,11 @@ impl Ga10xGpu {
         if self.gsp.is_null() {
             return;
         }
-        let gsp = unsafe { &mut *self.gsp };
-        while gsp.xid.front().is_some() {
-            let (print, missed) = gsp.xid.admit(ga10x_gsp::now_ns());
-            if missed != 0 {
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GSP-RM: Xid lines suppressed by the per-GPU rate limit (count)\0",
-                    u64::from(missed),
-                    0,
-                    0,
-                    0,
-                );
-            }
-            if print {
-                let pid = gsp
-                    .xid
-                    .front()
-                    .and_then(|r| r.owner_client(|chid| self.objs.chid_client(chid)))
-                    .and_then(&client_pid)
-                    .filter(|&pid| pid != 0);
-                let mut name = [0u8; 16];
-                let mut owner = None;
-                if let Some(pid) = pid {
-                    let n = ga10x_gsp::pid_comm(pid, &mut name);
-                    if n != 0 {
-                        owner = Some(nv_rs_core::gpu::gsp_xid::Owner {
-                            pid,
-                            name: &name[..n],
-                        });
-                    }
-                }
-                if let Some(line) = gsp.xid.format_front(gpu, owner) {
-                    ga10x_gsp::xid_line(line);
-                }
-            }
-            gsp.xid.pop();
-        }
+        let objs = &self.objs;
+        unsafe { &mut *self.gsp }.log_xids(gpu, |r| {
+            r.owner_client(|chid| objs.chid_client(chid))
+                .and_then(&client_pid)
+        });
     }
 
     /// Channel `chid` of RM client `client` is being freed: Xids of it still queued keep `client` as their owner
@@ -2715,6 +2683,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
             }
+            // Xids an init RPC wait queued while the slot was BOOTING: the event retry found no published GPU then
+            unsafe { (*h.get().gsp).xids_later() };
             let _ = h.into_raw();
             #[cfg(not(test))]
             drop(publish_guard);
