@@ -2502,9 +2502,10 @@ impl Ga10xGsp {
 
     /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
     /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`). Called again once the GPU is published, for
-    /// the Xids its boot queued while the retry skipped it.
+    /// the Xids its boot queued while the retry skipped it. The reports are already decoded, so the retry prints them
+    /// whether or not the transport still runs (a failed optional control can stop it without failing the boot).
     pub(crate) fn xids_later(&self) {
-        if self.running && self.xid.front().is_some() {
+        if self.xid.front().is_some() {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
