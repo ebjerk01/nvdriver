@@ -467,6 +467,17 @@ fails a 3rd `cuCtxCreate` in one process, and a single NVENC session once anothe
 that to `60 ms` (stock `53 ms`) with clean zero checks; injected MMU faults produce no stock-format `NVRM: Xid`
 line; and `total_mem` is `123.75 MiB` above stock.
 
+### RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
+
+Compute/encode-only dGPU (every connector is wired to the Intel iGPU, no MUX) passed through to a QEMU guest on bare
+`master` `d801036d`. With the Ada boot ucode extracted by `tools/extract_gsp_boot_ucode.py --chip ad102`, GSP-RM
+`580.196.07` comes up about 1 s after booter-load; `nvidia-smi`, the CUDA parity suite (cuBLAS tensor, cuFFT,
+cuSPARSE, cuSOLVER, NVRTC, VMM, IPC) and smoke pass, 10/10 reloads run a full booter-unload (#720 not reproduced),
+NVENC runs 12/12 concurrent sessions and H.264/HEVC/AV1 through ffmpeg, and GSP-RM `615.71.09` also runs CUDA.
+Rough edges: no `/dev/nvidiactl` without the udev rule and `nvdriver-devnodes.service`, the first power sample after
+load reads `590.01 W` and `power.limit` reads N/A, the stock Vulkan ICD fails with `ERROR_INCOMPATIBLE_DRIVER`, and
+CUDA fault kernels (`trap`, `brkpt`, misaligned load) hang on `master` (fixed by #1542). sm_89 needs PTX JIT; sm_70 cubins do not run.
+
 ---
 
 ## Documentation
