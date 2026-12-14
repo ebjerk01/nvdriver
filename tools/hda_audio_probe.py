@@ -71,6 +71,9 @@ def parse_codec(text):
     return codec
 
 
+ELD_INT_KEYS = {"monitor_present", "eld_valid", "sad_count"}
+
+
 def parse_eld(text):
     """Parse one /proc/asound/cardN/eld#M.D file (tab-separated key/value lines)."""
     out = {}
@@ -79,7 +82,8 @@ def parse_eld(text):
         if not parts:
             continue
         key, val = parts[0], (parts[1].strip() if len(parts) > 1 else "")
-        out[key] = int(val) if re.fullmatch(r"-?\d+", val) else val
+        # only the numeric fields become ints; monitor_name stays text ("007" keeps its zeros)
+        out[key] = int(val) if key in ELD_INT_KEYS and re.fullmatch(r"-?\d+", val) else val
     return {"monitor_present": out.get("monitor_present"), "eld_valid": out.get("eld_valid"),
             "monitor_name": out.get("monitor_name"), "connection_type": out.get("connection_type"),
             "sad_count": out.get("sad_count")}
@@ -88,7 +92,7 @@ def parse_eld(text):
 def audio_bdf(gpu_bdf):
     if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", gpu_bdf):
         raise ValueError(f"bad PCI address: {gpu_bdf!r}")
-    return gpu_bdf[:-1] + "1"
+    return gpu_bdf[:-1].lower() + "1"  # sysfs names use lowercase hex
 
 
 def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=subprocess.run):
@@ -134,14 +138,20 @@ def summary(r):
         return f"{r['audio_bdf']}: no audio function"
     codec = r["codecs"][0] if r["codecs"] else {}
     pins = sum(len(c["pins"]) for c in r["codecs"])
-    pd = sum(d["pd"] for c in r["codecs"] for p in c["pins"] for d in p["devices"])
+    devs = [d for c in r["codecs"] for p in c["pins"] for d in p["devices"]]
+    if devs:  # per-device PD lines (printed only when the codec has dp_mst)
+        presence = str(sum(d["pd"] for d in devs))
+    elif r["elds"]:  # otherwise the ELD's monitor_present is the only presence observation
+        presence = f"{sum(1 for e in r['elds'].values() if e.get('monitor_present') == 1)}(eld)"
+    else:
+        presence = "n/a"
     eld = sum(1 for e in r["elds"].values() if e.get("eld_valid") == 1)
     pcm = " ".join(f"{d}:rc{r['pcm_test'][str(d)]['rc']}" if str(d) in r["pcm_test"] else str(d)
                    for d in r["pcm"])
     vid = codec.get("vendor_id")
     vid_s = f"0x{vid:08x}" if vid is not None else None
     return (f"{r['audio_bdf']} driver={r['driver']} card={r['card']} codec={vid_s} pins={pins} "
-            f"presence={pd} eld_valid={eld}/{len(r['elds'])} pcm=[{pcm}]")
+            f"presence={presence} eld_valid={eld}/{len(r['elds'])} pcm=[{pcm}]")
 
 
 def main(argv=None):

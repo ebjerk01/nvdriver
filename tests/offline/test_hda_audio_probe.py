@@ -106,10 +106,17 @@ class ParseTests(unittest.TestCase):
         e = hp.parse_eld(ELD_EMPTY)
         self.assertEqual((e["monitor_present"], e["eld_valid"], e["sad_count"]), (0, 0, None))
 
+    def test_numeric_looking_monitor_name_stays_text(self):
+        e = hp.parse_eld("monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\t007\nsad_count\t\t2\n")
+        self.assertEqual((e["monitor_name"], e["sad_count"]), ("007", 2))
+
     def test_bad_bdf(self):
         with self.assertRaises(ValueError):
             hp.audio_bdf("01:00.0")
         self.assertEqual(hp.audio_bdf("0000:01:00.0"), "0000:01:00.1")
+
+    def test_uppercase_bdf_matches_sysfs_name(self):
+        self.assertEqual(hp.audio_bdf("0000:0A:00.0"), "0000:0a:00.1")
 
 
 class ProbeTests(unittest.TestCase):
@@ -136,6 +143,15 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([c[3] for c in calls], ["hw:1,3", "hw:1,7"])
         self.assertEqual(r["pcm_test"]["7"], {"rc": 1, "stderr": "busy"})
         self.assertTrue(hp.summary(r).endswith("pcm=[3:rc0 7:rc1]"))
+
+    def test_presence_from_eld_without_device_lines(self):
+        # codecs without dp_mst print no "Dev NN: PD = ..." lines; the ELD is then the presence source
+        legacy = "\n".join(ln for ln in CODEC.splitlines() if "Dev 0" not in ln and "Devices:" not in ln) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            Path(p, "asound/card1/codec#0").write_text(legacy)
+            r = hp.probe("0000:01:00.0", s, p)
+        self.assertIn("presence=1(eld) eld_valid=1/2", hp.summary(r))
 
     def test_unbound_function_has_no_card(self):
         with tempfile.TemporaryDirectory() as d:
