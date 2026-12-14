@@ -28,8 +28,11 @@ pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
 pub const XID_FAST_PATH: u32 = 141;
 /// `rpc_os_error_log_v17_00.errString` (`char[0x100]`).
 pub const TEXT_BYTES: usize = 0x100;
-/// Reports queued between two event drains.
-pub const RING: usize = 4;
+/// Reports queued until the next print pass: one [`RATELIMIT_BURST`], the most lines [`XidQueue::admit`] lets a pass
+/// print, so a full ring drops only reports the per-GPU limit would suppress and every admitted Xid keeps its stock
+/// line and its channel's owner.
+pub const RING: usize = RATELIMIT_BURST as usize;
+const _: () = assert!(RING >= RATELIMIT_BURST as usize && RING <= u8::MAX as usize);
 /// The longest line: the prefix with a 10-digit Xid, `pid=` with 10 digits, a 15-byte name, the 255-byte text and the
 /// root cause.
 pub const LINE_BYTES: usize = 384;
@@ -153,7 +156,7 @@ pub struct XidQueue {
     texted: bool,
     texted_xid: u32,
     texted_chid: u32,
-    /// Reports lost to a full ring.
+    /// Reports lost to a full ring: more than one rate-limit burst waited for a print pass.
     pub dropped: u32,
     /// [`Self::admit`]'s window: its start, the lines it printed and the lines it suppressed.
     limit_begin_ns: u64,

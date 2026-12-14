@@ -2402,6 +2402,7 @@ impl Ga10xGsp {
                     if self.xid.push_os_error_log(&e) {
                         self.xids_later();
                     } else {
+                        // a full ring holds one rate-limit burst (`gsp_xid::RING`): the limit would suppress this line
                         unsafe {
                             nv_rs_ga10x_text(
                                 self.pci,

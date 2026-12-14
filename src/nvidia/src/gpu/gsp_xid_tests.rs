@@ -342,3 +342,38 @@ fn rate_limit_is_per_gpu_with_the_printk_defaults() {
     assert_eq!(a.admit(t0 + RATELIMIT_INTERVAL_NS + 1), (true, 2));
     assert_eq!(a.admit(t0 + RATELIMIT_INTERVAL_NS + 2), (true, 0));
 }
+
+#[test]
+fn ring_keeps_every_report_one_rate_limit_burst_admits() {
+    // One drain queues more distinct reports than a print pass can admit: each one the per-GPU limit admits is
+    // still queued, with its channel for the owner lookup, and only reports past the burst are dropped.
+    let mut q = XidQueue::new();
+    for chid in 0..RATELIMIT_BURST {
+        let p = log_payload(13, 0, chid, b"Graphics Exception");
+        assert!(
+            q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+            "report {chid} of a burst was dropped"
+        );
+    }
+    assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 99, 0)).unwrap()));
+    assert_eq!(q.dropped, 1);
+    let t0 = 1_000;
+    let mut printed = 0;
+    while let Some(r) = q.front() {
+        let (chid, has_channel) = (r.chid, r.has_channel);
+        assert!(has_channel);
+        if q.admit(t0).0 {
+            let line = q.format_front(GPU, Some(SOAK)).unwrap();
+            assert_eq!(
+                line,
+                b"NVRM: Xid (PCI:0000:01:00): 13, pid=3730, name=cuda-soak-fault, Graphics Exception",
+                "chid {chid}"
+            );
+            printed += 1;
+        }
+        q.pop();
+    }
+    assert_eq!(printed, RATELIMIT_BURST);
+    // the dropped report is one the same window would have suppressed
+    assert_eq!(q.admit(t0), (false, 0));
+}
