@@ -869,6 +869,9 @@ fn drop_mirror_slot(
         } else if e.class == 0x9096 && g.zbc_mutated {
             g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
+        // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
+        // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
+        g.purge_gsp_posted_events(client, Some(e.object));
         if release_fw {
             objs::obj_free(g, client, e.object);
         } else {
@@ -7185,6 +7188,8 @@ fn free_client(
             );
             if rm_free_confirmed(r) {
                 objs::client_free(g, client);
+                // the client's events posted before the free must not wake a later client with the same handle
+                g.purge_gsp_posted_events(client, None);
                 // GSP-RM confirmed the free: the root mirror is dead state now. Confirmation
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
@@ -10028,6 +10033,75 @@ mod tests {
         assert_eq!(rd(&sent, H + 4), compute);
         assert_eq!(rd(&sent, H + 0x10), 0);
         assert_eq!(rd(&sent, H + 0x0c), FLAG_CLIENT_RM | 1);
+    }
+
+    #[test]
+    fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        let gpu = 0x0007_0008u32;
+        let owner = 0x7778u64;
+        let client = 0xc1e0_0008u32;
+        let other = 0xc1e0_0009u32;
+        let compute = 0xc5c0_0008u32;
+        let event = 0x0079_0008u32;
+        let event2 = 0x0079_0009u32;
+        drop_client(gpu, client);
+        for (parent, object, class) in [
+            (0, client, CLASS_ROOT),
+            (client, compute, 0xc5c0),
+            (compute, event, 0x79),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let mut node = Node::new();
+        // `queued`: what the IRQ drain or an earlier RPC `wait()` read and gpu_events has not delivered yet
+        let mut free_with_queued = |queued: &[(u32, u32)], free: &mut dyn FnMut(&mut Node)| {
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+                for &(c, e) in queued {
+                    gsp.test_post_event(c, e);
+                }
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    free(&mut node);
+                    let g = ga10x::get(gpu).unwrap();
+                    let mut left = std::vec::Vec::new();
+                    while let Some(pe) = g.take_gsp_posted_event() {
+                        left.push((pe.client, pe.event));
+                    }
+                    left
+                })
+            })
+        };
+        let after_event_free = free_with_queued(
+            &[
+                (client, event),
+                (other, event),
+                (client, event2),
+                (client, event),
+            ],
+            &mut |node| {
+                assert_eq!(
+                    rm_free_object(&mut node.gpu_nice, client, compute, event, true),
+                    Some(Ok(0))
+                );
+            },
+        );
+        let after_client_free = free_with_queued(&after_event_free, &mut |node| {
+            assert_eq!(free_client(&mut node.gpu_nice, client, owner), 0);
+        });
+        drop_client(gpu, client);
+        // the freed event's posts go; another client's post for the same handle and the client's other event stay
+        assert_eq!(after_event_free, [(other, event), (client, event2)]);
+        // the freed client's posts go
+        assert_eq!(after_client_free, [(other, event)]);
     }
 
     #[test]

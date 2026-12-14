@@ -2546,6 +2546,28 @@ impl Ga10xGsp {
         Some(ev)
     }
 
+    /// Drops the queued `EVENT_POST_EVENT` records of `client` (with `Some(event)`, only those for its event `event`)
+    /// and keeps the rest in order. Called once GSP-RM confirmed the free: records it posted before the free (read by
+    /// that free's own `wait()` at the latest) would otherwise wait here for the next drain and wake whatever the
+    /// client allocates next under the same handle. Stock resolves each record by handle as it reads it
+    /// (`_kgspRpcPostEvent`), so none outlives the object. Returns the number dropped.
+    pub(crate) fn purge_posted_events(&mut self, client: u32, event: Option<u32>) -> usize {
+        let cap = POSTED_EVENT_RING;
+        let head = usize::from(self.posted_head);
+        let count = usize::from(self.posted_count);
+        let mut kept = 0usize;
+        for off in 0..count {
+            let ev = self.posted_events[(head + off) % cap];
+            if ev.client == client && event.is_none_or(|h| ev.event == h) {
+                continue;
+            }
+            self.posted_events[(head + kept) % cap] = ev;
+            kept += 1;
+        }
+        self.posted_count = kept as u16;
+        count - kept
+    }
+
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
     /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
     /// Stops before `posted_events` fills so distinct completions are never dropped.
@@ -5502,6 +5524,39 @@ impl Ga10xGsp {
         self.shm_read(self.queues.cmdq_entry(page), &mut b).unwrap();
         b.split_off(off)
     }
+
+    /// Queues an `EVENT_POST_EVENT` record for `(client, event)` as a drain or an RPC `wait()` does.
+    pub(crate) fn test_post_event(&mut self, client: u32, event: u32) {
+        assert!(self.push_posted_event(PostedEvent {
+            client,
+            event,
+            ..PostedEvent::default()
+        }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn purge_posted_events_keeps_the_order_of_other_records_across_the_wrap() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    // start two slots before the end of the ring so the queued records wrap
+    gsp.posted_head = (POSTED_EVENT_RING - 2) as u16;
+    for (client, event) in [(1, 0xa), (2, 0xa), (1, 0xb), (1, 0xa), (3, 0xa)] {
+        gsp.test_post_event(client, event);
+    }
+    // one event of client 1
+    assert_eq!(gsp.purge_posted_events(1, Some(0xa)), 2);
+    // all of client 3
+    assert_eq!(gsp.purge_posted_events(3, None), 1);
+    // nothing of a client without records
+    assert_eq!(gsp.purge_posted_events(4, None), 0);
+    let mut left = std::vec::Vec::new();
+    while let Some(ev) = gsp.take_posted_event() {
+        left.push((ev.client, ev.event));
+    }
+    assert_eq!(left, [(2, 0xa), (1, 0xb)]);
+    assert!(!gsp.has_posted_events());
 }
 
 #[cfg(test)]
