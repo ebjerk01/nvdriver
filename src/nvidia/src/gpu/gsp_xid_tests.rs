@@ -290,31 +290,31 @@ fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
 
 #[test]
 fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
-    const OLD: u32 = 0xc1d0_0001;
-    const NEW: u32 = 0xc1d0_0002;
+    const OLD: u32 = 3730;
+    const NEW: u32 = 4242;
     let now_owns = |_| Some(NEW);
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
     let p = log_payload(13, 0, 9, b"Graphics Exception");
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
     // while the channel lives, its owner is looked up by ChID
-    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
     // ChID 8 is freed (and could go to another client) before the drain: the report keeps the old owner
     q.channel_freed(8, OLD);
-    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(OLD));
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(OLD));
     // the error log of the same (Xid, ChID) replacing the RC report keeps it too
     let p = log_payload(31, 0, 8, STOCK_MMU_TEXT);
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
-    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(OLD));
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(OLD));
     q.pop();
     // another channel's report is untouched
-    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
     q.pop();
     // no channel, no owner
     let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
     q.channel_freed(u32::MAX, OLD);
-    assert_eq!(q.front().unwrap().owner_client(now_owns), None);
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), None);
     q.pop();
     // a slot reused by a new report does not carry the old owner
     for _ in 0..RING {
@@ -323,7 +323,7 @@ fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
         q.pop();
     }
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
-    assert_eq!(q.front().unwrap().owner_client(now_owns), Some(NEW));
+    assert_eq!(q.front().unwrap().owner_pid(now_owns), Some(NEW));
 }
 
 #[test]
@@ -378,11 +378,11 @@ fn ring_keeps_every_report_one_rate_limit_burst_admits() {
     assert_eq!(q.admit(t0), (false, 0));
 }
 
-/// Each queued report's owner (as [`XidReport::owner_client`] gives it with `now_owns` holding every ChID) and line.
+/// Each queued report's owner pid (as [`XidReport::owner_pid`] gives it with `now_owns` holding every ChID) and line.
 fn owned_lines(q: &mut XidQueue, now_owns: u32) -> Vec<(Option<u32>, Vec<u8>)> {
     let mut out = Vec::new();
     while let Some(r) = q.front() {
-        let owner = r.owner_client(|_| Some(now_owns));
+        let owner = r.owner_pid(|_| Some(now_owns));
         out.push((owner, q.format_front(GPU, None).unwrap().to_vec()));
         q.pop();
     }
@@ -391,8 +391,8 @@ fn owned_lines(q: &mut XidQueue, now_owns: u32) -> Vec<(Option<u32>, Vec<u8>)> {
 
 #[test]
 fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
-    const A: u32 = 0xc1d0_0001;
-    const B: u32 = 0xc1d0_0002;
+    const A: u32 = 3730;
+    const B: u32 = 4242;
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
     let empty = log_payload(31, 0, 8, b"");
@@ -443,8 +443,8 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
 
 #[test]
 fn reused_chid_rearms_nothing_from_the_earlier_channel() {
-    const A: u32 = 0xc1d0_0001;
-    const B: u32 = 0xc1d0_0002;
+    const A: u32 = 3730;
+    const B: u32 = 4242;
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
     text.extend_from_slice(STOCK_MMU_TEXT);
@@ -472,4 +472,27 @@ fn reused_chid_rearms_nothing_from_the_earlier_channel() {
     assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
     q.channel_allocated(u32::MAX);
     assert!(!q.front().unwrap().reused);
+}
+
+#[test]
+fn freed_channel_owner_is_its_process_not_a_client_handle() {
+    // The owner of a freed channel's report is the pid the channel was allocated with, kept in the report: an RM
+    // client handle saved instead could be given to a new client (an explicit `hClient` of a new root) and name that
+    // client's process.
+    const A_PID: u32 = 3730;
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    q.channel_freed(8, A_PID);
+    // whatever holds ChID 8 or any client handle now, the report names A's process
+    assert_eq!(q.front().unwrap().owner_pid(|_| Some(4242)), Some(A_PID));
+    assert_eq!(q.front().unwrap().owner_pid(|_| None), Some(A_PID));
+    q.pop();
+    // a channel freed without a known process (pid 0, a kernel-made channel) prints the no-owner form
+    assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
+    q.channel_freed(8, 0);
+    assert_eq!(q.front().unwrap().owner_pid(|_| Some(4242)), None);
+    assert_eq!(
+        lines(&mut q, None),
+        [b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
+    );
 }

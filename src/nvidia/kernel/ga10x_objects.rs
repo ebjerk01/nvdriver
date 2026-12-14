@@ -128,6 +128,8 @@ struct Chan {
     err_mem: u32,
     /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
     privileged: bool,
+    /// The `ProcessID` the channel was allocated with (`KernelChannel::ProcessID`): the pid its Xid lines name.
+    pid: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -244,12 +246,12 @@ impl Objects {
             .map(|c| c.tsg)
     }
 
-    /// The RM client of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `RES_GET_CLIENT`).
-    pub(crate) fn chid_client(&self, chid: u32) -> Option<u32> {
+    /// The `ProcessID` of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `KernelChannel::ProcessID`).
+    pub(crate) fn chid_pid(&self, chid: u32) -> Option<u32> {
         self.chan
             .iter()
             .find(|c| c.handle != 0 && c.chid == chid)
-            .map(|c| c.client)
+            .map(|c| c.pid)
     }
 
     pub(crate) fn chid_used(&self, i: usize) -> bool {
@@ -1057,7 +1059,7 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
-    g.xid_channel_freed(c.chid, c.client);
+    g.xid_channel_freed(c.chid, c.pid);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1099,6 +1101,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.privileged = false;
     c.userd_mem = 0;
     c.err_mem = 0;
+    c.pid = 0;
     g.mem.free(inst, 0x1000);
 }
 #[inline(never)]
@@ -1500,7 +1503,8 @@ pub(crate) fn channel_alloc(
         u32::from(admin) | notifier << 2 | 1 << 4,
     )
     .map_err(e)?;
-    fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+    let pid = unsafe { nv_rs_os_tgid() };
+    fw::wr32(p, l.process_id, pid).map_err(e)?;
     let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
@@ -1567,6 +1571,7 @@ pub(crate) fn channel_alloc(
         c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.privileged = admin;
+        c.pid = pid;
     }
     g.objs.chid_set(chid as usize, true);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
@@ -3006,11 +3011,13 @@ mod tests {
     }
 
     #[test]
-    fn freed_channel_xids_stay_apart_from_the_chid_reuser() {
+    fn freed_channel_xids_keep_their_process_when_chid_and_client_handle_are_reused() {
         use nv_rs_core::gpu::gsp_xid::{OsErrorLog, RcTriggered};
         let gpu_id = 0x0007_0006u32;
-        let (a, b) = (0xc1e0_000au32, 0xc1e0_000bu32);
+        // client A's handle is given to client B after A goes (an explicit `hClient`); B's channel gets A's ChID
+        let client = 0xc1e0_000au32;
         let (chan_a, chan_b) = (0xc56f_000au32, 0xc56f_000bu32);
+        let (pid_a, pid_b) = (3730u32, 4242u32);
         let mut rc = [0u8; 0x30];
         fw::wr32(&mut rc, 0x04, 8).unwrap();
         fw::wr32(&mut rc, 0x10, 31).unwrap();
@@ -3027,21 +3034,25 @@ mod tests {
                 let g = crate::ga10x::get(gpu_id).unwrap();
                 // the queue is reached again for each use: `g` reaches it too
                 let xid = || unsafe { &mut (*gsp).xid };
-                g.objs.test_seed_chan(0, a, a, chan_a, 8);
+                g.objs.test_seed_chan(0, client, client, chan_a, 8);
+                g.objs.chan[0].pid = pid_a;
                 assert!(xid().push_rc_triggered(&rc));
-                // channel A goes with its Xid still queued; ChID 8 goes to channel B, whose error log follows
-                obj_free(g, a, chan_a);
-                g.objs.test_seed_chan(1, b, b, chan_b, 8);
+                // channel A goes with its Xid still queued; ChID 8 and the client handle go to B, whose error log
+                // follows
+                obj_free(g, client, chan_a);
+                assert_eq!(g.objs.chan[0].pid, 0);
+                g.objs.test_seed_chan(1, client, client, chan_b, 8);
+                g.objs.chan[1].pid = pid_b;
                 g.xid_channel_allocated(8);
                 assert!(xid().push_os_error_log(&log));
                 let mut owners = std::vec::Vec::new();
                 while let Some(r) = xid().front() {
-                    owners.push((r.owner_client(|chid| g.objs.chid_client(chid)), r.chid));
+                    owners.push(r.owner_pid(|chid| g.objs.chid_pid(chid)));
                     xid().pop();
                 }
                 owners
             })
         });
-        assert_eq!(owners, [(Some(a), 8), (Some(b), 8)]);
+        assert_eq!(owners, [Some(pid_a), Some(pid_b)]);
     }
 }

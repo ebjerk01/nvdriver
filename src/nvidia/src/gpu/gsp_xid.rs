@@ -4,8 +4,8 @@
 //! 580.178.04, `kernel_gsp.c` / `kernel_rc.c` / `os_init.c`):
 //! - GSP-RM formats the message and sends it as `EVENT_OS_ERROR_LOG` ([`OsErrorLog`]). `_kgspRpcOsErrorLog` looks
 //!   up the channel (`runlistId`, `chid`) and passes the text to `nvErrorLog2_va` -> `krcReportXid_IMPL`, which
-//!   prints `NVRM: Xid (PCI:%04x:%02x:%02x): %d, pid=%s, name=%s, %s%s` with the pid and name of the process that
-//!   allocated the channel, or `NVRM: Xid (PCI:%04x:%02x:%02x): %d, %s%s` without a channel. The last `%s` is
+//!   prints `NVRM: Xid (PCI:%04x:%02x:%02x): %d, pid=%s, name=%s, %s%s` with the channel's `ProcessID` and its RM
+//!   client's process name, or `NVRM: Xid (PCI:%04x:%02x:%02x): %d, %s%s` without a channel. The last `%s` is
 //!   ` caused by previous Xid %d` for a preemptive removal (Xid 45) with a root cause, else empty.
 //! - GSP-RM's firmware reads `RmLogonRC`, which stock CPU-RM sends with the rest of its `nv-reg.h` defaults in
 //!   `SET_REGISTRY` (`RmPackageRegistry`).
@@ -92,7 +92,7 @@ impl<'a> OsErrorLog<'a> {
     }
 }
 
-/// The process a channel's RM client was allocated by (`RmClient::ProcID` and its name).
+/// The process that allocated a channel (`KernelChannel::ProcessID`) and its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner<'a> {
     pub pid: u32,
@@ -110,14 +110,15 @@ pub struct XidReport {
     pub has_channel: bool,
     /// Built from `EVENT_RC_TRIGGERED`: no GSP-RM text.
     from_rc: bool,
-    /// The report's channel was freed before the report was printed: its owner is `client` (0: none known), not the
+    /// The report's channel was freed before the report was printed: its owner is `pid` (0: none known), not the
     /// channel that holds `chid` now ([`XidQueue::channel_freed`], [`XidQueue::channel_allocated`]).
     freed: bool,
     /// `chid` went to a new channel after this report's channel was freed: no later event of that ChID pairs with
     /// this report ([`XidQueue::channel_allocated`]).
     reused: bool,
-    /// The RM client of the channel when it was freed; 0 while the channel still holds `chid`.
-    client: u32,
+    /// The `ProcessID` of the channel when it was freed: a process, not an RM client handle a new client can be given.
+    /// 0 while the channel still holds `chid`.
+    pid: u32,
     engine: u32,
     fault_va: u64,
     text_len: u16,
@@ -133,22 +134,22 @@ impl XidReport {
         from_rc: false,
         freed: false,
         reused: false,
-        client: 0,
+        pid: 0,
         engine: 0,
         fault_va: 0,
         text_len: 0,
         text: [0; TEXT_BYTES],
     };
 
-    /// The RM client that owned the report's channel: the one recorded when the channel was freed (`None` when none
-    /// was), else `chid_client(chid)` for the channel that holds the ChID now. `None` without a channel.
-    pub fn owner_client(&self, chid_client: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
+    /// The `ProcessID` of the report's channel: the one recorded when the channel was freed (`None` when none was),
+    /// else `chid_pid(chid)` for the channel that holds the ChID now. `None` without a channel.
+    pub fn owner_pid(&self, chid_pid: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
         if !self.has_channel {
             None
         } else if self.freed {
-            (self.client != 0).then_some(self.client)
+            (self.pid != 0).then_some(self.pid)
         } else {
-            chid_client(self.chid)
+            chid_pid(self.chid)
         }
     }
 
@@ -156,7 +157,7 @@ impl XidReport {
     fn new_lifetime(&mut self) {
         self.freed = false;
         self.reused = false;
-        self.client = 0;
+        self.pid = 0;
     }
 }
 
@@ -273,15 +274,16 @@ impl XidQueue {
         true
     }
 
-    /// Channel `chid` of RM client `client` is freed: its queued reports keep that client as their owner, so a channel
-    /// that is given the same ChID before they are printed is not named in their lines. A late event of the freed
-    /// channel still pairs with them until [`Self::channel_allocated`].
-    pub fn channel_freed(&mut self, chid: u32, client: u32) {
+    /// Channel `chid` with `ProcessID` `pid` is freed: its queued reports keep that process as their owner, so a
+    /// channel that is given the same ChID before they are printed is not named in their lines, and neither is an RM
+    /// client given the freed channel's client handle. A late event of the freed channel still pairs with them until
+    /// [`Self::channel_allocated`].
+    pub fn channel_freed(&mut self, chid: u32, pid: u32) {
         for off in 0..usize::from(self.count) {
             let r = &mut self.ring[(usize::from(self.head) + off) % RING];
             if r.has_channel && r.chid == chid && !r.freed {
                 r.freed = true;
-                r.client = client;
+                r.pid = pid;
             }
         }
     }
@@ -295,7 +297,7 @@ impl XidQueue {
             if r.has_channel && r.chid == chid {
                 if !r.freed {
                     r.freed = true;
-                    r.client = 0;
+                    r.pid = 0;
                 }
                 r.reused = true;
             }

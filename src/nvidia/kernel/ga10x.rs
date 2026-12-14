@@ -543,24 +543,21 @@ impl Ga10xGpu {
     }
 
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
-    /// pid and name of the process whose RM client allocated the channel when `client_pid` knows the client. The
-    /// lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
-    pub(crate) fn log_gsp_xids(&mut self, gpu: u32, client_pid: impl Fn(u32) -> Option<u32>) {
+    /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`). The lines are
+    /// rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]).
+    pub(crate) fn log_gsp_xids(&mut self, gpu: u32) {
         if self.gsp.is_null() {
             return;
         }
         let objs = &self.objs;
-        unsafe { &mut *self.gsp }.log_xids(gpu, |r| {
-            r.owner_client(|chid| objs.chid_client(chid))
-                .and_then(&client_pid)
-        });
+        unsafe { &mut *self.gsp }.log_xids(gpu, |r| r.owner_pid(|chid| objs.chid_pid(chid)));
     }
 
-    /// Channel `chid` of RM client `client` is being freed: Xids of it still queued keep `client` as their owner
+    /// Channel `chid` with `ProcessID` `pid` is being freed: Xids of it still queued keep `pid` as their owner
     /// ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_freed`]).
-    pub(crate) fn xid_channel_freed(&mut self, chid: u32, client: u32) {
+    pub(crate) fn xid_channel_freed(&mut self, chid: u32, pid: u32) {
         if !self.gsp.is_null() {
-            unsafe { (*self.gsp).xid.channel_freed(chid, client) };
+            unsafe { (*self.gsp).xid.channel_freed(chid, pid) };
         }
     }
 
