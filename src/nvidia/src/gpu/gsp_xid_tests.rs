@@ -450,6 +450,9 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
         owned_lines(&mut q, B),
         [(Some(A), blank.clone()), (Some(B), fallback.to_vec())]
     );
+    // B's error log, after B's RC printed, adds no line
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert!(q.front().is_none());
 
     // before ChID 8 goes to another channel, A's late RC still fills in A's empty report, with A's owner
     assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
@@ -509,6 +512,81 @@ fn freed_channel_owner_is_its_process_not_a_client_handle() {
         lines(&mut q, None),
         [b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec()]
     );
+}
+
+#[test]
+fn error_log_after_its_rc_printed_adds_no_second_line() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let log = OsErrorLog::parse(&log).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let empty = OsErrorLog::parse(&empty).unwrap();
+    let fallback =
+        b"NVRM: Xid (PCI:0000:01:00): 31, channel 0x00000008, engine 0x00000001, fault @ 0xde_adbe0000".to_vec();
+    let mut text = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
+    text.extend_from_slice(STOCK_MMU_TEXT);
+
+    // A print pass ran between the RC and its error log (the drain stopped at 64 events with the log still in MSGQ):
+    // the RC's line is the error's line and its log adds none
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&log));
+    assert!(q.front().is_none());
+    // the log took it: the next RC is a new error and prints, and so does the next log, which starts an error
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&log));
+    assert!(q.front().is_none());
+    assert!(q.push_os_error_log(&log));
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&text[..]]);
+
+    // an empty log after its printed RC adds no line either; an RC that filled in an empty log has had its log
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&empty));
+    assert!(q.front().is_none());
+    assert!(q.push_os_error_log(&empty));
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&log));
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&text[..]]);
+
+    // a freed channel's late log still goes with its printed RC; once ChID 8 is reused, a log is the new channel's
+    assert!(q.push_rc_triggered(&rc));
+    q.channel_freed(8, A);
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    assert!(q.push_os_error_log(&log));
+    assert!(q.front().is_none());
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&fallback[..]]);
+    q.channel_freed(8, A);
+    q.channel_allocated(8);
+    assert!(q.push_os_error_log(&log));
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None), [&text[..]]);
+
+    // an RC the rate limit suppressed printed nothing: its log gives the error's line
+    assert!(q.push_rc_triggered(&rc));
+    q.pop();
+    assert!(q.push_os_error_log(&log));
+    assert_eq!(lines(&mut q, None), [&text[..]]);
+
+    // the memory is bounded: a pass of RING printed RCs keeps all of them for their logs, the oldest go first after
+    for chid in 0..=RING as u32 {
+        assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, chid, 0)).unwrap()));
+        assert_eq!(lines(&mut q, None).len(), 1);
+    }
+    let p = log_payload(31, 0, 0, STOCK_MMU_TEXT);
+    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(lines(&mut q, None).len(), 1);
+    for chid in 1..=RING as u32 {
+        let p = log_payload(31, 0, chid, STOCK_MMU_TEXT);
+        assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+        assert!(q.front().is_none());
+    }
 }
 
 /// The oldest report's line, owned as `log_xids` owns it: by the process `chid_process` gives for a live channel.
