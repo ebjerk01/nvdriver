@@ -3020,7 +3020,7 @@ mod tests {
 
     #[test]
     fn freed_channel_xids_keep_their_process_when_chid_and_client_handle_are_reused() {
-        use nv_rs_core::gpu::gsp_xid::{OsErrorLog, RcTriggered};
+        use nv_rs_core::gpu::gsp_xid::{LogPush, OsErrorLog, RcTriggered};
         let gpu_id = 0x0007_0006u32;
         // client A's handle is given to client B after A goes (an explicit `hClient`); B's channel gets A's ChID
         let client = 0xc1e0_000au32;
@@ -3052,7 +3052,7 @@ mod tests {
                 g.objs.test_seed_chan(1, client, client, chan_b, 8);
                 g.objs.chan[1].process = proc_b;
                 g.xid_channel_allocated(8);
-                assert!(xid().push_os_error_log(&log));
+                assert_eq!(xid().push_os_error_log(&log), LogPush::Queued);
                 let mut owners = std::vec::Vec::new();
                 while let Some(r) = xid().front() {
                     owners.push(r.owner_process(|chid| g.objs.chid_process(chid)));

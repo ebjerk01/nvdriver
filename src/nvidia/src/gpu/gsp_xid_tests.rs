@@ -101,21 +101,27 @@ fn os_error_log_text_stops_at_nul_and_errstring() {
 fn error_log_text_gives_the_stock_line() {
     let mut q = XidQueue::new();
     let p = log_payload(31, 0, 0xa, STOCK_MMU_TEXT);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     let mut want = b"NVRM: Xid (PCI:0000:01:00): 31, pid=3730, name=cuda-soak-fault, ".to_vec();
     want.extend_from_slice(STOCK_MMU_TEXT);
     assert_eq!(lines(&mut q, Some(SOAK)), [want]);
 
     // no owner: `NVRM: Xid (PCI:%04x:%02x:%02x): %d, %s%s`
-    assert!(q.push_os_error_log(
-        &OsErrorLog::parse(&log_payload(
-            79,
-            0,
-            u32::MAX,
-            b"GPU has fallen off the bus."
-        ))
-        .unwrap()
-    ));
+    assert_ne!(
+        q.push_os_error_log(
+            &OsErrorLog::parse(&log_payload(
+                79,
+                0,
+                u32::MAX,
+                b"GPU has fallen off the bus."
+            ))
+            .unwrap()
+        ),
+        LogPush::Full
+    );
     assert!(!q.front().unwrap().has_channel);
     assert_eq!(
         lines(&mut q, None),
@@ -153,7 +159,10 @@ fn one_line_per_channel_error_in_either_event_order() {
 
     // error log first (GSP-RM logs before it notifies): the RC adds nothing
     let mut q = XidQueue::new();
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+        LogPush::Full
+    );
     assert!(!q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [want.clone()]);
     // the latch is spent: the next RC of that channel is a new error
@@ -163,12 +172,18 @@ fn one_line_per_channel_error_in_either_event_order() {
     // RC first, both in one drain: the text replaces the queued RC report
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(lines(&mut q, None), [want]);
 
     // a different channel's RC still gets its line
     let mut q = XidQueue::new();
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+        LogPush::Full
+    );
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 9, 0)).unwrap()));
     assert_eq!(lines(&mut q, None).len(), 2);
 }
@@ -182,14 +197,20 @@ fn empty_error_log_keeps_the_rc_fallback_in_either_event_order() {
 
     // error log first: the RC is not held back, it fills in the empty report
     let mut q = XidQueue::new();
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [fallback.to_vec()]);
 
     // RC first: the empty text does not replace the RC report
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(lines(&mut q, None), [fallback.to_vec()]);
 }
 
@@ -197,9 +218,15 @@ fn empty_error_log_keeps_the_rc_fallback_in_either_event_order() {
 fn empty_error_log_without_rc_still_names_the_xid() {
     let mut q = XidQueue::new();
     let text = log_payload(31, 0, 8, STOCK_MMU_TEXT);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()),
+        LogPush::Full
+    );
     let empty = log_payload(45, 31, 9, b"");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     // the empty log left the text's latch armed: its RC adds no line
     assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
     let mut want = b"NVRM: Xid (PCI:0000:01:00): 31, ".to_vec();
@@ -212,7 +239,10 @@ fn empty_error_log_without_rc_still_names_the_xid() {
         ]
     );
     // the RC that fills in an empty report keeps its root cause
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(45, 9, 0)).unwrap()));
     assert_eq!(
         lines(&mut q, None),
@@ -220,7 +250,10 @@ fn empty_error_log_without_rc_still_names_the_xid() {
     );
     // RC first: the empty log that follows adds its root cause to the RC report
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(45, 9, 0)).unwrap()));
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(
         lines(&mut q, None),
         [b"NVRM: Xid (PCI:0000:01:00): 45, channel 0x00000009, engine 0x00000001 caused by previous Xid 31".to_vec()]
@@ -231,9 +264,15 @@ fn empty_error_log_without_rc_still_names_the_xid() {
 fn preemptive_removal_names_its_root_cause() {
     let mut q = XidQueue::new();
     let p = log_payload(45, 31, 9, b"Ch 00000009, engmask 00000101");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     let p = log_payload(45, 0, 9, b"Ch 00000009");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(
         lines(&mut q, None),
         [
@@ -251,11 +290,17 @@ fn full_ring_drops_and_counts() {
     }
     assert!(!q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 99, 0)).unwrap()));
     let p = log_payload(13, 0, 99, b"Graphics Exception");
-    assert!(!q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(q.dropped, 2);
     // the queued RC of the same (Xid, ChID) is still replaced in a full ring
     let p = log_payload(31, 0, 2, STOCK_MMU_TEXT);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(lines(&mut q, None).len(), RING);
     q.pop();
     assert!(q.format_front(GPU, None).is_none());
@@ -294,7 +339,10 @@ fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(lines(&mut q, None).len(), 1);
     // the error log replaced the RC report of its pair: a later RC of that channel is a new error with its own line
     assert!(q.push_rc_triggered(&rc));
@@ -312,7 +360,10 @@ fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap()));
     let p = log_payload(13, 0, 9, b"Graphics Exception");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     // while the channel lives, its owner is looked up by ChID
     assert_eq!(q.front().unwrap().owner_process(now_owns), Some(NEW));
     // ChID 8 is freed (and could go to another client) before the drain: the report keeps the old owner
@@ -320,7 +371,10 @@ fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
     assert_eq!(q.front().unwrap().owner_process(now_owns), Some(OLD));
     // the error log of the same (Xid, ChID) replacing the RC report keeps it too
     let p = log_payload(31, 0, 8, STOCK_MMU_TEXT);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(q.front().unwrap().owner_process(now_owns), Some(OLD));
     q.pop();
     // another channel's report is untouched
@@ -328,7 +382,10 @@ fn freed_channel_keeps_its_owner_when_the_chid_is_reused() {
     q.pop();
     // no channel, no owner
     let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     q.channel_freed(u32::MAX, OLD);
     assert_eq!(q.front().unwrap().owner_process(now_owns), None);
     q.pop();
@@ -366,8 +423,9 @@ fn ring_keeps_every_report_one_rate_limit_burst_admits() {
     let mut q = XidQueue::new();
     for chid in 0..RATELIMIT_BURST {
         let p = log_payload(13, 0, chid, b"Graphics Exception");
-        assert!(
+        assert_ne!(
             q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+            LogPush::Full,
             "report {chid} of a burst was dropped"
         );
     }
@@ -424,7 +482,10 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
     assert!(q.push_rc_triggered(&rc));
     q.channel_freed(8, A);
     q.channel_allocated(8);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+        LogPush::Full
+    );
     assert!(!q.push_rc_triggered(&rc));
     assert_eq!(
         owned_lines(&mut q, B),
@@ -435,14 +496,20 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
     assert!(q.push_rc_triggered(&rc));
     q.channel_freed(8, A);
     q.channel_allocated(8);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(
         owned_lines(&mut q, B),
         [(Some(A), fallback.to_vec()), (Some(B), blank.clone())]
     );
 
     // A's empty error log is queued: B's RC does not fill it in or take A's owner
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     q.channel_freed(8, A);
     q.channel_allocated(8);
     assert!(q.push_rc_triggered(&rc));
@@ -451,11 +518,17 @@ fn reused_chid_keeps_each_channel_lifetimes_reports_apart() {
         [(Some(A), blank.clone()), (Some(B), fallback.to_vec())]
     );
     // B's error log, after B's RC printed, adds no line
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::RcPrinted
+    );
     assert!(q.front().is_none());
 
     // before ChID 8 goes to another channel, A's late RC still fills in A's empty report, with A's owner
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty).unwrap()),
+        LogPush::Full
+    );
     q.channel_freed(8, A);
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(owned_lines(&mut q, B), [(Some(A), fallback.to_vec())]);
@@ -470,8 +543,9 @@ fn reused_chid_rearms_nothing_from_the_earlier_channel() {
 
     // A's text armed the latch and A's RC never came: B's RC of the same (Xid, ChID) is B's own error
     let mut q = XidQueue::new();
-    assert!(
-        q.push_os_error_log(&OsErrorLog::parse(&log_payload(31, 0, 8, STOCK_MMU_TEXT)).unwrap())
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&log_payload(31, 0, 8, STOCK_MMU_TEXT)).unwrap()),
+        LogPush::Full
     );
     q.channel_freed(8, A);
     q.channel_allocated(8);
@@ -487,7 +561,10 @@ fn reused_chid_rearms_nothing_from_the_earlier_channel() {
     assert_eq!(owned_lines(&mut q, B), [(None, fallback.to_vec())]);
     // a report without a channel is not touched
     let p = log_payload(79, 0, u32::MAX, b"GPU has fallen off the bus.");
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     q.channel_allocated(u32::MAX);
     assert!(!q.front().unwrap().reused);
 }
@@ -531,26 +608,26 @@ fn error_log_after_its_rc_printed_adds_no_second_line() {
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
     assert!(q.front().is_none());
     // the log took it: the next RC is a new error and prints, and so does the next log, which starts an error
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
     assert!(q.front().is_none());
-    assert!(q.push_os_error_log(&log));
+    assert_ne!(q.push_os_error_log(&log), LogPush::Full);
     assert!(!q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&text[..]]);
 
     // an empty log after its printed RC adds no line either; an RC that filled in an empty log has had its log
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&empty));
+    assert_eq!(q.push_os_error_log(&empty), LogPush::RcPrinted);
     assert!(q.front().is_none());
-    assert!(q.push_os_error_log(&empty));
+    assert_ne!(q.push_os_error_log(&empty), LogPush::Full);
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&log));
+    assert_ne!(q.push_os_error_log(&log), LogPush::Full);
     assert!(!q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&text[..]]);
 
@@ -558,20 +635,20 @@ fn error_log_after_its_rc_printed_adds_no_second_line() {
     assert!(q.push_rc_triggered(&rc));
     q.channel_freed(8, A);
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
     assert!(q.front().is_none());
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
     q.channel_freed(8, A);
     q.channel_allocated(8);
-    assert!(q.push_os_error_log(&log));
+    assert_ne!(q.push_os_error_log(&log), LogPush::Full);
     assert!(!q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&text[..]]);
 
     // an RC the rate limit suppressed printed nothing: its log gives the error's line
     assert!(q.push_rc_triggered(&rc));
     q.pop();
-    assert!(q.push_os_error_log(&log));
+    assert_ne!(q.push_os_error_log(&log), LogPush::Full);
     assert_eq!(lines(&mut q, None), [&text[..]]);
 
     // the memory is bounded: a pass of RING printed RCs keeps all of them for their logs, the oldest go first after
@@ -580,11 +657,17 @@ fn error_log_after_its_rc_printed_adds_no_second_line() {
         assert_eq!(lines(&mut q, None).len(), 1);
     }
     let p = log_payload(31, 0, 0, STOCK_MMU_TEXT);
-    assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+    assert_ne!(
+        q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+        LogPush::Full
+    );
     assert_eq!(lines(&mut q, None).len(), 1);
     for chid in 1..=RING as u32 {
         let p = log_payload(31, 0, chid, STOCK_MMU_TEXT);
-        assert!(q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()));
+        assert_eq!(
+            q.push_os_error_log(&OsErrorLog::parse(&p).unwrap()),
+            LogPush::RcPrinted
+        );
         assert!(q.front().is_none());
     }
 }
@@ -607,25 +690,25 @@ fn error_log_goes_with_the_oldest_rc_of_its_xid_and_chid() {
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
     assert!(q.front().is_none());
 
     // LOG2 before the next pass gives RC2's error the stock text
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(lines(&mut q, None), [&fallback[..]]);
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&log));
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::RcPrinted);
+    assert_eq!(q.push_os_error_log(&log), LogPush::Queued);
     assert_eq!(lines(&mut q, None), [&text[..]]);
 
     // a queued RC whose (empty) log came is not the next log's: each error keeps its line, in order
     let mut q = XidQueue::new();
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&empty));
+    assert_eq!(q.push_os_error_log(&empty), LogPush::Queued);
     assert!(q.push_rc_triggered(&rc));
-    assert!(q.push_os_error_log(&log));
+    assert_eq!(q.push_os_error_log(&log), LogPush::Queued);
     assert_eq!(lines(&mut q, None), [&fallback[..], &text[..]]);
 }
 

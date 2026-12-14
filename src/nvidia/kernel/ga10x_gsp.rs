@@ -2391,23 +2391,7 @@ impl Ga10xGsp {
             function::EVENT_OS_ERROR_LOG => {
                 // rpc_os_error_log_v17_00: exceptType, prevXid, runlistId, chid, errString
                 if let Some(e) = gsp_xid::OsErrorLog::parse(p) {
-                    self.last_os_error = e.xid;
-                    if self.xid.push_os_error_log(&e) {
-                        self.xids_later();
-                    } else {
-                        // a full ring holds one rate-limit burst (`gsp_xid::RING`): the limit would suppress this line
-                        unsafe {
-                            nv_rs_ga10x_text(
-                                self.pci,
-                                b"GSP-RM error log: Xid, runlist, chid\0".as_ptr(),
-                                e.xid,
-                                e.runlist,
-                                e.chid,
-                                e.text.as_ptr(),
-                                e.text.len() as u32,
-                            )
-                        };
-                    }
+                    self.os_error_log(&e);
                 }
             }
             function::EVENT_RC_TRIGGERED => {
@@ -2492,6 +2476,37 @@ impl Ga10xGsp {
             ),
         }
         Ok(())
+    }
+
+    /// Queues an `EVENT_OS_ERROR_LOG` for its `NVRM: Xid` line. A log that gets no such line keeps GSP-RM's text in a
+    /// `ga10x:` line, which Xid parsers do not count: the log of an RC whose fallback line already printed (that line
+    /// has none of the text), and a log a full ring drops.
+    fn os_error_log(&mut self, e: &gsp_xid::OsErrorLog<'_>) {
+        self.last_os_error = e.xid;
+        let (what, b): (&[u8], u32) = match self.xid.push_os_error_log(e) {
+            gsp_xid::LogPush::Queued => {
+                self.xids_later();
+                return;
+            }
+            gsp_xid::LogPush::RcPrinted if e.text.is_empty() && e.prev_xid == 0 => return,
+            gsp_xid::LogPush::RcPrinted => (
+                b"GSP-RM error log of a printed Xid: Xid, previous Xid, chid\0",
+                e.prev_xid,
+            ),
+            // a full ring holds one rate-limit burst (`gsp_xid::RING`): the limit would suppress this line
+            gsp_xid::LogPush::Full => (b"GSP-RM error log: Xid, runlist, chid\0", e.runlist),
+        };
+        unsafe {
+            nv_rs_ga10x_text(
+                self.pci,
+                what.as_ptr(),
+                e.xid,
+                b,
+                e.chid,
+                e.text.as_ptr(),
+                e.text.len() as u32,
+            )
+        };
     }
 
     /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
@@ -5544,9 +5559,62 @@ fn fini_prints_the_xids_a_failed_boot_queued() {
     fw::wr32(&mut p, 0x0c, u32::MAX).unwrap();
     p[0x10..0x15].copy_from_slice(b"boot\0");
     let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
-    assert!(gsp.xid.push_os_error_log(&log));
+    assert_eq!(gsp.xid.push_os_error_log(&log), gsp_xid::LogPush::Queued);
     assert!(gsp.fini().dma_closed);
     assert!(gsp.xid.front().is_none());
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    /// The last line `nv_rs_ga10x_text` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
+    fn nv_rs_test_last_text_line(out: *mut u8, len: u32) -> u32;
+}
+
+#[cfg(test)]
+#[test]
+fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let last_text = || {
+        let mut line = [0u8; 512];
+        let n = unsafe { nv_rs_test_last_text_line(line.as_mut_ptr(), line.len() as u32) };
+        std::vec::Vec::from(&line[..n as usize])
+    };
+    let mut rc = [0u8; 0x30];
+    fw::wr32(&mut rc, 0x04, 8).unwrap();
+    fw::wr32(&mut rc, 0x10, 31).unwrap();
+    let rc = gsp_xid::RcTriggered::parse(&rc).unwrap();
+    // rpc_os_error_log_v17_00 of the same (Xid, ChID), runlist 1
+    let mut p = [0u8; 0x20];
+    fw::wr32(&mut p, 0x00, 31).unwrap();
+    fw::wr32(&mut p, 0x08, 1).unwrap();
+    fw::wr32(&mut p, 0x0c, 8).unwrap();
+    let empty = p;
+    p[0x10..0x15].copy_from_slice(b"late\0");
+    let log = gsp_xid::OsErrorLog::parse(&p).unwrap();
+    let empty = gsp_xid::OsErrorLog::parse(&empty).unwrap();
+    let _ = last_text();
+
+    // the RC printed its fallback line before its log came: the log adds no Xid line and its text is kept
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.log_xids(0x0000_0100, |_| None);
+    gsp.os_error_log(&log);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(
+        last_text(),
+        b"ga10x: GSP-RM error log of a printed Xid: Xid, previous Xid, chid 31 0 8: late"
+    );
+    // an empty late log has nothing to keep
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.log_xids(0x0000_0100, |_| None);
+    gsp.os_error_log(&empty);
+    assert!(gsp.xid.front().is_none());
+    assert_eq!(last_text(), b"");
+    // a log whose RC is still queued gives that report its Xid line, not a text line
+    assert!(gsp.xid.push_rc_triggered(&rc));
+    gsp.os_error_log(&log);
+    assert!(gsp.xid.front().is_some());
+    assert_eq!(last_text(), b"");
 }
 
 #[cfg(test)]

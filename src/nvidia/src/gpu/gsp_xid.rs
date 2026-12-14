@@ -93,6 +93,17 @@ impl<'a> OsErrorLog<'a> {
     }
 }
 
+/// What [`XidQueue::push_os_error_log`] did with an error log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogPush {
+    /// Queued for its line, or taken by the queued RC report of its error.
+    Queued,
+    /// The RC report of its error already printed the error's line: the log adds no `NVRM: Xid` line.
+    RcPrinted,
+    /// The ring is full (counted in `dropped`).
+    Full,
+}
+
 /// The process that allocated a channel (`KernelChannel::ProcessID`) and its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner<'a> {
@@ -271,8 +282,7 @@ impl XidQueue {
     }
 
     /// Queues GSP-RM's own text. An `EVENT_RC_TRIGGERED` report of the same (Xid, ChID) still queued without its log
-    /// is replaced by it.
-    /// `false` (and counted in `dropped`) when the ring is full.
+    /// is replaced by it. [`LogPush::Full`] (and counted in `dropped`) when the ring is full.
     ///
     /// An empty text (`errString` starting with its NUL) neither replaces that RC report, which takes only the log's
     /// previous Xid, nor holds back the RC still to come: the RC's channel, engine and fault address say more. Without an RC the empty report is still queued, as
@@ -283,23 +293,24 @@ impl XidQueue {
     ///
     /// When the RC report of this (Xid, ChID) already printed its line, of the channel that holds or last held the
     /// ChID, the log is that error's and adds no line: either order of the two events gives one line, with a print
-    /// pass between them too. The next RC still prints, as do logs once that RC report's log has come.
+    /// pass between them too ([`LogPush::RcPrinted`]). The next RC still prints, as do logs once that RC report's log
+    /// has come.
     ///
     /// A log goes with the oldest RC report of its (Xid, ChID) whose log has not come: a printed one is older than
     /// any still queued, so a second RC of the same (Xid, ChID) queued before the first one's log keeps its own line.
-    pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> bool {
+    pub fn push_os_error_log(&mut self, e: &OsErrorLog<'_>) -> LogPush {
         if self.take_printed_rc(e.xid, e.chid) {
-            return true;
+            return LogPush::RcPrinted;
         }
         let queued = self.queued(e.xid, e.chid, |r| r.from_rc && !r.logged);
         if let Some(i) = queued.filter(|_| e.text.is_empty()) {
             // The RC report keeps its details and client; the log adds its `preemptiveRemovalPreviousXid`.
             self.ring[i].prev_xid = e.prev_xid;
             self.ring[i].logged = true;
-            return true;
+            return LogPush::Queued;
         }
         let Some(i) = queued.or_else(|| self.alloc()) else {
-            return false;
+            return LogPush::Full;
         };
         let has_channel = e.chid != u32::MAX;
         let r = &mut self.ring[i];
@@ -321,7 +332,7 @@ impl XidQueue {
             self.texted_xid = e.xid;
             self.texted_chid = e.chid;
         }
-        true
+        LogPush::Queued
     }
 
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
