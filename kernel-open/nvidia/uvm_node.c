@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -14,6 +15,7 @@
 #include <linux/numa.h>
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
@@ -65,6 +67,27 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
 /* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
 static bool nv_rs_uvm_proc_exists;
+/* Bumped under nv_rs_uvm_lock whenever the built-in tree is created or removed, so a
+ * registration can tell that its unlocked lookup raced with a tree change. */
+static unsigned int nv_rs_uvm_proc_gen;
+
+/* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
+ * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
+ * up from init's root rather than the caller's, which a chroot or mount namespace can hide.
+ * May block on path lookup: call it with no driver locks held. */
+static bool nv_rs_uvm_proc_tree_exists(void)
+{
+    struct path root, existing;
+    int err;
+
+    get_fs_root(init_task.fs, &root);
+    err = vfs_path_lookup(root.dentry, root.mnt, "proc/driver/nvidia-uvm", 0, &existing);
+    path_put(&root);
+    if (err)
+        return false;
+    path_put(&existing);
+    return true;
+}
 
 /* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
  * GPU's RM objects and GSP-RM's RPC channel. The fault worker trylocks both in this order.
@@ -721,6 +744,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     void *mm_other = NULL;
     bool mm_same = false;
     bool proc_checked = false, proc_exists = false;
+    unsigned int proc_gen = 0;
     size_t size = 0;
     u8 *buf = NULL;
     int route, rc;
@@ -755,8 +779,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     for (;;) {
-        struct path existing;
-
         nv_rs_rmapi_node_lock();
         if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
             nv_rs_rmapi_node_unlock();
@@ -765,16 +787,16 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             kvfree(buf);
             return -ERESTARTSYS;
         }
-        if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live || proc_checked)
+        if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
+            (proc_checked && proc_gen == nv_rs_uvm_proc_gen))
             break;
 
-        /* The caller's mount namespace can block path lookup, so drop both locks.
-         * The tree can change before we reacquire them and attempt creation. */
+        /* Path lookup can block, so drop both locks for it. If the built-in tree is
+         * created or removed meanwhile, the result may describe that tree: look again. */
+        proc_gen = nv_rs_uvm_proc_gen;
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();
-        proc_exists = kern_path("/proc/driver/nvidia-uvm", LOOKUP_FOLLOW, &existing) == 0;
-        if (proc_exists)
-            path_put(&existing);
+        proc_exists = nv_rs_uvm_proc_tree_exists();
         proc_checked = true;
     }
     if (proc_checked)
@@ -953,6 +975,7 @@ static void nv_rs_uvm_proc_root_remove(void)
     proc_remove(nv_rs_uvm_proc_root);
     nv_rs_uvm_proc_root = NULL;
     nv_rs_uvm_proc_gpus = NULL;
+    nv_rs_uvm_proc_gen++;
 }
 
 /* uvm_procfs_init */
@@ -965,6 +988,7 @@ static int nv_rs_uvm_proc_root_create(void)
     nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
     if (!nv_rs_uvm_proc_root)
         return -ENOMEM;
+    nv_rs_uvm_proc_gen++;
     nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
     if (!nv_rs_uvm_proc_gpus ||
         !proc_mkdir_mode("cpu", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root)) {
