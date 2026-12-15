@@ -13,6 +13,9 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/numa.h>
+#include <linux/pid.h>
+#include <linux/pid_namespace.h>
+#include <linux/rcupdate.h>
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/task.h>
@@ -73,14 +76,33 @@ static unsigned int nv_rs_uvm_proc_gen;
 
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
- * up from init's root rather than the caller's, which a chroot or mount namespace can hide.
+ * up from PID 1's root rather than the caller's, which a chroot or mount namespace can hide.
+ * Not init_task's: from Linux 7.3 that is a private nullfs root, not the host's. The root is
+ * taken as proc_root_link does (task_lock, then get_fs_root on task->fs).
  * May block on path lookup: call it with no driver locks held. */
 static bool nv_rs_uvm_proc_tree_exists(void)
 {
+    struct task_struct *init;
     struct path root, existing;
+    bool have_root = false;
     int err;
 
-    get_fs_root(init_task.fs, &root);
+    rcu_read_lock();
+    init = pid_task(find_pid_ns(1, &init_pid_ns), PIDTYPE_PID);
+    if (init)
+        get_task_struct(init);
+    rcu_read_unlock();
+    if (!init)
+        return false;
+    task_lock(init);
+    if (init->fs) {
+        get_fs_root(init->fs, &root);
+        have_root = true;
+    }
+    task_unlock(init);
+    put_task_struct(init);
+    if (!have_root)
+        return false;
     err = vfs_path_lookup(root.dentry, root.mnt, "proc/driver/nvidia-uvm", 0, &existing);
     path_put(&root);
     if (err)
