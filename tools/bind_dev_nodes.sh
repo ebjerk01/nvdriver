@@ -81,7 +81,9 @@ bind_one() {
     if mountpoint -q "$dst" 2>/dev/null; then
         local dst_dev
         dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
-        if [ "$dst_dev" = "$src_dev" ] && ! stale_alias_mount "$dst" "$src"; then
+        # A mount with the source's device number still opens the live device, stale or not: keep it rather
+        # than unmount it and risk leaving the alias offline if the new bind fails.
+        if [ "$dst_dev" = "$src_dev" ]; then
             return 0
         fi
         umount "$dst" || return 1

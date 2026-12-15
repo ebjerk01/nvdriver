@@ -613,7 +613,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
-                 modeset_entry=None, stale=None, stale_fs="0:5"):
+                 modeset_entry=None, stale=None, stale_fs="0:5", rdev=None):
+        real_stat = shutil.which("stat")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -677,6 +678,12 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     'fi\n'
                 )
                 command.chmod(0o755)
+            if rdev:
+                # Regular files all report device 0:0; rdev gives an alias another "%t:%T" for stat.
+                cases = "".join(f'  {alias}) echo {value}; exit 0;;\n' for alias, value in rdev.items())
+                (root / "bin/stat").write_text("#!/bin/sh\nfor path do :; done\ncase \"${path##*/}\" in\n"
+                                               f"{cases}esac\nexec {real_stat} \"$@\"\n")
+                (root / "bin/stat").chmod(0o755)
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
@@ -735,9 +742,17 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertEqual(proc.stdout, "")
                 self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
-    def test_stale_alias_is_replaced_on_bind_and_dropped_on_unbind(self):
+    def test_stale_alias_with_the_live_device_number_is_kept_on_bind(self):
+        # The stale mount still opens the live device: --bind leaves it, so a failed rebind cannot drop the alias.
         stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
         proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
+
+    def test_stale_alias_is_replaced_on_bind_and_dropped_on_unbind(self):
+        stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale,
+                                    rdev={"nvidia-uvm": "c3:1"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         mutations = [line for line in calls if not line.startswith("mountpoint ")]
         self.assertEqual(len(mutations), 2, calls)
