@@ -2,6 +2,7 @@
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
+#include <linux/acpi.h>
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cache.h>
@@ -660,6 +661,8 @@ struct nv_rs_rmapi_file {
     /* Deferred free so hardirq fast-post can drop `nv_rs_fast_nonstall_lock` before waking. */
     struct rcu_head rcu;
 };
+#define NV_RS_RMAPI_GCX_GC6 0x1   /* PDB_PROP_GPU_RTD3_GC6_SUPPORTED */
+#define NV_RS_RMAPI_GCX_GCOFF 0x2 /* PDB_PROP_GPU_RTD3_GCOFF_SUPPORTED or _LEGACY_GCOFF_SUPPORTED */
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
     char name[32];
@@ -685,6 +688,8 @@ struct nv_rs_rmapi_gpu_node {
     u32 irq;
     bool is_platform;
     atomic_t runtime_start_users;
+    /* NV_RS_RMAPI_GCX_*: GC6 / GC-OFF support from the GSP-RM static config (nv_rs_rmapi_set_gcx_support). */
+    atomic_t gcx_support;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -1449,9 +1454,30 @@ static const char *nv_rs_idle_pstate_mode_str(int mode)
     return mode == 1 ? "low-power" : "active";
 }
 
+/* nv_platform_supports_s0ix (580.178.04 nv.c): the FADT's LOW_POWER_S0 (S0 idle) flag. */
+static bool nv_rs_platform_supports_s0ix(void)
+{
+#if defined(CONFIG_ACPI)
+    return (acpi_gbl_FADT.flags & ACPI_FADT_LOW_POWER_S0) != 0;
+#else
+    return false;
+#endif
+}
+
+static const char *nv_rs_supported_str(bool supported)
+{
+    return supported ? "Supported" : "Not Supported";
+}
+
+/* nv_procfs_read_power (580.178.04 nv-procfs.c) with rm_get_power_info's values, then nvdriver's own lines.
+ * GC6 / GC-OFF: RmGetGpuGcxSupport, from the GSP-RM static config; "Not Supported" without one (stock's
+ * PDB_PROP_GPU_UNIX_DYNAMIC_POWER_SUPPORTED is clear before Turing). S0ix status: s0ix_pm_enabled, never set
+ * here (no EnableS0ixPowerManagement). Dynamic Boost: os_get_dynamic_boost_support answers "Not Supported"
+ * when NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO is NOT_SUPPORTED, and this driver does not serve it. */
 static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
+    int gcx = node ? atomic_read(&node->gcx_support) : 0;
     int mode = node ? atomic_read(&node->idle_pstate_mode) : 0;
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
@@ -1460,18 +1486,22 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     (void)v;
     seq_puts(m, "Runtime D3 status:          Not supported\n");
     seq_puts(m, "Video Memory:               Active\n");
+    seq_puts(m, "\nGPU Hardware Support:\n");
+    seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
+    seq_printf(m, " Video Memory Off:          %s\n\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GCOFF));
+    seq_puts(m, "S0ix Power Management:\n");
+    seq_printf(m, " Platform Support:          %s\n", nv_rs_supported_str(nv_rs_platform_supports_s0ix()));
+    seq_puts(m, " Status:                    Disabled\n\n");
+    seq_puts(m, "Notebook Dynamic Boost:     Not Supported\n\n");
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
     if (cap_mw > 0)
-        seq_printf(m, "Power Limit Override:       %llu.%03llu W (%lld mW)\n\n",
+        seq_printf(m, "Power Limit Override:       %llu.%03llu W (%lld mW)\n",
                    (unsigned long long)cap_mw / 1000ULL,
                    (unsigned long long)cap_mw % 1000ULL, (long long)cap_mw);
     else
-        seq_puts(m, "Power Limit Override:       Default\n\n");
-    seq_puts(m, "GPU Hardware Support:\n");
-    seq_puts(m, " Video Memory Self Refresh: Supported\n");
-    seq_puts(m, " Video Memory Off:          Supported\n");
+        seq_puts(m, "Power Limit Override:       Default\n");
     return 0;
 }
 
@@ -10659,6 +10689,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
         atomic_set(&node->tensor_fp32_rate, 0);
+        atomic_set(&node->gcx_support, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
@@ -10729,54 +10760,71 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     return minor;
 }
 
+/* The live node of gpu_id, or NULL. The caller holds nv_rs_rmapi_gpu_dev_lock. */
+static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_live_gpu_node_locked(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id)
+            return &nv_rs_rmapi_gpu_nodes[i];
+    }
+    return NULL;
+}
+
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw)
 {
+    struct nv_rs_rmapi_gpu_node *node;
     unsigned long flags;
-    int i;
 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
-            atomic_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_mode, idle_mode ? 1 : 0);
-            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_transitions, (s64)transitions);
-            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].idle_pstate_total_secs, (s64)idle_secs);
-            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].power_cap_mw, (s64)power_cap_mw);
-            break;
-        }
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node) {
+        atomic_set(&node->idle_pstate_mode, idle_mode ? 1 : 0);
+        atomic64_set(&node->idle_pstate_transitions, (s64)transitions);
+        atomic64_set(&node->idle_pstate_total_secs, (s64)idle_secs);
+        atomic64_set(&node->power_cap_mw, (s64)power_cap_mw);
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
 {
+    struct nv_rs_rmapi_gpu_node *node;
     unsigned long flags;
-    int i;
 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
-            atomic64_set(&nv_rs_rmapi_gpu_nodes[i].power_cap_mw, (s64)power_cap_mw);
-            break;
-        }
-    }
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic64_set(&node->power_cap_mw, (s64)power_cap_mw);
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate)
 {
+    struct nv_rs_rmapi_gpu_node *node;
     unsigned long flags;
-    int i;
 
     if (rate > 2)
         rate = 0;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
-            atomic_set(&nv_rs_rmapi_gpu_nodes[i].tensor_fp32_rate, (int)rate);
-            break;
-        }
-    }
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic_set(&node->tensor_fp32_rate, (int)rate);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic_set(&node->gcx_support,
+                   (gc6 ? NV_RS_RMAPI_GCX_GC6 : 0) | (gcoff ? NV_RS_RMAPI_GCX_GCOFF : 0));
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 

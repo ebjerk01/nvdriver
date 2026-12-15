@@ -209,7 +209,8 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
-/// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
+/// GSP-RM reports (the UVM node finds GPUs by UUID), and its GC6 / GC-OFF support for `/proc/.../power`. The caller
+/// holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_facts(
     gpu_id: u32,
@@ -217,8 +218,10 @@ pub(crate) unsafe fn ga10x_facts(
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
+    gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
 ) {
     unsafe {
+        nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
@@ -416,6 +419,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
