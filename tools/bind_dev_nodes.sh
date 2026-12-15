@@ -59,12 +59,13 @@ record_alias_failure() {
 
 # A raw rmmod without --unbind lets udev delete our node but leaves the bind mount on the alias. mountinfo then
 # shows the alias mount's root as "/<node>//deleted" on the filesystem mounted at /dev. Only that exact source
-# (this alias's own nvidia-rs node, deleted) counts as stale; any other mount stays unrelated.
+# (this alias's own nvidia-rs node, deleted) counts as stale; any other mount stays unrelated. More than one
+# record at the alias means an overmount: the visible one cannot be told from a hidden one, so none is stale.
 stale_alias_mount() {
     awk -v dst="$1" -v dir="${1%/*}" -v root="/${2##*/}//deleted" '
         $5 == dir { dev = $3 }
-        $5 == dst { mnt = $3 " " $4 }
-        END { exit !(dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
+        $5 == dst { mnt = $3 " " $4; n++ }
+        END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
 }
 
 bind_one() {

@@ -646,7 +646,10 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             # Stale aliases: the mount on the alias names its root (source) as the kernel prints it.
             if stale is not None:
                 lines = [f"22 1 0:5 / {root}/dev rw,nosuid shared:2 - devtmpfs udev rw"]
-                for mount_id, (alias, mount_root) in enumerate(stale.items(), 30):
+                # A tuple of roots gives several records at one alias, in that order (an overmount).
+                records = [(alias, mount_root) for alias, roots in stale.items()
+                           for mount_root in ((roots,) if isinstance(roots, str) else roots)]
+                for mount_id, (alias, mount_root) in enumerate(records, 30):
                     lines.append(f"{mount_id} 22 {stale_fs} {mount_root} {root}/dev/{alias} "
                                  "rw,nosuid shared:2 - devtmpfs udev rw")
                 (root / "proc/self").mkdir()
@@ -718,6 +721,18 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                                             stale={"nvidia-uvm": mount_root}, stale_fs=fs)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("refusing unrelated mount", proc.stderr)
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_stale_record_hidden_by_another_mount(self):
+        # Two records at the alias (an unrelated mount over or under our deleted node's bind): ambiguous, refused.
+        for roots in (("/nvidia-rs-uvm//deleted", "/nvidia-uvm"), ("/nvidia-uvm", "/nvidia-rs-uvm//deleted"),
+                      ("/nvidia-rs-uvm//deleted", "/nvidia-rs-uvm//deleted")):
+            with self.subTest(roots=roots):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                            stale={"nvidia-uvm": roots})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("refusing unrelated mount", proc.stderr)
+                self.assertEqual(proc.stdout, "")
                 self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_stale_alias_is_replaced_on_bind_and_dropped_on_unbind(self):
