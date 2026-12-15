@@ -10,7 +10,9 @@ that snd_hda_codec_hdmi reads from the codec. This tool records both, read-only:
 
 --pcm-test plays silence (aplay, S16_LE, 2 ch, 48 kHz) on every playback device of
 the card, which opens the HDMI stream; it writes nothing else. It needs root or the
-audio group (otherwise aplay reports "Cannot get card index"). Exit status: 0 when
+audio group (otherwise aplay reports "Cannot get card index"). Before and after each
+aplay the card index must still belong to the audio function (/sys/class/sound/cardN/device);
+otherwise that device's result is rc null with the reason, not aplay's. Exit status: 0 when
 the audio function exists, 2 when the GPU has no function 1.
 """
 import argparse
@@ -95,6 +97,12 @@ def audio_bdf(gpu_bdf):
     return gpu_bdf[:-1].lower() + "1"  # sysfs names use lowercase hex
 
 
+def card_function(sys_root, card):
+    """PCI function that ALSA card index `card` belongs to now, or None when there is no such card."""
+    link = Path(sys_root, "class/sound", f"card{card}", "device")
+    return os.path.basename(os.path.realpath(link)) if link.exists() else None
+
+
 def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=subprocess.run):
     fn1 = audio_bdf(gpu_bdf)
     dev = Path(sys_root, "bus/pci/devices", fn1)
@@ -121,14 +129,22 @@ def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=su
         result["elds"][f.name[len("eld#"):]] = parse_eld(f.read_text(errors="replace"))
     result["pcm"] = sorted(int(p.name[3:-1]) for p in asound.glob("pcm*p") if p.name[3:-1].isdigit())
     if pcm_test:
+        # The function can be unbound or removed and its card index reused by another card: an aplay result
+        # counts only when the index belongs to this function both before and after the attempt.
+        moved = {"rc": None, "stderr": f"card index {card} no longer maps to {fn1}"}
         for d in result["pcm"]:
-            cmd = ["aplay", "-q", "-D", f"hw:{card},{d}", "-f", "S16_LE", "-c", "2", "-r", "48000",
-                   "-d", "1", "/dev/zero"]
-            try:
-                r = runner(cmd, capture_output=True, text=True, timeout=15)
-                result["pcm_test"][str(d)] = {"rc": r.returncode, "stderr": (r.stderr or "").strip()[:200]}
-            except (OSError, subprocess.TimeoutExpired) as e:
-                result["pcm_test"][str(d)] = {"rc": None, "stderr": str(e)[:200]}
+            entry = moved
+            if card_function(sys_root, card) == fn1:
+                cmd = ["aplay", "-q", "-D", f"hw:{card},{d}", "-f", "S16_LE", "-c", "2", "-r", "48000",
+                       "-d", "1", "/dev/zero"]
+                try:
+                    r = runner(cmd, capture_output=True, text=True, timeout=15)
+                    entry = {"rc": r.returncode, "stderr": (r.stderr or "").strip()[:200]}
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    entry = {"rc": None, "stderr": str(e)[:200]}
+                if card_function(sys_root, card) != fn1:
+                    entry = moved
+            result["pcm_test"][str(d)] = dict(entry)
     return result
 
 

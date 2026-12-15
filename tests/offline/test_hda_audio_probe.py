@@ -58,6 +58,14 @@ ELD_VALID = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tTest Sink\nco
 ELD_EMPTY = "monitor_present\t\t0\neld_valid\t\t0\n"
 
 
+def map_card(sysr, card, bdf):
+    """Point /sys/class/sound/cardN/device at PCI function `bdf`, as ALSA does for the card's parent."""
+    entry = Path(sysr, "class/sound", f"card{card}")
+    entry.mkdir(parents=True, exist_ok=True)
+    (entry / "device").unlink(missing_ok=True)
+    (entry / "device").symlink_to(Path(sysr, "bus/pci/devices", bdf))
+
+
 def tree(root, driver="snd_hda_intel", card=1, with_fn1=True):
     sysr, procr = Path(root, "sys"), Path(root, "proc")
     if with_fn1:
@@ -76,6 +84,7 @@ def tree(root, driver="snd_hda_intel", card=1, with_fn1=True):
         for d in (3, 7):
             (asound / f"pcm{d}p").mkdir()
         (asound / "pcm2c").mkdir()
+        map_card(sysr, card, "0000:01:00.1")
     else:
         (sysr / "bus/pci/devices").mkdir(parents=True)
     return str(sysr), str(procr)
@@ -143,6 +152,33 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([c[3] for c in calls], ["hw:1,3", "hw:1,7"])
         self.assertEqual(r["pcm_test"]["7"], {"rc": 1, "stderr": "busy"})
         self.assertTrue(hp.summary(r).endswith("pcm=[3:rc0 7:rc1]"))
+
+    def test_pcm_test_not_verified_when_card_index_moves_to_another_device(self):
+        calls = []
+
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+
+            def runner(cmd, **kw):
+                # The function goes away during the first attempt and card 1 now belongs to another device.
+                calls.append(cmd)
+                map_card(s, 1, "0000:02:00.1")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=runner)
+        self.assertEqual([c[3] for c in calls], ["hw:1,3"])  # no attempt on the reassigned index
+        for dev in ("3", "7"):
+            self.assertEqual(r["pcm_test"][dev], {"rc": None, "stderr": "card index 1 no longer maps to 0000:01:00.1"})
+        self.assertTrue(hp.summary(r).endswith("pcm=[3:rcNone 7:rcNone]"))
+
+    def test_pcm_test_skips_card_index_that_has_gone(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            Path(s, "class/sound/card1/device").unlink()
+            r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=lambda cmd, **kw: calls.append(cmd))
+        self.assertEqual(calls, [])
+        self.assertEqual({k: v["rc"] for k, v in r["pcm_test"].items()}, {"3": None, "7": None})
 
     def test_presence_from_eld_without_device_lines(self):
         # codecs without dp_mst print no "Dev NN: PD = ..." lines; the ELD is then the presence source
