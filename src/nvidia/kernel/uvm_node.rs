@@ -20,7 +20,7 @@ use nv_rs_core::uvm::va_space::{
     GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, Vma,
     FILE_CHANNELS, FILE_RANGES,
 };
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -82,6 +82,10 @@ unsafe extern "C" {
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_uvm_tools_lock();
+    fn nv_rs_uvm_tools_unlock();
+    fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
+    fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -3196,6 +3200,118 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
     }
+}
+
+/// [`tools::ToolsIo`] of the kernel: the C adapter copies to and from user memory; the VA space and
+/// the managed backing (`MANAGED_RANGES`) are read under `nv_rs_uvm_lock`, which the caller of
+/// [`nv_rs_uvm_file_tools_copy`] does not hold.
+struct KernelToolsIo {
+    file: *mut UvmFile,
+}
+
+impl tools::ToolsIo for KernelToolsIo {
+    fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
+        unsafe { nv_rs_uvm_copy_to_user(user, bytes.as_ptr().cast(), bytes.len()) == 0 }
+    }
+
+    fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
+        unsafe { nv_rs_uvm_copy_from_user(bytes.as_mut_ptr().cast(), user, bytes.len()) == 0 }
+    }
+
+    fn uuid_table(&mut self, command: u32, table: &mut [u8]) {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            (*self.file).fill_processor_uuid_table(command, table);
+            nv_rs_uvm_tools_unlock();
+        }
+    }
+
+    fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            let result = managed_tools_access(self.file, target, bytes, is_write);
+            nv_rs_uvm_tools_unlock();
+            nv_rs_uvm_cond_resched();
+            result
+        }
+    }
+}
+
+/// With `nv_rs_uvm_lock` held: copy `bytes` to (`is_write`) or from the CPU page backing `target`
+/// in a managed range of `file` (`MANAGED_RANGES`: every managed page is a CPU page from `mmap` on).
+/// `bytes` ends inside that page.
+fn managed_tools_access(
+    file: *mut UvmFile,
+    target: u64,
+    bytes: &mut [u8],
+    is_write: bool,
+) -> NvStatus {
+    if !unsafe { &*file }.tools_page_is_managed(target) {
+        return status::INVALID_ADDRESS;
+    }
+    let owner = file as usize;
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let Some(range) = ranges.iter().find(|r| {
+        r.active
+            && r.owner == owner
+            && target >= r.base
+            && (target - r.base) / PAGE_4K < u64::from(r.pages)
+    }) else {
+        return status::INVALID_ADDRESS;
+    };
+    let offset = (target % PAGE_4K) as usize;
+    if offset + bytes.len() > PAGE_4K as usize || range.cpu_pages.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let page = unsafe { ptr::read(range.cpu_pages.add(((target - range.base) / PAGE_4K) as usize)) };
+    if page.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let backing =
+        unsafe { slice::from_raw_parts_mut(page.cast::<u8>().add(offset), bytes.len()) };
+    if is_write {
+        nv_rs_core::le::idx::copy(backing, bytes);
+    } else {
+        nv_rs_core::le::idx::copy(bytes, backing);
+    }
+    status::OK
+}
+
+/// Completes `UVM_TOOLS_READ/WRITE_PROCESS_MEMORY` and `UVM_TOOLS_GET_PROCESSOR_UUID_TABLE(_V2)`
+/// after [`nv_rs_uvm_file_ioctl`] has run them (`uvm::tools::finish`), with a staging buffer of
+/// [`tools::STAGE_BYTES`]; does nothing for any other command. Returns 0, or -EINVAL for a bad
+/// argument.
+///
+/// # Safety
+/// `file` was initialized and stays open; `block` holds `length` bytes. The caller holds neither
+/// the RM node lock nor `nv_rs_uvm_lock`: this takes `nv_rs_uvm_lock` itself, between user copies.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_tools_copy(
+    file: *mut UvmFile,
+    command: u32,
+    block: *mut u8,
+    length: usize,
+) -> i32 {
+    if !tools::copies_user_memory(command) {
+        return 0;
+    }
+    if !valid(file) || block.is_null() {
+        return EINVAL;
+    }
+    unsafe {
+        let block = slice::from_raw_parts_mut(block, length);
+        let stage = nv_rs_uvm_kvzalloc(tools::STAGE_BYTES).cast::<u8>();
+        let staging = if stage.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts_mut(stage, tools::STAGE_BYTES))
+        };
+        tools::finish(&mut KernelToolsIo { file }, command, block, staging);
+        if !stage.is_null() {
+            nv_rs_uvm_kvfree(stage.cast());
+        }
+    }
+    0
 }
 
 /// nvidia_rs dma-buf export by GPU virtual address: the RM memory object of `[va, va + len)` in this UVM file's

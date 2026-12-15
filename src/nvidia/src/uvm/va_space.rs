@@ -2532,6 +2532,37 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
+    /// `uvm_tools_get_processor_uuid_table_common` (`uvm_tools.c`): `table` (the whole user table,
+    /// [`super::tools::uuid_table_bytes`]) zeroed, the CPU UUID at index 0 and each registered GPU's
+    /// UUID at its processor id value. No SMC partitions here, so the parent and the GPU UUID are the
+    /// same and the GPU is sub-processor 0 of its parent.
+    pub fn fill_processor_uuid_table(&self, command: u32, table: &mut [u8]) {
+        crate::le::idx::zero(table);
+        crate::le::idx::copy(&mut table[..16], &CPU_UUID);
+        for gpu in self.gpus.iter().flatten() {
+            if let Some(slot) = super::tools::uuid_table_slot(command, gpu.properties.id) {
+                let at = slot * 16;
+                if let Some(entry) = table.get_mut(at..at + 16) {
+                    crate::le::idx::copy(entry, &gpu.properties.uuid);
+                }
+            }
+        }
+    }
+
+    /// `uvm_va_block_find_create_managed` for tools access (`uvm_tools.c`
+    /// `tools_access_process_memory`): the page of `address` lies in a managed VA range.
+    pub fn tools_page_is_managed(&self, address: u64) -> bool {
+        self.find(address & !(PAGE_SIZE - 1)).is_some_and(|index| {
+            matches!(
+                self.ranges[index],
+                Some(Range {
+                    kind: RangeKind::Managed { .. },
+                    ..
+                })
+            )
+        })
+    }
+
     /// True iff `[base, base + length - 1]` (non-empty, no overflow) is completely covered
     /// by contiguous `RangeKind::Managed` ranges.
     fn is_managed_byte_range(&self, base: u64, length: u64) -> bool {
@@ -3383,6 +3414,20 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1
     }
 
+    /// [`VaSpace::fill_processor_uuid_table`]; false when this file is not a VA space.
+    pub fn fill_processor_uuid_table(&self, command: u32, table: &mut [u8]) -> bool {
+        if !self.is_va_space() {
+            return false;
+        }
+        self.va_space.fill_processor_uuid_table(command, table);
+        true
+    }
+
+    /// [`VaSpace::tools_page_is_managed`]; false when this file is not a VA space.
+    pub fn tools_page_is_managed(&self, address: u64) -> bool {
+        self.is_va_space() && self.va_space.tools_page_is_managed(address)
+    }
+
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -3691,39 +3736,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ALLOC_SEMAPHORE_POOL => {
                 self.alloc_semaphore_pool(environment, backend, block)?
             }
-            // uvm_tools.c:2440-2619: zero-length transfer succeeds with bytes=0; non-zero
-            // validates user buffer and managed VA block residency.
-            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY | ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY => {
-                let buffer = get64(block, 0);
-                let size = get64(block, 8);
-                let target_va = get64(block, 16);
-                let is_write = command == ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY;
-                put64(block, 24, 0);
-                if size == 0 {
-                    status::OK
-                } else if is_write && buffer == 0 {
-                    status::INVALID_ARGUMENT
-                } else if target_va.checked_add(size).is_none() || buffer == 0 {
-                    status::INVALID_ADDRESS
-                } else {
-                    if self.is_managed_byte_range(target_va, size) {
-                        put64(block, 24, size);
-                        status::OK
-                    } else {
-                        status::INVALID_ADDRESS
-                    }
-                }
-            }
-            // uvm_tools.c:2673-2732: copies CPU + registered GPU UUID table to user tablePtr.
-            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE
-            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => {
-                let table_ptr = get64(block, 0);
-                if table_ptr == 0 {
-                    status::INVALID_ADDRESS
-                } else {
-                    status::OK
-                }
-            }
+            // uvm_tools.c tools_access_process_memory and uvm_tools_get_processor_uuid_table_common
+            // copy to and from user memory, which stock does with the VA space lock dropped. Here the
+            // request has passed the route's init check; `uvm::tools::finish` runs it after the
+            // adapter has released its locks and writes the final rmStatus.
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY
+            | ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY
+            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE
+            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => status::OK,
             // MPS server/client registration (uvm_ioctl.h UVM_REGISTER_MPS_SERVER / CLIENT).
             ioctl::UVM_REGISTER_MPS_SERVER => {
                 let num_gpus = get32(block, 0x200);
