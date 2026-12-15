@@ -37,6 +37,7 @@ struct nv_rs_external_map_diagnostic {
     u64 mapped_bytes;
 };
 
+#define NV_RS_UVM_REGISTER_GPU 0x25
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
 extern size_t nv_rs_uvm_file_size(void);
@@ -61,6 +62,10 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
+static unsigned int nv_rs_uvm_proc_live;
+/* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
+static bool nv_rs_uvm_proc_exists;
+
 /* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
  * GPU's RM objects and GSP-RM's RPC channel. The fault worker trylocks both in this order.
  * The kernel calls our .mmap and vm_ops->close under mmap_lock. The RM ioctl pins user
@@ -715,6 +720,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     struct file *target_file = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
+    bool proc_checked = false, proc_exists = false;
     size_t size = 0;
     u8 *buf = NULL;
     int route, rc;
@@ -748,14 +754,31 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
-    nv_rs_rmapi_node_lock();
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+    for (;;) {
+        struct path existing;
+
+        nv_rs_rmapi_node_lock();
+        if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+            nv_rs_rmapi_node_unlock();
+            if (target_file)
+                fput(target_file);
+            kvfree(buf);
+            return -ERESTARTSYS;
+        }
+        if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live || proc_checked)
+            break;
+
+        /* The caller's mount namespace can block path lookup, so drop both locks.
+         * The tree can change before we reacquire them and attempt creation. */
+        mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();
-        if (target_file)
-            fput(target_file);
-        kvfree(buf);
-        return -ERESTARTSYS;
+        proc_exists = kern_path("/proc/driver/nvidia-uvm", LOOKUP_FOLLOW, &existing) == 0;
+        if (proc_exists)
+            path_put(&existing);
+        proc_checked = true;
     }
+    if (proc_checked)
+        nv_rs_uvm_proc_exists = proc_exists;
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, &diagnostic);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
@@ -909,7 +932,6 @@ void nv_rs_uvm_procfs_remove_gpu(u32 slot);
 static struct proc_dir_entry *nv_rs_uvm_proc_root;
 static struct proc_dir_entry *nv_rs_uvm_proc_gpus;
 static struct nv_rs_uvm_procfs_gpu nv_rs_uvm_proc_gpu[NV_RS_UVM_PROCFS_SLOTS];
-static unsigned int nv_rs_uvm_proc_live;
 
 /* gpu_info_print_common, non-debug part. */
 static int nv_rs_uvm_proc_gpu_info_show(struct seq_file *m, void *v)
@@ -925,34 +947,31 @@ static int nv_rs_uvm_proc_gpu_info_show(struct seq_file *m, void *v)
     return 0;
 }
 
-/* uvm_procfs_init */
-static void nv_rs_uvm_proc_root_create(void)
-{
-    struct path existing;
-
-    if (kern_path("/proc/driver/nvidia-uvm", LOOKUP_FOLLOW, &existing) == 0) {
-        path_put(&existing);
-        pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm already exists; skipping built-in UVM procfs\n");
-        return;
-    }
-    nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
-    if (!nv_rs_uvm_proc_root)
-        return;
-    nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
-    if (!nv_rs_uvm_proc_gpus ||
-        !proc_mkdir_mode("cpu", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root)) {
-        proc_remove(nv_rs_uvm_proc_root);
-        nv_rs_uvm_proc_root = NULL;
-        nv_rs_uvm_proc_gpus = NULL;
-    }
-}
-
 /* uvm_procfs_exit */
 static void nv_rs_uvm_proc_root_remove(void)
 {
     proc_remove(nv_rs_uvm_proc_root);
     nv_rs_uvm_proc_root = NULL;
     nv_rs_uvm_proc_gpus = NULL;
+}
+
+/* uvm_procfs_init */
+static int nv_rs_uvm_proc_root_create(void)
+{
+    if (nv_rs_uvm_proc_exists) {
+        pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm already exists; skipping built-in UVM procfs\n");
+        return 0;
+    }
+    nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
+    if (!nv_rs_uvm_proc_root)
+        return -ENOMEM;
+    nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
+    if (!nv_rs_uvm_proc_gpus ||
+        !proc_mkdir_mode("cpu", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root)) {
+        nv_rs_uvm_proc_root_remove();
+        return -ENOMEM;
+    }
+    return 0;
 }
 
 /* Last release of the GPU in `slot`: deinit_procfs_files, deinit_procfs_dirs and
@@ -984,8 +1003,13 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
 
     if (slot >= NV_RS_UVM_PROCFS_SLOTS || !uuid || !names)
         return -EINVAL;
-    if (nv_rs_uvm_proc_live++ == 0)
-        nv_rs_uvm_proc_root_create();
+    if (nv_rs_uvm_proc_live == 0) {
+        int err = nv_rs_uvm_proc_root_create();
+
+        if (err)
+            return err;
+    }
+    nv_rs_uvm_proc_live++;
     if (!nv_rs_uvm_proc_gpus)
         return 0;
     gpu = &nv_rs_uvm_proc_gpu[slot];
