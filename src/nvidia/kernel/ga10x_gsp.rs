@@ -152,6 +152,9 @@ const RV: u32 = 0x1000;
 /// and framing of `gsp_bringup`'s path, not this one.
 const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
     nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
+/// The element and RPC headers at the start of a MSGQ message.
+const MSGQ_HEAD_BYTES: usize = fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES;
+type MsgqHead = [u8; MSGQ_HEAD_BYTES];
 const QUEUE_BYTES: u64 = 0x4_0000;
 /// GSP pages per radix3 level-2 table page.
 const RADIX3_L2_PAGES: u64 = 512;
@@ -2085,11 +2088,10 @@ impl Ga10xGsp {
         fw::queue_used_normalized(w, rptr, q.count)
     }
 
-    /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
-    /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
-    /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
-    #[inline(never)]
-    fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+    /// The element and RPC headers of the next message into `head`, read without consuming it, and the read pointer
+    /// it is at. `Ok(None)`: none within `timeout_us`.
+    #[inline]
+    fn msgq_head(&mut self, timeout_us: u64, head: &mut MsgqHead) -> Result<Option<u32>, i32> {
         // The serialized host consumer owns the read cursor. Sample it
         // once per receive; continue to acquire-read producer availability.
         let q = self.queues;
@@ -2101,10 +2103,22 @@ impl Ga10xGsp {
         } else if !poll_sleep(timeout_us, || self.msgq_used_from(rptr) >= 1) {
             return Ok(None);
         }
+        self.shm_read(q.msgq_entry(rptr), head)?;
+        Ok(Some(rptr))
+    }
+
+    /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
+    /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
+    /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
+    #[inline(never)]
+    fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        let Some(rptr) = self.msgq_head(timeout_us, &mut head)? else {
+            return Ok(None);
+        };
+        let q = self.queues;
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
-        let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
-        self.shm_read(q.msgq_entry(rptr), &mut head)?;
         let rpc = match fw::parse_reply_abi(&head, abi) {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
@@ -2219,9 +2233,13 @@ impl Ga10xGsp {
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
-            if let Err(e) = self.posted_room_for_read(function, seq) {
-                self.mark_stale(function, seq);
-                return Err(e);
+            match self.posted_room_for_read(function, seq, left) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
             }
             let m = match self.recv(left) {
                 Ok(Some(m)) => m,
@@ -2497,7 +2515,8 @@ impl Ga10xGsp {
 
     /// Queues `ev` behind every queued record. `false` only when the ring is full, no queued record is identical
     /// and the overflow could not grow: the post is lost. A reader that goes on past a full ring checks
-    /// [`Self::posted_room_for_read`] before it takes a record, so it never gets here without a free slot.
+    /// [`Self::posted_room_for_read`] (615: [`Self::posted_room_for_gmc_read`]) before it takes a record, so it never
+    /// gets here without a free slot.
     fn push_posted_event(&mut self, ev: PostedEvent) -> bool {
         if self.push_posted_ring(ev) {
             return true;
@@ -2548,23 +2567,89 @@ impl Ga10xGsp {
         self.posted_spill_head = 0;
     }
 
-    /// Before a reader that goes on past a full ring (an RPC wait reaching its reply) takes the next record off
-    /// GSP-RM's queue: an `EVENT_POST_EVENT` read then needs a free overflow slot, and the queue's read pointer moves
-    /// past the record when it is read. Without one (`ENOMEM`), the record is left in the queue for the event pass,
-    /// which reads only while the ring has room, and the reader ends as when an event it handles fails: the post is
-    /// delivered later, not read and lost with whatever waits for it (an OS event, a kernel callback).
-    fn posted_room_for_read(&mut self, function: u32, seq: u32) -> Result<(), i32> {
-        if usize::from(self.posted_count) < POSTED_EVENT_RING || self.reserve_spill_slot() {
-            return Ok(());
+    /// Room for one more `EVENT_POST_EVENT` record: a free ring slot, or else a free overflow slot.
+    fn posted_room(&mut self) -> bool {
+        usize::from(self.posted_count) < POSTED_EVENT_RING || self.reserve_spill_slot()
+    }
+
+    /// Before a reader that goes on past a full ring (an RPC wait for `function` / `seq` reaching its reply) takes the
+    /// next message off GSP-RM's queue, waiting up to `timeout_us` for one: `Ok(true)` to read it, `Ok(false)` when
+    /// none came. An `EVENT_POST_EVENT` read needs a free overflow slot, and the queue's read pointer moves past a
+    /// message when it is read. Without one, the next message is looked at in place: any other message (the reply
+    /// itself) is read, but a post (`ENOMEM`) is left in the queue for the event pass, which reads only while the
+    /// ring has room, and the reader ends as when an event it handles fails: the post is delivered later, not read
+    /// and lost with whatever waits for it (an OS event, a kernel callback).
+    #[inline(never)]
+    fn posted_room_for_read(&mut self, function: u32, seq: u32, timeout_us: u64) -> Result<bool, i32> {
+        if self.posted_room() {
+            return Ok(true);
         }
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        if self.msgq_head(timeout_us, &mut head)?.is_none() {
+            return Ok(false);
+        }
+        // a header that does not parse is no post: `recv` drops the message
+        if fw::parse_reply_abi(&head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT) {
+            return Err(self.no_posted_room(function, seq));
+        }
+        Ok(true)
+    }
+
+    /// [`Self::posted_room_for_read`] on the 615 status queue, for an awaited `expected` / `seq`: `Ok(None)` to read
+    /// the head record, `Ok(Some(_))` when there is none to read (an empty queue, a head not yet published whole;
+    /// nothing consumed, as `recv_gmc` leaves them). Without room for a post, the head record is looked at in place
+    /// and read unless it is an RM RPC `EVENT_POST_EVENT` (`ENOMEM`). A stale head (`MCTP_MAGIC_SEEN`) also ends the
+    /// read with `ENOMEM`: the receive would retire it and read the record behind it, not looked at here.
+    #[inline(never)]
+    fn posted_room_for_gmc_read(&mut self, expected: u32, seq: u32) -> Result<Option<GmcRx>, i32> {
+        if self.posted_room() {
+            return Ok(None);
+        }
+        let (cmd, stat) = Self::stat_queue_offset_gmc();
+        let mut mem = ShmMem {
+            dma: &mut self.dma,
+            shm: self.shm,
+            cmd,
+            stat,
+        };
+        let mut regs = PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed));
+        // the MCTP/NVDM header and the RM RPC header up to its sequence (`classify_status_record`)
+        let mut head = [0u8; ELEM_PAYLOAD + 28];
+        let post = match msgq_gmc::peek_status(&mut self.mq, &mut regs, &mut mem) {
+            Ok(msgq_gmc::StatusPeek::Empty) => return Ok(Some(GmcRx::Empty)),
+            Ok(msgq_gmc::StatusPeek::Incomplete) => return Ok(Some(GmcRx::Incomplete)),
+            Ok(msgq_gmc::StatusPeek::Stale(_)) => true,
+            Ok(msgq_gmc::StatusPeek::Ready) => {
+                let off = self.mq.rx_read_buffer(&mut regs, 0).ok_or(EIO)?;
+                if !msgq_gmc::QueueMem::read_status(&mut mem, off, &mut head) {
+                    return Err(EIO);
+                }
+                // MCTP_MSG_HEADER_NVDM_TYPE 31:24
+                let nvdm_type = (fw::rd32(&head, 12).unwrap_or(0) >> 24) as u8;
+                matches!(
+                    gsp_gmc::classify_status_record(nvdm_type, status_payload(&head), expected, seq),
+                    gsp_gmc::StatusRecord::RpcEvent { function: function::EVENT_POST_EVENT, .. }
+                )
+            }
+            Err(_) => return Err(EIO),
+        };
+        if post {
+            return Err(self.no_posted_room(expected, seq));
+        }
+        Ok(None)
+    }
+
+    /// A reader past a full ring stops before a post it has no room for: logged, `ENOMEM`.
+    #[cold]
+    fn no_posted_room(&mut self, function: u32, seq: u32) -> i32 {
         self.error(
-            b"msgq: posted_events FIFO full and its overflow not grown: wait ended before the next record (function, seq, overflow)\0",
+            b"msgq: posted_events FIFO full and its overflow not grown: wait ended before a post (function, seq, overflow)\0",
             u64::from(function),
             u64::from(seq),
             (self.posted_spill.0.len() - self.posted_spill_head) as u64,
             0,
         );
-        Err(ENOMEM)
+        ENOMEM
     }
 
     /// Appends `ev` at the ring's tail; `false` when the ring is full.
@@ -4847,7 +4932,10 @@ impl Ga10xGsp {
             }
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
             if expected != u32::MAX {
-                self.posted_room_for_read(expected, seq)?;
+                if let Some(rx) = self.posted_room_for_gmc_read(expected, seq)? {
+                    out.empty = rx == GmcRx::Empty;
+                    return Ok(false);
+                }
             }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
@@ -5822,6 +5910,171 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
             .collect();
         want.extend([(2, 0x100), (2, 0x101)]);
         assert_eq!(got, want);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
+    let post = test_post_event_payload(2, 0x100);
+    // GSP-RM answers the request sent with sequence 0, then posts an event
+    let replies: [(u32, &[u8]); 2] = [
+        (function::GSP_RM_CONTROL, &[]),
+        (function::EVENT_POST_EVENT, &post),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        for event in 0..POSTED_EVENT_RING as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        {
+            // no room for a post: the reply is read all the same, the post behind it is not
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                gsp.wait(function::GSP_RM_CONTROL, 0, &mut rx, 1000),
+                Ok((0, 0))
+            );
+        }
+        assert!(!gsp.take_stale(function::GSP_RM_CONTROL, 0));
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+        assert!(gsp.has_pending_msgq());
+        // the event pass reads the post once it has taken a record
+        let mut got = std::vec::Vec::new();
+        let ev = gsp.take_posted_event().unwrap();
+        got.push((ev.client, ev.event));
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..POSTED_EVENT_RING as u32).map(|e| (1, e)).collect();
+        want.push((2, 0x100));
+        assert_eq!(got, want);
+    });
+}
+
+/// A 615 transport over the DMA and GSP register fixtures: the status queue linked, `records` (NVDM type, payload)
+/// published in it one element each, and the posted ring full.
+#[cfg(test)]
+fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV};
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+    }
+    struct RegsOff;
+    impl Drop for RegsOff {
+        fn drop(&mut self) {
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    unsafe { fixture_gsp_regs(true) };
+    let _regs_off = RegsOff;
+    let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
+    gsp.elem = elem.as_mut_ptr();
+    gsp.gmc = true;
+    gsp.running = true;
+    let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+    let size = gsp_gmc::queue::status_queue_bytes() as u32;
+    gsp.shm.alloc_into(&mut gsp.dma, stat + u64::from(size)).unwrap();
+    let msg = gsp_gmc::queue::element_size_min();
+    let mut regs = PciRegIo(ptr::null_mut(), None);
+    let r = gsp.mq.tx_create(
+        &mut regs,
+        gsp_gmc::queue::command_queue_bytes() as u32,
+        msg,
+        gsp_gmc::queue::header_align(),
+        gsp_gmc::queue::element_align(),
+        msgq_gmc::gsp_queue_head(0),
+        msgq_gmc::gsp_queue_tail(0),
+        |_| true,
+    );
+    assert_eq!(r, 0);
+    let entry_off = 1u32 << gsp_gmc::queue::element_align();
+    let their = msgq_gmc::TxHeader {
+        version_major: msgq_gmc::VERSION_MAJOR,
+        version_minor: 0,
+        size,
+        msg_size: msg,
+        msg_count: (size - entry_off) / msg,
+        entry_off,
+    };
+    let r = gsp.mq.rx_link(
+        &mut regs,
+        &their,
+        size,
+        msg,
+        msgq_gmc::gsp_msgq_head(0),
+        msgq_gmc::gsp_msgq_tail(0),
+    );
+    assert_eq!(r, 0);
+    for (i, &(nvdm_type, payload)) in records.iter().enumerate() {
+        let len = ELEM_PAYLOAD + payload.len();
+        let mut rec = std::vec![0u8; len];
+        fw::wr32(&mut rec, 0, MCTP_MAGIC).unwrap();
+        fw::wr32(&mut rec, 4, len as u32).unwrap();
+        fw::wr32(&mut rec, 8, 1).unwrap(); // MCTP_HEADER_VERSION
+        fw::wr32(&mut rec, 12, (MCTP_MSG_HEADER_VENDOR_ID_NV << 8) | (u32::from(nvdm_type) << 24)).unwrap();
+        rec[ELEM_PAYLOAD..].copy_from_slice(payload);
+        let off = stat + u64::from(entry_off + i as u32 * msg);
+        gsp.shm.write(&mut gsp.dma, off, &rec).unwrap();
+    }
+    Regs(ptr::null_mut()).wr(msgq_gmc::gsp_msgq_head(0), records.len() as u32);
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+
+    let result = run(gsp);
+    gsp.shm.free(&mut gsp.dma);
+    assert!(gsp.dma.close_in_place().is_ok());
+    drop(state);
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    result
+}
+
+/// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
+#[cfg(test)]
+fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    fw::wr32(&mut p, 12, function).unwrap();
+    fw::wr32(&mut p, 24, sequence).unwrap();
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
+    use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+    let reply = test_gmc_rpc_header(function::GSP_RM_CONTROL, 5);
+    let post = test_gmc_rpc_header(function::EVENT_POST_EVENT, 0);
+    // GSP-RM answers the request sent with sequence 5, then posts an event
+    with_test_gmc_status(&[(RM_RPC, &reply), (RM_RPC, &post)], |gsp| {
+        let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+        // no room for a post: the awaited reply is read all the same
+        let mut out = DrainOut::default();
+        assert_eq!(
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 5, u64::MAX, &mut out),
+            Ok(true)
+        );
+        assert_eq!(out.records, 1);
+        assert!(gsp.has_pending_msgq());
+        // the post behind it is not: the next awaited drain ends before it, and it stays queued
+        let mut out = DrainOut::default();
+        assert_eq!(
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 6, u64::MAX, &mut out),
+            Err(ENOMEM)
+        );
+        assert_eq!(out.records, 0);
+        assert!(gsp.has_pending_msgq());
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
     });
 }
 
