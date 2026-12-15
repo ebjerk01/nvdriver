@@ -473,7 +473,7 @@ H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth
 fails a 3rd `cuCtxCreate` in one process, and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` runs about
 `14 s/GiB` under the global RM lock (`44 s` for 3 GiB, stalling other clients), and the `#932` CE scrubber cuts
 that to `60 ms` (stock `53 ms`) with clean zero checks; injected MMU faults produce no stock-format `NVRM: Xid`
-line; `total_mem` is `123.75 MiB` above stock; and on `2294243b`, setting a display mode with `nvidia_rs_drm modeset=1` corrupts guest kernel memory (#1612).
+line; `total_mem` is `123.75 MiB` above stock; CUDA MPS clients fail (#1625); and on `2294243b`, setting a display mode with `nvidia_rs_drm modeset=1` corrupts guest kernel memory (#1612).
 
 ### RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 
