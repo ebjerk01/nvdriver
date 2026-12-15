@@ -12,8 +12,9 @@ that snd_hda_codec_hdmi reads from the codec. This tool records both, read-only:
 the card, which opens the HDMI stream; it writes nothing else. It needs root or the
 audio group (otherwise aplay reports "Cannot get card index"). Before and after each
 aplay the card index must still belong to the audio function (/sys/class/sound/cardN/device);
-otherwise that device's result is rc null with the reason, not aplay's. Exit status: 0 when
-the audio function exists, 2 when the GPU has no function 1.
+otherwise that device's result is rc null with the reason, not aplay's. The same check runs
+after the /proc/asound reads: on a mismatch codecs, ELDs and PCMs are dropped and "error"
+says why. Exit status: 0 when the audio function exists, 2 when the GPU has no function 1.
 """
 import argparse
 import json
@@ -107,7 +108,7 @@ def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=su
     fn1 = audio_bdf(gpu_bdf)
     dev = Path(sys_root, "bus/pci/devices", fn1)
     result = {"gpu_bdf": gpu_bdf, "audio_bdf": fn1, "present": dev.exists(), "driver": None,
-              "card": None, "codecs": [], "elds": {}, "pcm": [], "pcm_test": {}}
+              "card": None, "codecs": [], "elds": {}, "pcm": [], "pcm_test": {}, "error": None}
     if not result["present"]:
         return result
     for name in ("vendor", "device"):
@@ -128,10 +129,14 @@ def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=su
     for f in sorted(asound.glob("eld#*")):
         result["elds"][f.name[len("eld#"):]] = parse_eld(f.read_text(errors="replace"))
     result["pcm"] = sorted(int(p.name[3:-1]) for p in asound.glob("pcm*p") if p.name[3:-1].isdigit())
+    # The function can be unbound or removed and its card index reused by another card: what was read under
+    # the index, and an aplay result, counts only when the index still belongs to this function afterwards.
+    unmapped = f"card index {card} no longer maps to {fn1}"
+    if card_function(sys_root, card) != fn1:
+        result.update(codecs=[], elds={}, pcm=[], error=unmapped)
+        return result
     if pcm_test:
-        # The function can be unbound or removed and its card index reused by another card: an aplay result
-        # counts only when the index belongs to this function both before and after the attempt.
-        moved = {"rc": None, "stderr": f"card index {card} no longer maps to {fn1}"}
+        moved = {"rc": None, "stderr": unmapped}
         for d in result["pcm"]:
             entry = moved
             if card_function(sys_root, card) == fn1:
@@ -152,6 +157,8 @@ def summary(r):
     """One line for logs: driver, card, codec, pins, presence/ELD per device, PCM test result."""
     if not r["present"]:
         return f"{r['audio_bdf']}: no audio function"
+    if r["error"]:
+        return f"{r['audio_bdf']} driver={r['driver']} card={r['card']}: {r['error']}"
     codec = r["codecs"][0] if r["codecs"] else {}
     pins = sum(len(c["pins"]) for c in r["codecs"])
     devs = [d for c in r["codecs"] for p in c["pins"] for d in p["devices"]]

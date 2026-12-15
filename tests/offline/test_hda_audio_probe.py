@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import hda_audio_probe as hp
@@ -158,6 +159,7 @@ class ProbeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             s, p = tree(d)
+            Path(s, "bus/pci/devices/0000:02:00.1").mkdir()  # the other card's function
 
             def runner(cmd, **kw):
                 # The function goes away during the first attempt and card 1 now belongs to another device.
@@ -166,6 +168,7 @@ class ProbeTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
             r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=runner)
+            self.assertEqual(hp.card_function(s, 1), "0000:02:00.1")
         self.assertEqual([c[3] for c in calls], ["hw:1,3"])  # no attempt on the reassigned index
         for dev in ("3", "7"):
             self.assertEqual(r["pcm_test"][dev], {"rc": None, "stderr": "card index 1 no longer maps to 0000:01:00.1"})
@@ -178,7 +181,27 @@ class ProbeTests(unittest.TestCase):
             Path(s, "class/sound/card1/device").unlink()
             r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=lambda cmd, **kw: calls.append(cmd))
         self.assertEqual(calls, [])
-        self.assertEqual({k: v["rc"] for k, v in r["pcm_test"].items()}, {"3": None, "7": None})
+        # Gone before the /proc reads were checked: the whole card is unattributed, no PCM is tested.
+        self.assertEqual((r["error"], r["pcm"], r["pcm_test"]), ("card index 1 no longer maps to 0000:01:00.1", [], {}))
+
+    def test_procfs_fields_dropped_when_card_index_moves_during_reads(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            Path(s, "bus/pci/devices/0000:02:00.1").mkdir()
+            parse_eld = hp.parse_eld
+
+            def moving_parse_eld(text):
+                map_card(s, 1, "0000:02:00.1")  # card 1 is handed to another device mid-read
+                return parse_eld(text)
+
+            with mock.patch.object(hp, "parse_eld", moving_parse_eld):
+                r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=lambda cmd, **kw: calls.append(cmd))
+        self.assertEqual(calls, [])
+        self.assertEqual((r["card"], r["codecs"], r["elds"], r["pcm"], r["pcm_test"]), (1, [], {}, [], {}))
+        self.assertEqual(r["error"], "card index 1 no longer maps to 0000:01:00.1")
+        self.assertEqual(hp.summary(r), "0000:01:00.1 driver=snd_hda_intel card=1: "
+                                        "card index 1 no longer maps to 0000:01:00.1")
 
     def test_presence_from_eld_without_device_lines(self):
         # codecs without dp_mst print no "Dev NN: PD = ..." lines; the ELD is then the presence source
