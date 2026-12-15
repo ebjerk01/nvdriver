@@ -12,6 +12,7 @@ use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Write2m, Write4k};
+use nv_rs_core::uvm::procfs::{self, EntryNames, GpuInfo, GpuTable, Released, Retained};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -82,6 +83,15 @@ unsafe extern "C" {
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_uvm_procfs_add_gpu(
+        slot: u32,
+        id_value: u32,
+        gpu_id: u32,
+        uuid: *const u8,
+        names: *const EntryNames,
+    ) -> i32;
+    fn nv_rs_uvm_procfs_set_retained(slot: u32, count: u64);
+    fn nv_rs_uvm_procfs_remove_gpu(slot: u32);
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -1653,6 +1663,85 @@ fn external_object_bounds(
     Ok(backing)
 }
 
+/// GPUs the built-in UVM retains, for `/proc/driver/nvidia-uvm` (`uvm::procfs`). Changed only
+/// by `KernelUvmBackend::{retain_gpu, release_gpu}`, which run under `nv_rs_uvm_lock`.
+static mut PROCFS_GPUS: GpuTable = GpuTable::new();
+/// Names handed to `nv_rs_uvm_procfs_add_gpu`, written in place under `nv_rs_uvm_lock`.
+static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
+
+/// The procfs half of `uvm_gpu_retain_by_uuid`: the first retain of a GPU creates its
+/// `gpus/` entries (`add_gpu` -> `init_parent_procfs_dir`, `init_procfs_dirs`,
+/// `init_procfs_files`), later ones raise `retained_count`. A failed entry fails the retain
+/// with `NV_ERR_OPERATING_SYSTEM` and a full slot table with `NV_ERR_INSUFFICIENT_RESOURCES`,
+/// as in stock.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_retain(minor: u8, gpu_id: u32, uuid: &[u8; 16]) -> NvStatus {
+    let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
+    match table.retain(minor) {
+        None => status::INSUFFICIENT_RESOURCES,
+        Some(Retained::Again { slot, count }) => {
+            unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
+            status::OK
+        }
+        Some(Retained::First { slot }) => {
+            let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
+            names.write(slot, uuid);
+            let id_value = procfs::gpu_id_value(slot);
+            let rc = unsafe {
+                nv_rs_uvm_procfs_add_gpu(u32::from(slot), id_value, gpu_id, uuid.as_ptr(), names)
+            };
+            if rc != 0 {
+                let _ = table.release(minor);
+                return status::OPERATING_SYSTEM;
+            }
+            status::OK
+        }
+    }
+}
+
+/// The procfs half of `uvm_gpu_release_locked`: the last release removes the GPU's entries.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_release(minor: u8) {
+    let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
+    match table.release(minor) {
+        Some(Released::Last { slot }) => unsafe { nv_rs_uvm_procfs_remove_gpu(u32::from(slot)) },
+        Some(Released::Still { slot, count }) => unsafe {
+            nv_rs_uvm_procfs_set_retained(u32::from(slot), count)
+        },
+        None => {}
+    }
+}
+
+/// Formats `/proc/driver/nvidia-uvm/gpus/<id>/info` for `uvm_node.c`
+/// (`uvm::procfs::format_gpu_info`). Returns the bytes written to `out`.
+///
+/// # Safety
+/// `uuid` points to 16 readable bytes and `out` to `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_format_info(
+    id_value: u32,
+    uuid: *const [u8; 16],
+    retained_count: u64,
+    closest_cpu_numa_node: i32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    if uuid.is_null() || out.is_null() {
+        return 0;
+    }
+    let info = GpuInfo {
+        id_value,
+        uuid: unsafe { *uuid },
+        retained_count,
+        closest_cpu_numa_node,
+    };
+    procfs::format_gpu_info(&info, unsafe { slice::from_raw_parts_mut(out, cap) })
+}
+
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
 /// and the RM API node.
 #[derive(Default)]
@@ -1674,9 +1763,13 @@ impl Backend for KernelUvmBackend {
                 return Ok(Err(st));
             }
         }
-        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+        let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
+        let st = unsafe { procfs_retain(minor, gpu_id, uuid) };
+        if st != status::OK {
+            return Ok(Err(st));
+        }
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
         Ok(Ok(GpuProperties::for_arch_impl(
@@ -1687,7 +1780,8 @@ impl Backend for KernelUvmBackend {
         )))
     }
 
-    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+        unsafe { procfs_release(gpu) };
         Ok(())
     }
 

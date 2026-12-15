@@ -32,6 +32,7 @@ pub mod mmu_v3;
 pub mod objects;
 pub mod pde0_split;
 pub mod perf_heuristics;
+pub mod procfs;
 pub mod pushbuffer;
 pub mod r620_faults;
 pub mod r620_irq;
@@ -49,6 +50,8 @@ mod gpu_ops2_tests;
 mod gpu_ops_tests;
 #[cfg(test)]
 mod pde0_split_tests;
+#[cfg(test)]
+mod procfs_tests;
 #[cfg(test)]
 mod r620_faults_tests;
 #[cfg(test)]

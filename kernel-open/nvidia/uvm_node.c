@@ -10,6 +10,11 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
+#include <linux/numa.h>
+#include <linux/pci.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
 #include <linux/sysfs.h>
@@ -861,6 +866,164 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+/* /proc/driver/nvidia-uvm: the entries stock nvidia-uvm creates without uvm_enable_debug_procfs
+ * (uvm_procfs.c, uvm_gpu.c init_parent_procfs_dir / init_procfs_dirs / init_procfs_files).
+ * Rust (uvm::procfs, kernel/uvm_node.rs) chooses the GPU ids and names and counts retains, under
+ * nv_rs_uvm_lock; this file only owns the entries and the values the info file prints, so the
+ * info reader takes no UVM lock (stock's reader only trylocks its PM lock).
+ *
+ * Stock creates driver/nvidia-uvm, gpus and cpu at load. Here the tree exists only while the
+ * built-in UVM retains a GPU, and never when the directory already exists: made at load, it
+ * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load. */
+#define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::procfs::MAX_PARENT_GPUS */
+#define NV_RS_UVM_PROCFS_INFO_MAX 320 /* uvm::procfs::INFO_TEXT_MAX */
+#define NV_RS_UVM_PROCFS_DIR_MODE (S_IFDIR | S_IRUGO | S_IXUGO) /* NV_CREATE_PROC_DIR */
+
+/* uvm::procfs::EntryNames */
+struct nv_rs_uvm_procfs_names {
+    char parent_dir[48];
+    char gpu_dir[16];
+    char id_link[16];
+    char instance_link[48];
+    char link_target[64];
+};
+
+struct nv_rs_uvm_procfs_gpu {
+    struct proc_dir_entry *parent_dir;
+    struct proc_dir_entry *gpu_dir;
+    struct proc_dir_entry *id_link;
+    struct proc_dir_entry *instance_link;
+    u8 uuid[16];
+    u32 id_value;
+    int numa_node;
+    atomic64_t retained;
+};
+
+extern size_t nv_rs_uvm_procfs_format_info(u32 id_value, const u8 *uuid, u64 retained_count,
+                                           int closest_cpu_numa_node, char *out, size_t cap);
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
+                             const struct nv_rs_uvm_procfs_names *names);
+void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count);
+void nv_rs_uvm_procfs_remove_gpu(u32 slot);
+
+static struct proc_dir_entry *nv_rs_uvm_proc_root;
+static struct proc_dir_entry *nv_rs_uvm_proc_gpus;
+static struct nv_rs_uvm_procfs_gpu nv_rs_uvm_proc_gpu[NV_RS_UVM_PROCFS_SLOTS];
+static unsigned int nv_rs_uvm_proc_live;
+
+/* gpu_info_print_common, non-debug part. */
+static int nv_rs_uvm_proc_gpu_info_show(struct seq_file *m, void *v)
+{
+    const struct nv_rs_uvm_procfs_gpu *gpu = m->private;
+    char text[NV_RS_UVM_PROCFS_INFO_MAX];
+    size_t len;
+
+    (void)v;
+    len = nv_rs_uvm_procfs_format_info(gpu->id_value, gpu->uuid, atomic64_read(&gpu->retained),
+                                       gpu->numa_node, text, sizeof(text));
+    seq_write(m, text, len);
+    return 0;
+}
+
+/* uvm_procfs_init */
+static void nv_rs_uvm_proc_root_create(void)
+{
+    struct path existing;
+
+    if (kern_path("/proc/driver/nvidia-uvm", LOOKUP_FOLLOW, &existing) == 0) {
+        path_put(&existing);
+        pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm already exists; skipping built-in UVM procfs\n");
+        return;
+    }
+    nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
+    if (!nv_rs_uvm_proc_root)
+        return;
+    nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
+    if (!nv_rs_uvm_proc_gpus ||
+        !proc_mkdir_mode("cpu", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root)) {
+        proc_remove(nv_rs_uvm_proc_root);
+        nv_rs_uvm_proc_root = NULL;
+        nv_rs_uvm_proc_gpus = NULL;
+    }
+}
+
+/* uvm_procfs_exit */
+static void nv_rs_uvm_proc_root_remove(void)
+{
+    proc_remove(nv_rs_uvm_proc_root);
+    nv_rs_uvm_proc_root = NULL;
+    nv_rs_uvm_proc_gpus = NULL;
+}
+
+/* Last release of the GPU in `slot`: deinit_procfs_files, deinit_procfs_dirs and
+ * deinit_parent_procfs_dir. proc_remove waits for running readers of the info file. Called
+ * with nv_rs_uvm_lock held. */
+void nv_rs_uvm_procfs_remove_gpu(u32 slot)
+{
+    struct nv_rs_uvm_procfs_gpu *gpu;
+
+    if (slot >= NV_RS_UVM_PROCFS_SLOTS)
+        return;
+    gpu = &nv_rs_uvm_proc_gpu[slot];
+    proc_remove(gpu->instance_link);
+    proc_remove(gpu->id_link);
+    proc_remove(gpu->parent_dir);
+    memset(gpu, 0, sizeof(*gpu));
+    if (nv_rs_uvm_proc_live && --nv_rs_uvm_proc_live == 0)
+        nv_rs_uvm_proc_root_remove();
+}
+
+/* First retain of a GPU (add_gpu): GPU-<uuid>/0 with its info file and the gpus/<id> and
+ * gpus/GI-<uuid> symlinks. Nonzero when an entry could not be made, after undoing the rest.
+ * Called with nv_rs_uvm_lock held. */
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
+                             const struct nv_rs_uvm_procfs_names *names)
+{
+    struct nv_rs_uvm_procfs_gpu *gpu;
+    struct device *dev;
+
+    if (slot >= NV_RS_UVM_PROCFS_SLOTS || !uuid || !names)
+        return -EINVAL;
+    if (nv_rs_uvm_proc_live++ == 0)
+        nv_rs_uvm_proc_root_create();
+    if (!nv_rs_uvm_proc_gpus)
+        return 0;
+    gpu = &nv_rs_uvm_proc_gpu[slot];
+    memcpy(gpu->uuid, uuid, sizeof(gpu->uuid));
+    gpu->id_value = id_value;
+    atomic64_set(&gpu->retained, 1);
+    /* closest_cpu_numa_node: dev_to_node(), or numa_mem_id() for an integrated GPU without one. */
+    gpu->numa_node = NUMA_NO_NODE;
+    dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (dev) {
+        gpu->numa_node = dev_to_node(dev);
+        if (gpu->numa_node == NUMA_NO_NODE && !dev_is_pci(dev))
+            gpu->numa_node = numa_mem_id();
+        put_device(dev);
+    }
+    gpu->parent_dir = proc_mkdir_mode(names->parent_dir, NV_RS_UVM_PROCFS_DIR_MODE,
+                                      nv_rs_uvm_proc_gpus);
+    if (gpu->parent_dir)
+        gpu->gpu_dir = proc_mkdir_mode(names->gpu_dir, NV_RS_UVM_PROCFS_DIR_MODE, gpu->parent_dir);
+    if (gpu->gpu_dir)
+        gpu->id_link = proc_symlink(names->id_link, nv_rs_uvm_proc_gpus, names->link_target);
+    if (gpu->id_link)
+        gpu->instance_link = proc_symlink(names->instance_link, nv_rs_uvm_proc_gpus,
+                                          names->link_target);
+    if (gpu->instance_link &&
+        proc_create_single_data("info", 0444, gpu->gpu_dir, nv_rs_uvm_proc_gpu_info_show, gpu))
+        return 0;
+    nv_rs_uvm_procfs_remove_gpu(slot);
+    return -ENOMEM;
+}
+
+/* retained_count of the GPU in `slot` after another retain or a release that is not the last. */
+void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count)
+{
+    if (slot < NV_RS_UVM_PROCFS_SLOTS)
+        atomic64_set(&nv_rs_uvm_proc_gpu[slot].retained, (s64)count);
+}
+
 static bool uvm_sysfs_compat;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
@@ -919,6 +1082,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
+    nv_rs_uvm_proc_root_remove();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();
