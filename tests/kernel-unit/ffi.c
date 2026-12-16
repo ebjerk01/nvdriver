@@ -391,6 +391,7 @@ static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;
 static _Thread_local u32 uvm_procfs_add_calls;
 static _Thread_local u32 uvm_procfs_remove_calls;
+static _Thread_local u32 uvm_procfs_untracked_calls;
 
 void nv_rs_test_fail_next_uvm_procfs_add(void)
 {
@@ -423,6 +424,16 @@ void nv_rs_uvm_procfs_set_retained(u32, u64) {}
 void nv_rs_uvm_procfs_remove_gpu(u32)
 {
     uvm_procfs_remove_calls++;
+}
+
+void nv_rs_uvm_procfs_untracked(void)
+{
+    uvm_procfs_untracked_calls++;
+}
+
+u32 nv_rs_test_uvm_procfs_untracked_calls(void)
+{
+    return uvm_procfs_untracked_calls;
 }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
 

@@ -14,6 +14,7 @@
 //! released (`uvm_gpu_release_locked` -> `remove_gpu`). [`GpuTable`] mirrors that lifetime,
 //! except that creating the entries may fail or be skipped (a foreign tree owns the path):
 //! the GPU stays retained without entries and the table offers it for publication later.
+//! A new GPU that finds every slot taken is registered without entries and untracked.
 //! Stock 580's `uvm_gpu.c:find_unused_gpu_id` picks the lowest free parent slot, independent
 //! of the device minor. [`gpu_id_value`] follows `uvm_processors.h` for the resulting ID.
 //! `kernel-open/nvidia/uvm_node.c` creates the entries and prints `info` through
@@ -134,9 +135,10 @@ impl GpuTable {
 
     /// `gpu_retain_by_uuid_locked`: a GPU already present gains a retain; a new one takes the
     /// lowest free parent slot (`find_unused_gpu_id`) and a new token, which its releases
-    /// must present. `None` when all slots are taken, where stock fails the retain with
-    /// `NV_ERR_INSUFFICIENT_RESOURCES`. A new GPU starts pending: [`Self::set_published`]
-    /// once its entries exist.
+    /// must present. `None` when all slots are taken. Stock fails the retain there with
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`; here a slot can stay held by a removed GPU that a VA
+    /// space still retains, so the caller registers the GPU without entries instead. A new
+    /// GPU starts pending: [`Self::set_published`] once its entries exist.
     pub fn retain(&mut self, uuid: &[u8; 16], gpu_id: u32) -> Option<Retained> {
         if let Some(index) = self.find(uuid) {
             let slot = &mut self.slots[index];

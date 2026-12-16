@@ -107,6 +107,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_uvm_procfs_set_retained(slot: u32, count: u64);
     fn nv_rs_uvm_procfs_remove_gpu(slot: u32);
+    fn nv_rs_uvm_procfs_untracked();
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -3198,17 +3199,23 @@ unsafe fn procfs_publish_pending(table: &mut GpuTable) {
 
 /// The procfs half of `uvm_gpu_retain_by_uuid`: the first retain of a GPU creates its
 /// `gpus/` entries, later ones raise `retained_count`. Diagnostics never fail a registration:
-/// a GPU whose entries cannot be made is retained without them. Only a full slot table
-/// fails the retain, with `NV_ERR_INSUFFICIENT_RESOURCES` as in stock. On success returns the
-/// token its release must present.
+/// a GPU whose entries cannot be made is retained without them, and so is a new GPU when
+/// every slot is taken. Stock fails that retain with `NV_ERR_INSUFFICIENT_RESOURCES`, but
+/// here a slot can stay held by a removed GPU that a VA space still retains, while RM API
+/// admits its replacement; the slot table only limits which GPUs get entries
+/// (`uvm_node.c` logs it once). Returns the token the release must present, 0 for an
+/// untracked retain, whose release does nothing.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
+unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> u64 {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
     unsafe { procfs_publish_pending(table) };
     match table.retain(uuid, gpu_id) {
-        None => Err(status::INSUFFICIENT_RESOURCES),
+        None => {
+            unsafe { nv_rs_uvm_procfs_untracked() };
+            0
+        }
         Some(Retained::Again {
             slot,
             count,
@@ -3218,11 +3225,11 @@ unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
             if published {
                 unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
             }
-            Ok(token)
+            token
         }
         Some(Retained::First { slot, token }) => {
             unsafe { procfs_publish(table, slot, gpu_id, uuid) };
-            Ok(token)
+            token
         }
     }
 }
@@ -3473,10 +3480,7 @@ impl Backend for KernelUvmBackend {
         let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
-        let registration = match unsafe { procfs_retain(gpu_id, uuid) } {
-            Ok(token) => token,
-            Err(st) => return Ok(Err(st)),
-        };
+        let registration = unsafe { procfs_retain(gpu_id, uuid) };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
         let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
@@ -5715,6 +5719,7 @@ mod tests {
         fn nv_rs_test_fail_next_uvm_procfs_add();
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
+        fn nv_rs_test_uvm_procfs_untracked_calls() -> u32;
     }
 
     /// `(add_gpu, remove_gpu)` calls so far, which the stub counts per test thread.
@@ -5731,10 +5736,11 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_fail_next_uvm_procfs_add();
-            let token = procfs_retain(0, &uuid).expect("diagnostics must not fail the retain");
+            let token = procfs_retain(0, &uuid);
+            assert_ne!(token, 0);
             assert_eq!(procfs_calls(), (add0 + 1, remove0));
             // The next retain publishes it (add_gpu again), then raises its count.
-            assert_eq!(procfs_retain(0, &uuid), Ok(token));
+            assert_eq!(procfs_retain(0, &uuid), token);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
             procfs_release(token);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
@@ -5749,19 +5755,48 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_skip_uvm_procfs_add(true);
-            let a = procfs_retain(0, &uuid_a).unwrap();
-            let b = procfs_retain(1, &uuid_b).unwrap();
+            let a = procfs_retain(0, &uuid_a);
+            let b = procfs_retain(1, &uuid_b);
             // Each retain retries the one before it; nothing is live, so nothing is removed.
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             procfs_release(b);
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             nv_rs_test_skip_uvm_procfs_add(false);
             // The path is free again: A is published first, then the new GPU.
-            let c = procfs_retain(2, &uuid_c).unwrap();
+            let c = procfs_retain(2, &uuid_c);
             assert_eq!(procfs_calls(), (add0 + 5, remove0));
             procfs_release(a);
             procfs_release(c);
             assert_eq!(procfs_calls(), (add0 + 5, remove0 + 2));
+        }
+    }
+
+    /// A full slot table limits which GPUs get entries, never which GPUs register: a new GPU
+    /// is retained without entries or a token, and its release touches no tracked GPU.
+    #[test]
+    fn full_procfs_table_does_not_fail_the_registration() {
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            let untracked0 = nv_rs_test_uvm_procfs_untracked_calls();
+            let mut tokens = [0u64; procfs::MAX_PARENT_GPUS];
+            for (i, token) in tokens.iter_mut().enumerate() {
+                *token = procfs_retain(i as u32, &[0x80 + i as u8; 16]);
+                assert_ne!(*token, 0);
+            }
+            let full = procfs::MAX_PARENT_GPUS as u32;
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            assert_eq!(procfs_retain(full, &[0x7f; 16]), 0);
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            assert_eq!(nv_rs_test_uvm_procfs_untracked_calls(), untracked0 + 1);
+            // A tracked GPU still gains retains, and the untracked release is a no-op.
+            assert_eq!(procfs_retain(0, &[0x80; 16]), tokens[0]);
+            procfs_release(0);
+            procfs_release(tokens[0]);
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            for token in tokens {
+                procfs_release(token);
+            }
+            assert_eq!(procfs_calls(), (add0 + full, remove0 + full));
         }
     }
 

@@ -1028,7 +1028,8 @@ static struct miscdevice nv_rs_uvm_device = {
  * built-in UVM retains a GPU, and never when the directory already exists: made at load, it
  * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load.
  * A GPU whose entries are skipped (a foreign tree owns the path) or fail is still registered;
- * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations.
+ * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations. A GPU that finds
+ * all NV_RS_UVM_PROCFS_SLOTS taken is registered too, without entries (logged once).
  *
  * A stock nvidia-uvm.ko loaded later (stock NVIDIA kept for another GPU) fails uvm_procfs_init,
  * and so its load, if the name is taken. A module notifier therefore removes the built-in tree
@@ -1065,6 +1066,7 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
                              const struct nv_rs_uvm_procfs_names *names);
 void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count);
 void nv_rs_uvm_procfs_remove_gpu(u32 slot);
+void nv_rs_uvm_procfs_untracked(void);
 
 static struct proc_dir_entry *nv_rs_uvm_proc_root;
 static struct proc_dir_entry *nv_rs_uvm_proc_gpus;
@@ -1230,6 +1232,15 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
 }
 
 /* retained_count of the GPU in `slot` after another retain or a release that is not the last. */
+/* A new GPU found every slot taken, possibly by removed GPUs a VA space still retains. The
+ * slots bound the diagnostics, not GPU admission: the GPU is registered without entries.
+ * Called with nv_rs_uvm_lock held. */
+void nv_rs_uvm_procfs_untracked(void)
+{
+    pr_warn_once("nvidia_rs: all %d /proc/driver/nvidia-uvm GPU slots are in use; GPU registration continues without its entries\n",
+                 NV_RS_UVM_PROCFS_SLOTS);
+}
+
 void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count)
 {
     if (slot < NV_RS_UVM_PROCFS_SLOTS)
