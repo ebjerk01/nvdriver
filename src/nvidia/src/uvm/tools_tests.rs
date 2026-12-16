@@ -109,6 +109,29 @@ fn finish_runs_only_after_a_passed_init_check() {
 }
 
 #[test]
+fn failed_staging_allocation_reports_zero_bytes_transferred() {
+    let mut io = Recorder {
+        user_ok: true,
+        ..Recorder::default()
+    };
+    let mut small = vec![0u8; 0x100];
+    for command in [
+        ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+        ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+    ] {
+        for stage in [None, Some(&mut small[..])] {
+            let mut request = block(command, &[(8, 16)]);
+            // Whatever the caller left in the output count must not survive.
+            put64(&mut request, 24, 0xdead_beef);
+            finish(&mut io, command, &mut request, stage);
+            assert_eq!(get32(&request, 0x20), status::NO_MEMORY.0);
+            assert_eq!(get64(&request, 24), 0);
+        }
+    }
+    assert!(io.calls.is_empty());
+}
+
+#[test]
 fn process_memory_moves_one_target_page_at_a_time() {
     // 0x2010 bytes from 0x...ff8: 8 bytes, two whole pages, then 8 bytes.
     let mut io = Recorder {

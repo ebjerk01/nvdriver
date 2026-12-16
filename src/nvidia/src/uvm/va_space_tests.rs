@@ -8443,7 +8443,7 @@ fn tools_ioctls_follow_uvm_tools_c() {
             (0, 0)
         );
     }
-    // The staging allocation fails: NV_ERR_NO_MEMORY before the byte count is reset.
+    // The staging allocation fails: NV_ERR_NO_MEMORY with the byte count zeroed.
     let (result, block) = tools_call(
         &mut file,
         &mut mock,
@@ -8459,6 +8459,6 @@ fn tools_ioctls_follow_uvm_tools_c() {
     );
     assert_eq!(
         (result, ioctl::get64(&block, 24)),
-        (status::NO_MEMORY.0, 0x1234)
+        (status::NO_MEMORY.0, 0)
     );
 }

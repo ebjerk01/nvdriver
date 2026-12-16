@@ -92,6 +92,10 @@ pub fn finish(io: &mut impl ToolsIo, command: u32, block: &mut [u8], stage: Opti
     if block.len() != route.size || get32(block, route.status) != status::OK.0 {
         return;
     }
+    if uuid_table_bytes(command).is_none() {
+        // bytesRead/bytesWritten: zero when the staging allocation below fails.
+        put64(block, 24, 0);
+    }
     let result = match stage.filter(|stage| stage.len() >= STAGE_BYTES) {
         None => status::NO_MEMORY,
         Some(stage) => match uuid_table_bytes(command) {
