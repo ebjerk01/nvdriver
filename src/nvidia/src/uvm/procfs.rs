@@ -33,25 +33,28 @@ const GPU0_ID_VALUE: u32 = 1;
 /// The sub-processor index of a GPU without MIG partitions.
 const SUB_PROCESSOR_INDEX: u32 = 0;
 
-/// One registered GPU: its device minor and how many VA spaces retain it (0: free slot).
+/// One registered GPU: its UUID, the token of this registration and how many VA spaces
+/// retain it (0: free slot).
 #[derive(Clone, Copy)]
 struct Slot {
-    minor: u8,
+    uuid: [u8; 16],
+    token: u64,
     retained: u64,
 }
 
 const FREE: Slot = Slot {
-    minor: 0,
+    uuid: [0; 16],
+    token: 0,
     retained: 0,
 };
 
 /// Result of [`GpuTable::retain`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retained {
-    /// First retain: create the entries of parent slot `slot`.
-    First { slot: u8 },
+    /// First retain: create the entries of parent slot `slot`. Release with `token`.
+    First { slot: u8, token: u64 },
     /// Another retain of a GPU that has entries; `count` is the new `retained_count`.
-    Again { slot: u8, count: u64 },
+    Again { slot: u8, count: u64, token: u64 },
 }
 
 /// Result of [`GpuTable::release`].
@@ -67,6 +70,8 @@ pub enum Released {
 /// retain counts (`uvm_gpu_t::retained_count`).
 pub struct GpuTable {
     slots: [Slot; MAX_PARENT_GPUS],
+    /// Token of the next first retain; 0 is never issued.
+    next_token: u64,
 }
 
 impl Default for GpuTable {
@@ -79,36 +84,57 @@ impl GpuTable {
     pub const fn new() -> Self {
         Self {
             slots: [FREE; MAX_PARENT_GPUS],
+            next_token: 1,
         }
     }
 
-    fn find(&self, minor: u8) -> Option<usize> {
+    /// The slot of the registration `uuid` holds. A minor says nothing about identity: a
+    /// replacement GPU on a reused minor has another UUID, and a returning GPU on a new
+    /// minor has the same one.
+    fn find(&self, uuid: &[u8; 16]) -> Option<usize> {
         self.slots
             .iter()
-            .position(|s| s.retained != 0 && s.minor == minor)
+            .position(|s| s.retained != 0 && s.uuid == *uuid)
+    }
+
+    fn find_token(&self, token: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.retained != 0 && s.token == token)
     }
 
     /// `gpu_retain_by_uuid_locked`: a GPU already present gains a retain; a new one takes the
-    /// lowest free parent slot (`find_unused_gpu_id`). The minor only identifies an existing
-    /// retain. `None` when all slots are taken, where stock fails the retain with
+    /// lowest free parent slot (`find_unused_gpu_id`) and a new token, which its releases
+    /// must present. `None` when all slots are taken, where stock fails the retain with
     /// `NV_ERR_INSUFFICIENT_RESOURCES`.
-    pub fn retain(&mut self, minor: u8) -> Option<Retained> {
-        if let Some(index) = self.find(minor) {
+    pub fn retain(&mut self, uuid: &[u8; 16]) -> Option<Retained> {
+        if let Some(index) = self.find(uuid) {
             let slot = &mut self.slots[index];
             slot.retained = slot.retained.saturating_add(1);
             return Some(Retained::Again {
                 slot: index as u8,
                 count: slot.retained,
+                token: slot.token,
             });
         }
         let index = self.slots.iter().position(|s| s.retained == 0)?;
-        self.slots[index] = Slot { minor, retained: 1 };
-        Some(Retained::First { slot: index as u8 })
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.slots[index] = Slot {
+            uuid: *uuid,
+            token,
+            retained: 1,
+        };
+        Some(Retained::First {
+            slot: index as u8,
+            token,
+        })
     }
 
-    /// `uvm_gpu_release_locked`. `None` for a GPU this table does not hold.
-    pub fn release(&mut self, minor: u8) -> Option<Released> {
-        let index = self.find(minor)?;
+    /// `uvm_gpu_release_locked` of the registration `token` came from. `None` for a token
+    /// this table does not hold.
+    pub fn release(&mut self, token: u64) -> Option<Released> {
+        let index = self.find_token(token)?;
         let slot = &mut self.slots[index];
         slot.retained -= 1;
         Some(if slot.retained == 0 {

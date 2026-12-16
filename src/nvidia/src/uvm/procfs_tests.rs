@@ -130,16 +130,24 @@ fn entry_names_match_stock() {
     assert!(names.parent_dir[40..].iter().all(|&b| b == 0));
 }
 
+const UUID_B: [u8; 16] = [0x11; 16];
+const UUID_C: [u8; 16] = [0x22; 16];
+
+fn first(table: &mut GpuTable, uuid: &[u8; 16]) -> (u8, u64) {
+    match table.retain(uuid) {
+        Some(Retained::First { slot, token }) => (slot, token),
+        other => panic!("expected a first retain, got {other:?}"),
+    }
+}
+
 #[test]
 fn first_two_retained_gpus_get_ids_one_and_nine_independent_of_minor() {
     let mut table = GpuTable::new();
     let mut names = EntryNames::EMPTY;
-    for (minor, expected_slot, expected_id) in [(3, 0, "1"), (0, 1, "9")] {
-        let Some(Retained::First { slot }) = table.retain(minor) else {
-            panic!("expected first retain of minor {minor}");
-        };
+    for (uuid, expected_slot, expected_id) in [(&UUID, 0, "1"), (&UUID_B, 1, "9")] {
+        let (slot, _) = first(&mut table, uuid);
         assert_eq!(slot, expected_slot);
-        names.write(slot, &UUID);
+        names.write(slot, uuid);
         assert_eq!(c_str(&names.id_link), expected_id);
     }
 }
@@ -149,30 +157,112 @@ fn first_two_retained_gpus_get_ids_one_and_nine_independent_of_minor() {
 #[test]
 fn table_assigns_lowest_free_slot_and_counts_retains() {
     let mut table = GpuTable::new();
-    assert_eq!(table.retain(3), Some(Retained::First { slot: 0 }));
-    assert_eq!(table.retain(3), Some(Retained::Again { slot: 0, count: 2 }));
-    assert_eq!(table.retain(0), Some(Retained::First { slot: 1 }));
-    assert_eq!(table.retain(8), Some(Retained::First { slot: 2 }));
+    let (slot, a) = first(&mut table, &UUID);
+    assert_eq!(slot, 0);
     assert_eq!(
-        table.release(3),
+        table.retain(&UUID),
+        Some(Retained::Again {
+            slot: 0,
+            count: 2,
+            token: a
+        })
+    );
+    let (slot, b) = first(&mut table, &UUID_B);
+    assert_eq!(slot, 1);
+    assert_eq!(first(&mut table, &UUID_C).0, 2);
+    assert_eq!(
+        table.release(a),
         Some(Released::Still { slot: 0, count: 1 })
     );
-    assert_eq!(table.release(3), Some(Released::Last { slot: 0 }));
-    assert_eq!(table.release(3), None);
-    assert_eq!(table.release(0), Some(Released::Last { slot: 1 }));
-    assert_eq!(table.retain(7), Some(Retained::First { slot: 0 }));
-    assert_eq!(table.retain(0), Some(Retained::First { slot: 1 }));
-    assert_eq!(table.release(0), Some(Released::Last { slot: 1 }));
-    assert_eq!(table.release(7), Some(Released::Last { slot: 0 }));
-    assert_eq!(table.release(9), None);
+    assert_eq!(table.release(a), Some(Released::Last { slot: 0 }));
+    assert_eq!(table.release(a), None);
+    assert_eq!(table.release(b), Some(Released::Last { slot: 1 }));
+    let (slot, d) = first(&mut table, &[0x33; 16]);
+    assert_eq!(slot, 0);
+    assert_eq!(first(&mut table, &UUID).0, 1);
+    assert_eq!(table.release(d), Some(Released::Last { slot: 0 }));
+    assert_eq!(table.release(0), None);
+    assert_eq!(table.release(999), None);
 }
 
 #[test]
 fn table_full_refuses_a_new_gpu() {
     let mut table = GpuTable::new();
-    for minor in 0..MAX_PARENT_GPUS as u8 {
-        assert_eq!(table.retain(minor), Some(Retained::First { slot: minor }));
+    for i in 0..MAX_PARENT_GPUS as u8 {
+        assert_eq!(first(&mut table, &[i + 1; 16]).0, i);
     }
-    assert_eq!(table.retain(200), None);
-    assert_eq!(table.retain(5), Some(Retained::Again { slot: 5, count: 2 }));
+    assert_eq!(table.retain(&[0xee; 16]), None);
+    assert!(matches!(
+        table.retain(&[6; 16]),
+        Some(Retained::Again {
+            slot: 5,
+            count: 2,
+            ..
+        })
+    ));
+}
+
+/// A replacement GPU that takes over a minor has another UUID. It gets its own slot and
+/// count and the old GPU's entry keeps its count, whichever order they release in.
+#[test]
+fn replacement_gpu_does_not_inherit_the_old_entry_or_count() {
+    let mut table = GpuTable::new();
+    let (old_slot, old) = first(&mut table, &UUID);
+    let (new_slot, new) = first(&mut table, &UUID_B);
+    assert_ne!((old_slot, old), (new_slot, new));
+    // A second VA space retains the replacement: its count is its own.
+    assert_eq!(
+        table.retain(&UUID_B),
+        Some(Retained::Again {
+            slot: new_slot,
+            count: 2,
+            token: new
+        })
+    );
+    // A release that arrives late for the old registration leaves the new entry alone.
+    assert_eq!(table.release(old), Some(Released::Last { slot: old_slot }));
+    assert_eq!(table.release(old), None);
+    assert_eq!(
+        table.release(new),
+        Some(Released::Still {
+            slot: new_slot,
+            count: 1
+        })
+    );
+    assert_eq!(table.release(new), Some(Released::Last { slot: new_slot }));
+}
+
+/// A GPU that comes back on another minor while a VA space still retains it joins its
+/// publication: one slot, one count, no second set of UUID-derived names.
+#[test]
+fn returning_uuid_joins_the_existing_publication() {
+    let mut table = GpuTable::new();
+    let (slot, token) = first(&mut table, &UUID);
+    assert_eq!(
+        table.retain(&UUID),
+        Some(Retained::Again {
+            slot,
+            count: 2,
+            token
+        })
+    );
+    assert_eq!(
+        table.release(token),
+        Some(Released::Still { slot, count: 1 })
+    );
+    assert_eq!(table.release(token), Some(Released::Last { slot }));
+}
+
+/// A freed slot's next registration gets a new token, so a stale release of the previous
+/// registration cannot touch it.
+#[test]
+fn a_reused_slot_gets_a_new_token() {
+    let mut table = GpuTable::new();
+    let (slot, old) = first(&mut table, &UUID);
+    assert_eq!(table.release(old), Some(Released::Last { slot }));
+    let (again, new) = first(&mut table, &UUID);
+    assert_eq!(again, slot);
+    assert_ne!(old, new);
+    assert_eq!(table.release(old), None);
+    assert_eq!(table.release(new), Some(Released::Last { slot }));
 }

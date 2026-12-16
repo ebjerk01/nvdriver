@@ -118,6 +118,9 @@ pub struct GpuProperties {
     pub scoped_atomics_supported: bool,
     /// `parent->replayable_faults_supported` (`uvm_pascal.c:89` true; Maxwell false).
     pub replayable_faults_supported: bool,
+    /// The backend's token for this retain of the GPU, handed back to
+    /// [`Backend::release_gpu`] (0 when the backend keeps none).
+    pub registration: u64,
 }
 
 impl GpuProperties {
@@ -136,6 +139,7 @@ impl GpuProperties {
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
             scoped_atomics_supported: true,
             replayable_faults_supported: true,
+            registration: 0,
         }
     }
 
@@ -322,8 +326,8 @@ pub trait Backend {
         uuid: &[u8; 16],
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
-    /// `uvm_gpu_release`.
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
+    /// `uvm_gpu_release`. `registration` is the one `retain_gpu` reported for this retain.
+    fn release_gpu(&mut self, gpu: u8, registration: u64) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -1468,13 +1472,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let slot = usize::from(properties.id);
         if slot >= MAX_GPUS {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, properties.registration)?;
             return Err(Unavailable(
                 "the backend reported a GPU id beyond the VA space table",
             ));
         }
         if self.gpus[slot].is_some() {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, properties.registration)?;
             return Ok(status::INVALID_DEVICE);
         }
         let system_wide_atomics_enabled =
@@ -1497,7 +1501,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let result = backend.semaphore_pool_map_kernel(start, properties.id)?;
             if result != status::OK {
                 self.gpus[slot] = None;
-                backend.release_gpu(properties.id)?;
+                backend.release_gpu(properties.id, properties.registration)?;
                 return Ok(result);
             }
         }
@@ -1518,6 +1522,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_DEVICE);
         };
         let id = gpu.properties.id;
+        let registration = gpu.properties.registration;
         if gpu.va_space.is_some() {
             self.remove_gpu_va_space(backend, id)?;
         }
@@ -1555,7 +1560,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
-        backend.release_gpu(id)?;
+        backend.release_gpu(id, registration)?;
         Ok(status::OK)
     }
 
@@ -3576,8 +3581,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
-                backend.release_gpu(gpu as u8)?;
+            if let Some(entry) = entry.take() {
+                backend.release_gpu(gpu as u8, entry.properties.registration)?;
             }
         }
         for map in self.maps.iter_mut() {

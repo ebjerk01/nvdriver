@@ -3156,19 +3156,19 @@ static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 /// `gpus/` entries (`add_gpu` -> `init_parent_procfs_dir`, `init_procfs_dirs`,
 /// `init_procfs_files`), later ones raise `retained_count`. A failed entry fails the retain
 /// with `NV_ERR_OPERATING_SYSTEM` and a full slot table with `NV_ERR_INSUFFICIENT_RESOURCES`,
-/// as in stock.
+/// as in stock. On success returns the token its release must present.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_retain(minor: u8, gpu_id: u32, uuid: &[u8; 16]) -> NvStatus {
+unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    match table.retain(minor) {
-        None => status::INSUFFICIENT_RESOURCES,
-        Some(Retained::Again { slot, count }) => {
+    match table.retain(uuid) {
+        None => Err(status::INSUFFICIENT_RESOURCES),
+        Some(Retained::Again { slot, count, token }) => {
             unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
-            status::OK
+            Ok(token)
         }
-        Some(Retained::First { slot }) => {
+        Some(Retained::First { slot, token }) => {
             let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
             names.write(slot, uuid);
             let id_value = procfs::gpu_id_value(slot);
@@ -3177,10 +3177,10 @@ unsafe fn procfs_retain(minor: u8, gpu_id: u32, uuid: &[u8; 16]) -> NvStatus {
             };
             if rc != 0 {
                 // C may retry REGISTER_GPU after checking for a foreign procfs tree.
-                let _ = table.release(minor);
-                return status::OPERATING_SYSTEM;
+                let _ = table.release(token);
+                return Err(status::OPERATING_SYSTEM);
             }
-            status::OK
+            Ok(token)
         }
     }
 }
@@ -3189,9 +3189,9 @@ unsafe fn procfs_retain(minor: u8, gpu_id: u32, uuid: &[u8; 16]) -> NvStatus {
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_release(minor: u8) {
+unsafe fn procfs_release(token: u64) {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    match table.release(minor) {
+    match table.release(token) {
         Some(Released::Last { slot }) => unsafe { nv_rs_uvm_procfs_remove_gpu(u32::from(slot)) },
         Some(Released::Still { slot, count }) => unsafe {
             nv_rs_uvm_procfs_set_retained(u32::from(slot), count)
@@ -3416,22 +3416,19 @@ impl Backend for KernelUvmBackend {
         let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
-        let st = unsafe { procfs_retain(minor, gpu_id, uuid) };
-        if st != status::OK {
-            return Ok(Err(st));
-        }
+        let registration = match unsafe { procfs_retain(gpu_id, uuid) } {
+            Ok(token) => token,
+            Err(st) => return Ok(Err(st)),
+        };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
-        Ok(Ok(GpuProperties::for_arch_impl(
-            minor,
-            *uuid,
-            arch,
-            implementation,
-        )))
+        let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
+        properties.registration = registration;
+        Ok(Ok(properties))
     }
 
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
-        unsafe { procfs_release(gpu) };
+    fn release_gpu(&mut self, _gpu: u8, registration: u64) -> Result<(), Unavailable> {
+        unsafe { procfs_release(registration) };
         Ok(())
     }
 
@@ -5637,17 +5634,16 @@ mod tests {
 
     #[test]
     fn failed_procfs_add_leaves_no_retain_for_registration_retry() {
-        let minor = 3;
         let uuid = [0x36; 16];
         // The kernel-unit runner serializes tests that access UVM globals.
         unsafe {
             nv_rs_test_fail_next_uvm_procfs_add();
-            assert_eq!(procfs_retain(minor, 0, &uuid), status::OPERATING_SYSTEM);
+            assert_eq!(procfs_retain(0, &uuid), Err(status::OPERATING_SYSTEM));
             // Another forced failure must reach add_gpu again through Retained::First.
             nv_rs_test_fail_next_uvm_procfs_add();
-            assert_eq!(procfs_retain(minor, 0, &uuid), status::OPERATING_SYSTEM);
-            assert_eq!(procfs_retain(minor, 0, &uuid), status::OK);
-            procfs_release(minor);
+            assert_eq!(procfs_retain(0, &uuid), Err(status::OPERATING_SYSTEM));
+            let token = procfs_retain(0, &uuid).unwrap();
+            procfs_release(token);
         }
     }
 

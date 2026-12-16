@@ -170,7 +170,7 @@ impl Backend for Mock {
             self.implementation,
         )))
     }
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8, _registration: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
         Ok(())
     }
@@ -6684,9 +6684,10 @@ mod policy_tests {
                 page_sizes: 0x20_1000,
                 scoped_atomics_supported: true,
                 replayable_faults_supported: true,
+                registration: 0,
             }))
         }
-        fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        fn release_gpu(&mut self, _gpu: u8, _registration: u64) -> Result<(), Unavailable> {
             Ok(())
         }
         fn create_gpu_va_space(
