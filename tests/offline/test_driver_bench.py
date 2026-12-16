@@ -576,6 +576,8 @@ class DriverBenchTest(unittest.TestCase):
                 with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
                       patch.object(bench.shutil, "which", return_value=True),
                       patch.object(bench, "loaded_module", return_value="nvidia"),
+                      patch.object(bench, "running_build", return_value="ABC"),
+                      patch.object(bench, "installed_build", return_value="ABC"),
                       patch.object(bench, "health_problem", return_value=None),
                       patch.object(bench, "check_health", side_effect=[None, post_unload]),
                       patch.object(bench.time, "monotonic", side_effect=[0, 40 - remaining]),

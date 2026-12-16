@@ -563,6 +563,13 @@ def make_report(args, identity, results, issues, stop, tests=None, inference=Non
 
 
 def describe(problem):
+    text = describe_reason(problem)
+    if problem.get("driver_state") == "unconfirmed" and problem.get("module") in MODULES:
+        text += f". The driver may not be loaded: run `modprobe {problem['module']}` as root or reboot"
+    return text
+
+
+def describe_reason(problem):
     code = problem["code"]
     if code == "libcuda_unavailable":
         return f"Cannot {problem['operation']}. Install the driver userspace library or use --libcuda PATH"
@@ -592,6 +599,9 @@ def describe(problem):
         "cold_tool_target": "cannot resolve the GPU before timing. Pass --pci-bdf for this cold capture",
         "cuda_drain_failed": "CUDA context could not drain queued work",
         "module_ambiguous": "the originally selected module is no longer the only active driver",
+        "module_identity_unverified": "cannot confirm that the installed module is the running build",
+        "module_not_loaded": "modprobe exited successfully but the module is not loaded",
+        "module_build_changed": "the reloaded module is a different build than the one unloaded",
         "missing_device_node": "no /dev/nvidiactl. Check the loaded driver and GPU device nodes",
         "bar1_unsupported": "BAR1 DMA-BUF mmap not supported by this CUDA/driver",
     }
@@ -753,6 +763,8 @@ def run(args):
                     elif case == "module":
                         trials, failure = module_cycle(args, identity["module"])
                         append_trials(attempts, trials)
+                        if failure:
+                            issues.append({"case": case, **failure})
                     else:
                         if not inference:
                             print(*llm.DISCLAIMER, sep="\n", flush=True)
@@ -836,6 +848,24 @@ def tool_case(args, case, identity, *, before_identity=False):
     return {name: rows}, None
 
 
+def running_build(module):
+    return read_optional(MODULE_ROOT / module / "srcversion")
+
+
+def installed_build(module):
+    return command_output(["modinfo", "-F", "srcversion", module], 5)
+
+
+def reload_failure(problem, module):
+    # Record what is actually loaded so the user knows whether to recover by hand.
+    state = "loaded" if loaded_module() == module else "unconfirmed"
+    if state != "loaded":
+        print(f"WARNING: the {module} driver is not confirmed loaded after the reload attempt. "
+              f"Run `modprobe {module}` as root or reboot before using the GPU.",
+              file=sys.stderr, flush=True)
+    return {**problem, "driver_state": state, "module": module}
+
+
 def module_cycle(args, module):
     if not args.module_cycle:
         return [], error("opt_in_required", "--module-cycle")
@@ -843,8 +873,8 @@ def module_cycle(args, module):
         return [], error("root_required", "--module-cycle")
     if not getattr(args, "yes", False):
         return [], error("confirmation_required", "--module-cycle")
-    if not all(shutil.which(tool) for tool in ("rmmod", "modprobe")):
-        return [], error("tool_missing", "rmmod/modprobe")
+    if not all(shutil.which(tool) for tool in ("rmmod", "modprobe", "modinfo")):
+        return [], error("tool_missing", "rmmod/modprobe/modinfo")
     if loaded_module() != module:
         return [], error("module_ambiguous", "module cycle")
     try:
@@ -855,6 +885,10 @@ def module_cycle(args, module):
             return [], error("module_has_holders", "module cycle")
     except (OSError, subprocess.TimeoutExpired):
         return [], error("health_check_failed", "module cycle")
+    # modprobe loads by name. Unload only if that name resolves to the running build.
+    build = running_build(module)
+    if not build or installed_build(module) != build:
+        return [], error("module_identity_unverified", "module cycle")
 
     trials = []
     interrupted = False
@@ -883,16 +917,24 @@ def module_cycle(args, module):
                 return trials, unload["error"]
             # Once removed, allow a minimum recovery window for the reload.
             if problem := check_health():
-                return trials, {**error("module_unloaded", MODULE_METRICS[1]), "cause": problem}
+                return trials, reload_failure(
+                    {**error("module_unloaded", MODULE_METRICS[1]), "cause": problem}, module)
             try:
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
                 budget = 0
             reload = command_sample(["modprobe", "--first-time", module], MODULE_METRICS[1],
                                     max(budget, MODULE_RELOAD_TIMEOUT))
+            # A zero exit status does not prove insertion, for example with a
+            # configured install command. Check the module and its build.
+            if "error" not in reload:
+                if loaded_module() != module:
+                    reload = {"error": error("module_not_loaded", MODULE_METRICS[1])}
+                elif running_build(module) != build:
+                    reload = {"error": error("module_build_changed", MODULE_METRICS[1])}
             row[MODULE_METRICS[1]] = reload
             if "error" in reload:
-                return trials, reload["error"]
+                return trials, reload_failure(reload["error"], module)
         return trials, error("interrupted", "module") if interrupted else None
     finally:
         signal.signal(signal.SIGINT, handler)

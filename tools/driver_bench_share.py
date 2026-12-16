@@ -10,6 +10,7 @@ ARCHITECTURES = {
     10: "blackwell", 11: "blackwell", 12: "blackwell",
     (7, 5): "turing", (8, 9): "ada",
 }
+MODULES = ("nvidia", "nvidia_rs")
 ARTIFACTS = {"model", "llama-bench", "completion", "cuda", "vulkan", "cudart", "source"}
 SENSITIVE_KEYS = {
     "uuid", "gpu_uuid", "serial", "serial_number", "gpu_serial", "hostname",
@@ -143,7 +144,8 @@ def scrub(run, cases, names, operations, secrets):
         "bar1_unsupported", "unsupported", "timeout", "interrupted", "libcuda_unavailable",
         "kernel_health", "blocked_driver_task", "health_check_failed", "no_result",
         "llm_failed", "llm_skipped", "suite_stopped", "opt_in_required", "tool_missing",
-        "module_has_holders", "module_unloaded", "cold_tool_target", "cuda_drain_failed", "root_required", "confirmation_required", "module_ambiguous",
+        "module_has_holders", "module_unloaded", "module_identity_unverified",
+        "module_not_loaded", "module_build_changed", "cold_tool_target", "cuda_drain_failed", "root_required", "confirmation_required", "module_ambiguous",
         "missing_device_node", "module_unidentified", "module_mismatch", "user_skipped",
         "missing_symbol", "null_pointer", "incorrect_data", "gpu_unavailable",
         "RuntimeError", "EOFError", "ValueError", "unavailable", "prerequisite_failed",
@@ -157,6 +159,8 @@ def scrub(run, cases, names, operations, secrets):
         cause = problem.get("cause")
         if isinstance(cause, dict) and (cause.keys() >= {"code", "source", "operation"}):
             clean["cause"] = clean_error(cause)
+        if problem.get("driver_state") in ("loaded", "unconfirmed") and problem.get("module") in MODULES:
+            clean.update(driver_state=problem["driver_state"], module=problem["module"])
         return clean
 
     def clean_trial(trial):
