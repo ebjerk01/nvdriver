@@ -1,8 +1,12 @@
 # HDMI/DP audio (PCI function 1)
 
-Status as of master `461349c7` (2026-12-14). Short version: the GPU's audio controller works next to
-`nvidia_rs`, but nvdriver does not yet provide the sink side (presence detect and ELD), so no audio
-reaches a monitor or receiver.
+In the 2026-12-14 run at master `461349c7`, the GTX 1060 3GB (GP106) audio controller worked
+alongside `nvidia_rs` in a VFIO guest (Ubuntu kernel 6.8.0-155, one monitor attached). Presence
+detect and ELD stayed at 0 throughout the run.
+
+Master now records valid HDMI ELD and successful ALSA playback on an RTX 4060 (AD107) in a VFIO
+guest. PR #1663 (`ed1243e4`) wires HDMI/DP audio ELD and stream mute via NV0073 RM controls.
+See the [RTX 4060 field report](FIELD-REPORT-rtx-4060-ad107-desktop-video.md) from PR #1667.
 
 ## How the pieces fit
 
@@ -20,7 +24,7 @@ NVIDIA's public description: <https://download.nvidia.com/XFree86/gpu-hdmi-audio
 The public RM control interface names the last two steps `NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS`
 (`0x731144`) and `NV0073_CTRL_CMD_DFP_SET_AUDIO_ENABLE` (`0x731150`) in `ctrl0073dfp.h`.
 
-## What nvdriver has today
+## GP106 driver state at `461349c7`
 
 - `0x731144` and `0x731150` are registered in `src/nvidia/src/rmapi/control_table.rs`.
 - DP/DSC parameter blocks set `bEnableAudioOverRightPanel = NV_FALSE` (`src/nvidia/src/gpu/dp_dsc.rs`).
@@ -28,8 +32,8 @@ The public RM control interface names the last two steps `NV0073_CTRL_CMD_DFP_SE
 - The DRM driver exposes HDMI connectors, but on GP106 they report `connected` with a 0-byte EDID and
   a mode set fails (`failed to create dumb buffer: Cannot allocate memory`), the same as #1449.
 
-So step 1 is the blocker. Steps 2 and 3 have nothing to act on until a mode set works. On Pascal
-(pre-GSP), #1426 carries the EVO scanout work that step 1 depends on.
+Mode setting was the blocker in this run. On Pascal (pre-GSP), #1426 carries the EVO scanout
+work that step 1 depends on.
 
 ## Measurements
 
@@ -69,18 +73,17 @@ and ELD valid = 1, connection type HDMI, 9 short audio descriptors. PCM devices 
 
 Queued; this section will be filled in from the same phase script.
 
-## What the numbers say
+## What the GP106 measurements show
 
 - **Function 1 does not depend on the nvidia_rs lifecycle.** Loading, unbinding, reloading and the
   DRM modules produced no HDA errors and no BUG/WARN while `snd_hda_intel` stayed bound. Keeping it
   bound during `dev_reload.sh` is safe on this card.
 - **The controller side works.** Every PCM opens and plays silence (rc 0). That shows controller DMA
   and stream setup, not sound at the sink.
-- **No sink information.** Presence and ELD stay 0 in every phase, including `nodrv`: the VBIOS/GOP
-  console does not program them, only a display driver does. The stock driver fills them in (1080 Ti).
-- **Next step for audio is display.** Once a mode set works on HDMI/DP, audio needs `SET_AUDIO_ENABLE` on
-  the active link and `SET_ELD_AUDIO_CAPS` with the sink's EDID audio block. `tools/hda_audio_probe.py`
-  then shows `presence=1 eld_valid=1` on that pin.
+- **No sink information.** Presence and ELD stayed at 0 in every phase, including `nodrv` with the
+  VBIOS/GOP console. The stock driver filled them in on the reference GTX 1080 Ti.
+- **GP106 audio depends on mode setting.** After a successful HDMI/DP mode set, audio needs
+  `SET_AUDIO_ENABLE` on the active link and `SET_ELD_AUDIO_CAPS` with the sink's EDID audio block.
 
 ## Running the probe
 

@@ -3,6 +3,7 @@
 The codec and ELD text follows the format of Linux's /proc/asound files; the pin block is
 trimmed from a GP102 HDMI/DP codec (0x10de0082) with one sink connected under a display driver.
 """
+import errno
 import os
 import subprocess
 import sys
@@ -202,6 +203,32 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(r["error"], "card index 1 no longer maps to 0000:01:00.1")
         self.assertEqual(hp.summary(r), "0000:01:00.1 driver=snd_hda_intel card=1: "
                                         "card index 1 no longer maps to 0000:01:00.1")
+
+    def test_procfs_fields_dropped_when_discovered_file_disappears(self):
+        read_text = Path.read_text
+        for name in ("codec#0", "eld#0.4"):
+            for read_errno in (errno.ENOENT, errno.ENODEV, errno.ESTALE, errno.EACCES):
+                with self.subTest(name=name, read_errno=read_errno), tempfile.TemporaryDirectory() as d:
+                    s, p = tree(d)
+                    vanished = Path(p, "asound/card1", name)
+                    runner = mock.Mock()
+
+                    def read_after_removal(path, *args, **kwargs):
+                        if path == vanished:
+                            path.unlink()  # already discovered by glob, but gone when opened
+                            if read_errno != errno.ENOENT:
+                                raise OSError(read_errno, os.strerror(read_errno), str(path))
+                        return read_text(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "read_text", read_after_removal):
+                        r = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=runner)
+                    self.assertFalse(vanished.exists())
+                    self.assertEqual(hp.card_function(s, 1), "0000:01:00.1")
+                    self.assertTrue(r["present"])
+                    self.assertEqual((r["card"], r["codecs"], r["elds"], r["pcm"], r["pcm_test"]),
+                                     (1, [], {}, [], {}))
+                    self.assertIn(name, r["error"])
+                    runner.assert_not_called()
 
     def test_presence_from_eld_without_device_lines(self):
         # codecs without dp_mst print no "Dev NN: PD = ..." lines; the ELD is then the presence source

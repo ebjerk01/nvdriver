@@ -13,8 +13,9 @@ the card, which opens the HDMI stream; it writes nothing else. It needs root or 
 audio group (otherwise aplay reports "Cannot get card index"). Before and after each
 aplay the card index must still belong to the audio function (/sys/class/sound/cardN/device);
 otherwise that device's result is rc null with the reason, not aplay's. The same check runs
-after the /proc/asound reads: on a mismatch codecs, ELDs and PCMs are dropped and "error"
-says why. Exit status: 0 when the audio function exists, 2 when the GPU has no function 1.
+after the /proc/asound reads. A read error or a mapping mismatch drops codecs, ELDs and
+PCMs and sets "error". Exit status: 0 when the audio function exists, 2 when the GPU has
+no function 1.
 """
 import argparse
 import json
@@ -122,18 +123,23 @@ def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=su
     card = int(cards[0].name[len("card"):])
     result["card"] = card
     asound = Path(proc_root, "asound", f"card{card}")
-    for f in sorted(asound.glob("codec#*")):
-        c = parse_codec(f.read_text(errors="replace"))
-        c["file"] = f.name
-        result["codecs"].append(c)
-    for f in sorted(asound.glob("eld#*")):
-        result["elds"][f.name[len("eld#"):]] = parse_eld(f.read_text(errors="replace"))
-    result["pcm"] = sorted(int(p.name[3:-1]) for p in asound.glob("pcm*p") if p.name[3:-1].isdigit())
+    proc_error = None
+    try:
+        for f in sorted(asound.glob("codec#*")):
+            c = parse_codec(f.read_text(errors="replace"))
+            c["file"] = f.name
+            result["codecs"].append(c)
+        for f in sorted(asound.glob("eld#*")):
+            result["elds"][f.name[len("eld#"):]] = parse_eld(f.read_text(errors="replace"))
+        result["pcm"] = sorted(int(p.name[3:-1]) for p in asound.glob("pcm*p") if p.name[3:-1].isdigit())
+    except OSError as e:
+        # A procfs entry can disappear after discovery while the sysfs mapping still resolves.
+        proc_error = f"cannot read /proc/asound for card index {card}: {e}"
     # The function can be unbound or removed and its card index reused by another card: what was read under
     # the index, and an aplay result, counts only when the index still belongs to this function afterwards.
     unmapped = f"card index {card} no longer maps to {fn1}"
-    if card_function(sys_root, card) != fn1:
-        result.update(codecs=[], elds={}, pcm=[], error=unmapped)
+    if proc_error or card_function(sys_root, card) != fn1:
+        result.update(codecs=[], elds={}, pcm=[], error=proc_error or unmapped)
         return result
     if pcm_test:
         moved = {"rc": None, "stderr": unmapped}
