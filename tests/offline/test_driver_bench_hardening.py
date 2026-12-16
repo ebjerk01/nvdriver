@@ -30,9 +30,9 @@ def sample(value=20):
 
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None, refcnt=None):
+              ids=None, params=None, refcnt=None, reps=1):
         """Run one module cycle against fake module state and return trials, problem."""
-        args = argparse.Namespace(module_cycle=True, yes=True, repetitions=1, deadline=bench.time.monotonic() + 40, timeout=40)
+        args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "nvidia_rs" / "holders").mkdir(parents=True)
@@ -128,6 +128,52 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"], refcnt="0")
         self.assertIsNone(problem)
         self.assertEqual(run.call_count, 2)
+
+    def test_cycle_runs_once_whatever_the_repetitions(self):
+        # The reload binds the GPU again, so a second unload would be refused.
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
+                                             refcnt="0", reps=5)
+        self.assertIsNone(problem)
+        self.assertEqual([c.args[0][0] for c in run.call_args_list], ["rmmod", "modprobe"])
+        self.assertEqual(len(trials), 1)
+        self.assertEqual(bench.samples_requested("module_unload_us", 5), 1)
+
+    def test_module_cycle_run_is_module_only_without_cuda_identification(self):
+        driver = {"module": "nvidia_rs", "nvrm_version": "580", "module_version": None, "kernel": "7",
+                  "device_name": None, "cuda_driver_api": None}
+        trials = [{"module_unload_us": sample(), "module_load_us": sample()}]
+        args = argparse.Namespace(pci_bdf=None, device=0, expect_module="nvidia_rs", repetitions=5,
+                                  timeout=30, module_cycle=True, yes=True, skip=[], only=[])
+        with (patch.object(bench, "driver_identity", return_value=driver),
+              patch.object(bench, "preflight", return_value=None) as preflight,
+              patch.object(bench, "check_health", return_value=None),
+              patch.object(bench, "module_cycle", return_value=(trials, None)) as cycle,
+              patch.object(bench, "execute_worker", return_value=[]) as worker,
+              redirect_stdout(io.StringIO())):
+            report = bench.run(args)
+        # The GPU is unbound: no device node check, no CUDA worker, no identify.
+        preflight.assert_not_called()
+        worker.assert_not_called()
+        cycle.assert_called_once()
+        self.assertEqual(report["tests"]["module"]["status"], "OK")
+        for case in ("cold", "context"):
+            self.assertEqual(report["tests"][case]["reason"], bench.MODULE_CYCLE_ONLY)
+        self.assertEqual(report["metrics"]["module_unload_us"]["requested"], 1)
+        bench.validate(report)
+
+    def test_module_preflight_checks_the_expected_module(self):
+        args = argparse.Namespace(expect_module="nvidia_rs")
+        with patch.object(bench, "check_health", return_value=None):
+            self.assertEqual(bench.module_preflight(args, {"module": "nvidia"})["code"], "module_mismatch")
+            self.assertEqual(bench.module_preflight(args, {"module": None})["code"], "module_unidentified")
+            self.assertIsNone(bench.module_preflight(args, {"module": "nvidia_rs"}))
+
+    def test_validate_accepts_per_repetition_module_metrics_from_older_captures(self):
+        driver = {"module": "nvidia_rs", "nvrm_version": "580", "module_version": None, "kernel": "7",
+                  "device_name": "GPU", "cuda_driver_api": 12090, "persistence_mode": "unknown"}
+        skipped = [{"error": bench.error("opt_in_required", "--module-cycle"), "count": 3}]
+        metrics = {name: bench.metric(name, skipped, 3) for name in bench.MODULE_METRICS}
+        bench.validate(bench.make_report(argparse.Namespace(repetitions=3, timeout=30), driver, metrics, [], None))
 
     def test_cycle_refuses_when_parameters_cannot_be_established(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], params=[None])

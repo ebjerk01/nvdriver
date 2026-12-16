@@ -64,9 +64,28 @@ comparing stock with nvdriver with persistence disabled and both startup
 states unknown.
 
 Regular runs need no root and leave module management to you. The separate
-`module` test times an unload and reload of the active module. It requires
+`module` test times one unload and one reload of the active module. It requires
 root and both `--module-cycle` and `--yes`. Use it only in an idle, disposable
 GPU guest. Switch between drivers using the installation workflow above.
+
+With `--module-cycle` the run contains only the module test, and you unbind
+the GPU from the driver before starting it. The tool never unbinds, rebinds or
+resets a GPU itself. For example, as root:
+
+```sh
+echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind   # your GPU's PCI address and driver
+python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
+```
+
+The reload probes the GPU again, so the driver normally binds it back; check
+with `nvidia-smi` or `/sys/bus/pci/devices/ADDRESS/driver` afterwards. Because
+the reload binds the GPU again, a second unload in the same run would be
+refused, so the test records one cycle whatever `--reps` says. For more
+samples, unbind and run again. The CUDA tests need the bound GPU and run in a
+separate invocation. The module test is admitted on module-level checks only
+(the expected module is loaded and healthy, plus the checks below), not on CUDA
+device identification. Pass `--pci-bdf` to record which GPU the capture
+belongs to.
 
 Before unloading, the test requires that `modinfo` reports the same
 `srcversion` as the running module, that the running module exposes a GNU
@@ -77,9 +96,7 @@ unset values are omitted). It also requires a use count of 0
 (`/sys/module/MODULE/refcnt`): a GPU still bound to the driver or an open device
 file keeps the count above 0, `rmmod` would refuse with "in use", and the test
 is refused as `module_in_use` instead. On nvidia_rs a bound GPU holds the count,
-and the benchmark needs that GPU bound to find its CUDA device, so on a
-single-GPU nvidia_rs system the module test is always refused; time a reload
-with `tools/dev_reload.sh` instead (it unbinds first). Status-only parameters
+which is why the GPU must be unbound first. Status-only parameters
 such as `sriov_reveal_armed` are not passed back, and if `modprobe` refuses the
 passed-back parameters the tool loads the module once more without them so the
 GPU keeps a driver; the cycle still records the failed reload. This narrows the chance that `modprobe` loads a
@@ -241,6 +258,8 @@ GPU bring-up issue form, or include the result in a field report PR.
   llama.cpp from the pinned source) and `--llama-bin DIR` (run a local build).
   Ask for each one separately and add its flag only if the user agrees.
 - Never combine `--module-cycle` with `--llm`. They need separate invocations.
+  A `--module-cycle` run contains only the module test and needs the user to
+  unbind the GPU first; ask the user to do that, do not do it for them.
 - The benchmark runs without prompts, including when stdin has no TTY.
   LLM inference requires `--llm` or `--only llm`. A driver unload/reload
   requires `--module-cycle --yes` and root.

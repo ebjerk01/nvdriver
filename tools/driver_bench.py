@@ -119,6 +119,8 @@ TEST_HELP = {
 LLM_NOT_SELECTED = f"not selected (opt-in: add --llm; {llm.OPT_IN_COST})"
 LLM_WITH_MODULE_CYCLE = ("not run with --module-cycle, which needs root. "
                          "Run the LLM test separately as a normal user")
+MODULE_CYCLE_ONLY = ("not run with --module-cycle, which runs the module test alone "
+                     "with the GPU unbound. Run the other tests in a separate invocation")
 AGENT_HELP = ("Running this as an AI agent? Read `driver_bench.py --list --json` and ask the user\n"
               "about every opt-in or driver-unloading test before enabling it. Never pass --yes\n"
               "without their consent.")
@@ -137,7 +139,8 @@ def test_catalogue():
               for title, cases in GROUPS.items() for case in cases}
     questions = {
         "llm": "The LLM test downloads about 2 GB once and adds several minutes. Include it?",
-        "module": "This unloads and reloads the GPU driver and can disrupt GPU workloads. Allow it?",
+        "module": ("This unloads and reloads the GPU driver once, runs no other test, and needs the GPU "
+                   "unbound from the driver first. It can disrupt GPU workloads. Allow it?"),
     }
     extra_opt_ins = {
         "llm": [
@@ -176,6 +179,8 @@ def selection_reason(args, case):
         return LLM_WITH_MODULE_CYCLE
     if case == "module" and not args.module_cycle:
         return "requires --module-cycle --yes as root"
+    if case != "module" and getattr(args, "module_cycle", False):
+        return MODULE_CYCLE_ONLY
     return None
 
 
@@ -685,8 +690,24 @@ def preflight(args, identity):
     return check_health()
 
 
+def module_preflight(args, identity):
+    """Admit the module test on module-level conditions only.
+
+    The GPU is unbound for this test, so there is no CUDA device to identify
+    and no device node is required. module_cycle checks the use count, holders,
+    build and parameters itself.
+    """
+    if not identity["module"]:
+        return error("module_unidentified", "identify loaded driver")
+    if args.expect_module and identity["module"] != args.expect_module:
+        return error("module_mismatch", "check expected module")
+    return check_health()
+
+
 def samples_requested(name, reps):
-    return 1 if name.endswith(("_load_ms", "_model_mib")) else reps
+    # The module test runs one cycle: a reload binds the GPU again, so a
+    # second unload in the same run would be refused as module_in_use.
+    return 1 if name.endswith(("_load_ms", "_model_mib")) or name in MODULE_METRICS else reps
 
 
 def append_trials(attempts, trials):
@@ -797,9 +818,12 @@ def run(args):
                     failure = error("suite_stopped", case)
                     reason = describe(failure)
                 else:
-                    stop = check_health() if probed else preflight(args, identity)
+                    if case == "module":
+                        stop = module_preflight(args, identity)
+                    else:
+                        stop = check_health() if probed else preflight(args, identity)
                     cold_tool = identity["gpu_state"] == "cold" and case in TOOLS
-                    if not stop and not probed and case != "cold" and not cold_tool:
+                    if not stop and not probed and case not in ("cold", "module") and not cold_tool:
                         identify()
                         if not stop:
                             stop = check_health()
@@ -1011,7 +1035,9 @@ def module_cycle(args, module):
     # A timed-out command or failed health check still ends the cycle.
     handler = signal.signal(signal.SIGINT, defer_interrupt)
     try:
-        for _ in range(args.repetitions):
+        # One cycle per run, whatever --reps says: the reload binds the GPU
+        # again, which raises the use count that rmmod needs at 0.
+        for _ in range(samples_requested(MODULE_METRICS[0], args.repetitions)):
             if interrupted:
                 return trials, error("interrupted", "module")
             if problem := check_health():
@@ -1142,6 +1168,10 @@ def validate(report):
             for value in summary.values():
                 number(value, f"{name} statistic")
         expected = samples_requested(name, reps)
+        if name in MODULE_METRICS and count == reps:
+            # Captures from before the single-cycle module test requested one
+            # module sample per repetition.
+            expected = reps
         if count != expected or entry != metric(name, trials, expected):
             raise ValueError(f"inconsistent statistics or trial count for {name}")
 
@@ -1593,7 +1623,8 @@ def parse_args(argv):
                          help="load this CUDA driver library instead of looking up libcuda.so.1")
     capture.add_argument("--expect-module", choices=MODULES, help="stop if a different driver is loaded")
     capture.add_argument("--module-cycle", action="store_true",
-                         help="measure unloading and reloading the driver in a disposable guest (root and --yes)")
+                         help="measure one unload and reload of the driver in a disposable guest, alone and "
+                              "with the GPU unbound first (root and --yes)")
     capture.add_argument("--yes", action="store_true", help="confirm the requested unload/reload cycle")
     capture.add_argument("--llm", action="store_true", help=f"opt in to llama.cpp inference ({llm.OPT_IN_COST})")
     capture.add_argument("--llama-bin", type=Path, metavar="DIR",

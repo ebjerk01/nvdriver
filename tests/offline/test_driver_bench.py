@@ -78,7 +78,7 @@ class DriverBenchTest(unittest.TestCase):
             "init_us": samples([10] * 5),
             "d2d_gbps": samples([20] * 5, 32),
             "warm_context_cycle_us": samples([8, 9, 10, 11, 12]),
-            "module_load_us": [failed("opt_in_required", 5)],
+            "module_load_us": [failed("opt_in_required", 1)],
             "vram_3072_mib_alloc_us": samples([20] * 5, 3072),
             "empty_kernel_submit_us": samples([10] * 5),
         })
@@ -86,7 +86,7 @@ class DriverBenchTest(unittest.TestCase):
             "init_us": samples([7] * 5),
             "d2d_gbps": samples([18] * 5, 32),
             "warm_context_cycle_us": samples([9, 10, 11, 12, 13]),
-            "module_load_us": samples([1] * 5),
+            "module_load_us": samples([1]),
             "vram_3072_mib_alloc_us": samples([10] * 5, 1536),
             "empty_kernel_submit_us": samples([7] * 4) + [failed(801, 1)],
         })
