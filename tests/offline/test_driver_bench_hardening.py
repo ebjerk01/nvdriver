@@ -28,7 +28,8 @@ def sample(value=20):
 
 
 class ModuleCycleTest(unittest.TestCase):
-    def cycle(self, *, loaded, running, installed="ABC", command=None, health=None):
+    def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
+              ids=None, params=None):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=1, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
@@ -39,6 +40,8 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "loaded_module", side_effect=loaded),
                   patch.object(bench, "running_build", side_effect=running),
                   patch.object(bench, "installed_build", return_value=installed),
+                  patch.object(bench, "running_build_id", side_effect=ids or (lambda m: b"id")),
+                  patch.object(bench, "live_parameters", side_effect=params or (lambda m: ["pci_target=0000:01:00.0"])),
                   patch.object(bench, "health_problem", return_value=None),
                   patch.object(bench, "check_health", return_value=health),
                   patch.object(bench, "command_sample", side_effect=command or (lambda *a: sample())) as run,
@@ -71,6 +74,69 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertEqual(problem["driver_state"], "loaded")
         self.assertIn("error", trials[0]["module_load_us"])
 
+    def test_same_srcversion_rebuild_is_caught_by_the_build_id(self):
+        trials, problem, _, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC", "ABC"],
+                                           ids=[b"old", b"new"])
+        self.assertEqual((problem["code"], problem["driver_state"]), ("module_build_changed", "loaded"))
+        self.assertIn("error", trials[0]["module_load_us"])
+
+    def test_cycle_refuses_a_module_without_a_build_id_note(self):
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], ids=[None])
+        run.assert_not_called()
+        self.assertEqual((trials, problem["code"]), ([], "module_identity_unverified"))
+
+    def test_build_id_note_is_read_from_sysfs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
+            notes = Path(tmp) / "m" / "notes"
+            notes.mkdir(parents=True)
+            self.assertIsNone(bench.running_build_id("m"))
+            (notes / ".note.gnu.build-id").write_bytes(b"\x04\0\0\0abcd")
+            self.assertEqual(bench.running_build_id("m"), b"\x04\0\0\0abcd")
+
+    def test_reload_passes_the_live_parameters_and_verifies_them_afterwards(self):
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"])
+        self.assertIsNone(problem)
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["modprobe", "--first-time", "nvidia_rs", "pci_target=0000:01:00.0"])
+        _, problem, _, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC", "ABC"],
+                                      params=[["a=1"], ["a=2"]])
+        self.assertEqual((problem["code"], problem["driver_state"]), ("module_params_changed", "loaded"))
+
+    def test_cycle_refuses_when_parameters_cannot_be_established(self):
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], params=[None])
+        run.assert_not_called()
+        self.assertEqual((trials, problem["code"]), ([], "module_params_unverified"))
+
+    def test_live_parameters_come_from_sysfs_and_unsafe_values_refuse(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
+            self.assertEqual(bench.live_parameters("m"), [])
+            params = Path(tmp) / "m" / "parameters"
+            params.mkdir(parents=True)
+            (params / "pci_target").write_text("0000:01:00.0\n")
+            (params / "enable").write_text("Y\n")
+            (params / "unset").write_text("(null)\n")
+            (params / "blank").write_text("\n")
+            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=0000:01:00.0"])
+            (params / "name").write_text("has space\n")
+            self.assertIsNone(bench.live_parameters("m"))
+            (params / "name").write_text("\n")
+            (params / "bin").write_bytes(b"\xff\xfe")
+            self.assertIsNone(bench.live_parameters("m"))
+
+    def test_unload_timeout_reports_driver_state_and_recovery(self):
+        def command(argv, name, timeout):
+            return {"error": bench.error("timeout", name)} if argv[0] == "rmmod" else sample()
+
+        for loaded, state, warns in ((["nvidia_rs", None], "unconfirmed", True),
+                                     (["nvidia_rs", "nvidia_rs"], "loaded", False)):
+            with self.subTest(state=state):
+                trials, problem, run, stderr = self.cycle(loaded=loaded, running=["ABC"], command=command)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
+                                 ("timeout", state, "nvidia_rs"))
+                self.assertEqual("modprobe nvidia_rs" in stderr, warns)
+                self.assertIn("error", trials[0]["module_unload_us"])
+
     def test_matching_build_after_reload_is_accepted(self):
         trials, problem, _, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"])
         self.assertIsNone(problem)
@@ -97,6 +163,8 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "loaded_module", side_effect=["nvidia", None]),
                   patch.object(bench, "running_build", return_value="A"),
                   patch.object(bench, "installed_build", return_value="A"),
+                  patch.object(bench, "running_build_id", return_value=b"id"),
+                  patch.object(bench, "live_parameters", return_value=[]),
                   patch.object(bench, "health_problem", return_value=None),
                   patch.object(bench, "check_health", side_effect=lambda: next(calls)),
                   patch.object(bench, "command_sample", return_value=sample()),
@@ -492,6 +560,61 @@ class CaptureHandlingTest(unittest.TestCase):
         self.assertEqual(report["metrics"]["llm_cuda_pp512_tps"]["trials"], [{"value": 200, "bytes": None}])
         self.assertIsNot(calls[0], calls[1])
         bench.validate(report)
+
+    def test_interrupt_replay_keeps_the_backend_error(self):
+        failure = bench.error(7, "llm_cuda", "exit")
+        events = [{"llm": {"sample": ["pp512_tps", 200]}}, {"error": failure}]
+        driver = {"module": "nvidia", "nvrm_version": "580", "module_version": None, "kernel": "7",
+                  "device_name": "GPU", "cuda_driver_api": 12090, "persistence_mode": "unknown"}
+        args = bench.parse_args(["run", "--only", "llm", "--reps", "1"])
+        real = bench.llm_results
+        calls = []
+
+        def results(case, items, metadata):
+            calls.append(metadata)
+            if len(calls) == 1:
+                real(case, items, metadata)
+                raise KeyboardInterrupt
+            return real(case, items, metadata)
+
+        def worker(_, case, reps):
+            return [{"identity": driver}] if case == "identity" else events
+
+        with (patch.object(bench, "driver_identity", return_value=driver),
+              patch.object(bench, "preflight", return_value=None),
+              patch.object(bench, "check_health", return_value=None),
+              patch.object(bench, "execute_worker", side_effect=worker),
+              patch.object(bench, "llm_results", side_effect=results),
+              redirect_stdout(io.StringIO())):
+            report = bench.run(args)
+        self.assertTrue(report["interrupted"])
+        self.assertEqual(report["llm"]["cuda"]["error"], failure)
+        self.assertEqual(report["metrics"]["llm_cuda_pp512_tps"]["stats"]["median"], 200)
+        bench.validate(report)
+
+    def test_interrupt_during_worker_cleanup_keeps_events_and_failure(self):
+        args = bench.parse_args(["run", "--reps", "1"])
+        sample_event = {"llm": {"sample": ["pp512_tps", 200]}}
+        temporary_directory = bench.tempfile.TemporaryDirectory
+
+        @contextmanager
+        def directory(**kwargs):
+            with temporary_directory(**kwargs) as path:
+                yield path
+            if kwargs.get("prefix") == ".worker-":
+                raise KeyboardInterrupt
+
+        def bounded(argv, timeout, **kwargs):
+            Path(argv[-2]).write_text(json.dumps(sample_event) + "\n")
+            return 3
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bench.tempfile, "TemporaryDirectory", side_effect=directory), \
+                patch.object(bench, "bounded", side_effect=bounded), \
+                patch.object(args, "cache_dir", tmp):
+            events = bench.execute_worker(args, "llm_cuda", 1)
+        self.assertEqual(events, [sample_event, {"error": bench.error(3, "llm_cuda", "exit")},
+                                  {"error": bench.error("interrupted", "llm_cuda")}])
 
     def test_version_fields_keep_real_versions_and_drop_addresses(self):
         for value in ("6.8.0-155-generic", "580.196.07", "24.04", "6.12.4+deb13-amd64", "6.1.0-13-amd64"):

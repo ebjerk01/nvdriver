@@ -156,7 +156,7 @@ def scrub(run, cases, names, operations, secrets):
         "kernel_health", "blocked_driver_task", "health_check_failed", "no_result",
         "llm_failed", "llm_skipped", "suite_stopped", "opt_in_required", "tool_missing",
         "module_has_holders", "module_unloaded", "module_identity_unverified",
-        "module_not_loaded", "module_build_changed", "cold_tool_target", "cuda_drain_failed", "root_required", "confirmation_required", "module_ambiguous",
+        "module_not_loaded", "module_build_changed", "module_params_unverified", "module_params_changed", "cold_tool_target", "cuda_drain_failed", "root_required", "confirmation_required", "module_ambiguous",
         "missing_device_node", "module_unidentified", "module_mismatch", "user_skipped",
         "missing_symbol", "null_pointer", "incorrect_data", "gpu_unavailable",
         "RuntimeError", "EOFError", "ValueError", "unavailable", "prerequisite_failed",

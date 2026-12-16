@@ -68,13 +68,30 @@ Regular runs need no root and leave module management to you. The separate
 root and both `--module-cycle` and `--yes`. Use it only in an idle, disposable
 GPU guest. Switch between drivers using the installation workflow above.
 
-Before unloading, the test checks that `modinfo` reports the same `srcversion`
-as the running module, so `modprobe` cannot bring back a different build under
-the same name. After the reload it checks again that the module is loaded and
-is the same build. A zero exit status from `modprobe` alone is not accepted.
-If the reload fails or cannot be confirmed, the capture records the observed
-driver state and the tool prints a recovery command (`modprobe MODULE` as
-root, or reboot). A failed cycle keeps its unload timing but compares as
+Before unloading, the test requires that `modinfo` reports the same
+`srcversion` as the running module, that the running module exposes a GNU
+build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
+current parameters under `/sys/module/MODULE/parameters` can be read and passed
+back to `modprobe` (a module with an unreadable or unquotable value is refused,
+unset values are omitted). This narrows the chance that `modprobe` loads a
+different build under the same name. It does not prevent it, for example when
+a configured install command loads another build, and `srcversion` alone cannot
+tell two builds of the same source apart. The tool cannot read the build-id
+of the installed file, so the build-id is compared only between the unloaded
+and the reloaded module.
+
+The reload runs `modprobe` with the same parameters, so a device restriction
+such as `pci_target` is kept instead of silently widened. After a reload that
+exits with status zero, the test checks that the module is loaded, that
+`srcversion` and the build-id are unchanged, and that the parameters read the
+same. A zero exit status from `modprobe` alone is not accepted. A mismatch is
+recorded as a failed reload. The module stays loaded then, so no recovery
+command is printed for it. If `modprobe` exits nonzero, those checks are
+skipped. The same applies to an `rmmod` that times out: the module may or may
+not be gone, so the capture records the observed driver state. In every failure
+the tool prints a recovery command (`modprobe MODULE` as root, or reboot) only
+when the module is not confirmed loaded.
+A failed cycle keeps its unload timing but compares as
 partial. Because it runs as root, `--module-cycle` cannot be combined with
 `--llm`. Run the LLM test in a separate invocation as a normal user.
 

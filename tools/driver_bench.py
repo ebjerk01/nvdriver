@@ -533,6 +533,10 @@ def execute_worker(args, case, reps):
             cleanup_error = error(exc.errno or "unavailable", case, "cleanup")
             print(f"WARNING: {case} worker cleanup failed: {exc}", file=sys.stderr, flush=True)
             events.append({"cleanup_error": cleanup_error})
+        except KeyboardInterrupt:
+            # The worker's samples are already read. Return them with an
+            # interruption marker so the caller still saves this case.
+            events.append({"error": error("interrupted", case)})
     return events
 
 
@@ -622,6 +626,8 @@ def describe_reason(problem):
         "module_identity_unverified": "cannot confirm that the installed module is the running build",
         "module_not_loaded": "modprobe exited successfully but the module is not loaded",
         "module_build_changed": "the reloaded module is a different build than the one unloaded",
+        "module_params_unverified": "cannot read the module's current parameters, so it cannot be reloaded with the same ones",
+        "module_params_changed": "the reloaded module has different parameters than the one unloaded",
         "missing_device_node": "no /dev/nvidiactl. Check the loaded driver and GPU device nodes",
         "bar1_unsupported": "BAR1 DMA-BUF mmap not supported by this CUDA/driver",
     }
@@ -792,7 +798,7 @@ def run(args):
                         metadata = inference.setdefault(case.removeprefix("llm_"), {})
                         events, failure = execute(case, args.repetitions)
                         # Keep the completed events so an interrupt can still replay them.
-                        replay = (case, [event["llm"] for event in events if "llm" in event])
+                        replay = (case, [event["llm"] for event in events if "llm" in event], failure)
                         attempts = llm_results(case, replay[1], metadata)
                         if failure:
                             metadata["error"] = failure
@@ -833,6 +839,8 @@ def run(args):
                 # Rebuild from fresh state, applying the same resets as normal aggregation.
                 metadata = inference[replay[0].removeprefix("llm_")] = {}
                 attempts = llm_results(replay[0], replay[1], metadata)
+                if replay[2]:
+                    metadata["error"] = replay[2]
             record(case, attempts, stop, describe(stop), started)
         return finish()
 
@@ -879,6 +887,40 @@ def running_build(module):
     return read_optional(MODULE_ROOT / module / "srcversion")
 
 
+def running_build_id(module):
+    # The kernel exposes the loaded image's GNU build-id note. Unlike
+    # srcversion it differs when the same sources are rebuilt differently.
+    try:
+        return (MODULE_ROOT / module / "notes" / ".note.gnu.build-id").read_bytes() or None
+    except OSError:
+        return None
+
+
+def live_parameters(module):
+    """The module's current parameters as modprobe arguments, or None if unknown.
+
+    modprobe loads by name, so a bare reload would drop options such as
+    pci_target and could bind devices beyond this trial's scope. Unset values
+    are omitted. Anything that cannot be read or passed back safely refuses
+    the cycle.
+    """
+    directory = MODULE_ROOT / module / "parameters"
+    if not directory.is_dir():
+        return []
+    arguments = []
+    try:
+        for entry in sorted(directory.iterdir()):
+            value = entry.read_text().strip()
+            if value in ("", "(null)"):
+                continue
+            if not re.fullmatch(r"[\w.,:@/+=-]+", value):
+                return None
+            arguments.append(f"{entry.name}={value}")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return arguments
+
+
 def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
@@ -914,8 +956,12 @@ def module_cycle(args, module):
         return [], error("health_check_failed", "module cycle")
     # modprobe loads by name. Unload only if that name resolves to the running build.
     build = running_build(module)
-    if not build or installed_build(module) != build:
+    build_id = running_build_id(module)
+    if not build or not build_id or installed_build(module) != build:
         return [], error("module_identity_unverified", "module cycle")
+    parameters = live_parameters(module)
+    if parameters is None:
+        return [], error("module_params_unverified", "module cycle")
 
     trials = []
     interrupted = False
@@ -941,7 +987,8 @@ def module_cycle(args, module):
             row = {MODULE_METRICS[0]: unload}
             trials.append(row)
             if "error" in unload:
-                return trials, unload["error"]
+                # A timed-out rmmod may still have removed the module.
+                return trials, reload_failure(unload["error"], module)
             # Once removed, allow a minimum recovery window for the reload.
             if problem := check_health():
                 return trials, reload_failure(
@@ -950,15 +997,17 @@ def module_cycle(args, module):
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
                 budget = 0
-            reload = command_sample(["modprobe", "--first-time", module], MODULE_METRICS[1],
+            reload = command_sample(["modprobe", "--first-time", module, *parameters], MODULE_METRICS[1],
                                     max(budget, MODULE_RELOAD_TIMEOUT))
             # A zero exit status does not prove insertion, for example with a
             # configured install command. Check the module and its build.
             if "error" not in reload:
                 if loaded_module() != module:
                     reload = {"error": error("module_not_loaded", MODULE_METRICS[1])}
-                elif running_build(module) != build:
+                elif running_build(module) != build or running_build_id(module) != build_id:
                     reload = {"error": error("module_build_changed", MODULE_METRICS[1])}
+                elif live_parameters(module) != parameters:
+                    reload = {"error": error("module_params_changed", MODULE_METRICS[1])}
             row[MODULE_METRICS[1]] = reload
             if "error" in reload:
                 return trials, reload_failure(reload["error"], module)
