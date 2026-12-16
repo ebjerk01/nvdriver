@@ -323,7 +323,7 @@ pub trait Backend {
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
+    fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -1468,13 +1468,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let slot = usize::from(properties.id);
         if slot >= MAX_GPUS {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, &properties.uuid)?;
             return Err(Unavailable(
                 "the backend reported a GPU id beyond the VA space table",
             ));
         }
         if self.gpus[slot].is_some() {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, &properties.uuid)?;
             return Ok(status::INVALID_DEVICE);
         }
         let system_wide_atomics_enabled =
@@ -1497,7 +1497,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let result = backend.semaphore_pool_map_kernel(start, properties.id);
             if !matches!(result, Ok(status::OK)) {
                 self.gpus[slot] = None;
-                backend.release_gpu(properties.id)?;
+                backend.release_gpu(properties.id, &properties.uuid)?;
                 return result;
             }
         }
@@ -1555,7 +1555,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
-        backend.release_gpu(id)?;
+        backend.release_gpu(id, &gpu.properties.uuid)?;
         Ok(status::OK)
     }
 
@@ -3102,12 +3102,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         &self,
         command: u32,
         table: &mut [u8],
-        parent_slot: impl Fn(u8) -> Option<usize>,
+        parent_slot: impl Fn(&[u8; 16]) -> Option<usize>,
     ) {
         crate::le::idx::zero(table);
         crate::le::idx::copy(&mut table[..16], &CPU_UUID);
         for gpu in self.gpus.iter().flatten() {
-            let Some(slot) = parent_slot(gpu.properties.id)
+            let Some(slot) = parent_slot(&gpu.properties.uuid)
                 .and_then(|slot| super::tools::uuid_table_slot(command, slot))
             else {
                 continue;
@@ -3615,8 +3615,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
-                backend.release_gpu(gpu as u8)?;
+            if let Some(gpu_entry) = entry.take() {
+                backend.release_gpu(gpu as u8, &gpu_entry.properties.uuid)?;
             }
         }
         for map in self.maps.iter_mut() {
@@ -4060,7 +4060,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         &self,
         command: u32,
         table: &mut [u8],
-        parent_slot: impl Fn(u8) -> Option<usize>,
+        parent_slot: impl Fn(&[u8; 16]) -> Option<usize>,
     ) -> bool {
         if !self.is_va_space() {
             return false;

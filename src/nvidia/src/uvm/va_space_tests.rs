@@ -39,6 +39,7 @@ struct Mock {
     unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
     known: Vec<[u8; 16]>,
+    force_minor: Option<u8>,
     gpu_slots: GpuSlots,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -165,8 +166,9 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
-        let minor = id as u8;
-        if self.gpu_slots.retain(minor).is_none() {
+        // `force_minor`: RM gave a retired minor to another GPU.
+        let minor = self.force_minor.unwrap_or(id as u8);
+        if self.gpu_slots.retain(uuid).is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
         Ok(Ok(GpuProperties::for_arch_impl(
@@ -176,9 +178,9 @@ impl Backend for Mock {
             self.implementation,
         )))
     }
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
-        self.gpu_slots.release(gpu);
+        self.gpu_slots.release(uuid);
         Ok(())
     }
     fn create_gpu_va_space(
@@ -2122,7 +2124,7 @@ fn gpu_slot_retains_balance_across_registration_and_teardown() {
         register_gpu(&mut second, &mut mock, &UUID_B).0,
         status::NO_MEMORY.0
     );
-    assert_eq!(mock.gpu_slots.slot(1), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
     mock.fail = None;
 
     mock.unavailable = Some("pool_map_kernel");
@@ -2133,10 +2135,10 @@ fn gpu_slot_retains_balance_across_registration_and_teardown() {
         second.ioctl(&ENV, &mut mock, command, &mut block, MmTarget::NotUvm),
         Err(Unavailable("pool_map_kernel"))
     );
-    assert_eq!(mock.gpu_slots.slot(1), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
     mock.unavailable = None;
     assert_eq!(register_gpu(&mut second, &mut mock, &UUID_B).0, 0);
-    assert_eq!(mock.gpu_slots.slot(1), Some(1));
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
 
     assert_eq!(
         call(
@@ -2148,10 +2150,33 @@ fn gpu_slot_retains_balance_across_registration_and_teardown() {
         .0,
         0
     );
-    assert_eq!(mock.gpu_slots.slot(0), Some(0));
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), Some(0));
     assert_eq!(second.release(&mut mock), Ok(()));
-    assert_eq!(mock.gpu_slots.slot(0), None);
-    assert_eq!(mock.gpu_slots.slot(1), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+}
+
+/// RM reassigns a minor to a replacement GPU while an old UVM file still holds the old
+/// registration: the two registrations get different parent slots, and each file's table reports
+/// only its own GPU at its own index.
+#[test]
+fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
+    let (mut old, mut mock) = ready();
+    let mut new = TestFile::open();
+    assert_eq!(call(&mut new, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    let old_slot = mock.gpu_slots.slot(&UUID_A);
+    mock.force_minor = Some(0);
+    assert_eq!(register_gpu(&mut new, &mut mock, &UUID_B).0, 0);
+    mock.force_minor = None;
+    let new_slot = mock.gpu_slots.slot(&UUID_B);
+    assert_eq!(old_slot, Some(0));
+    assert_eq!(new_slot, Some(1));
+    // Releasing the old registration frees only its own index.
+    assert_eq!(old.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
+    assert_eq!(new.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
 }
 
 #[test]
@@ -6729,7 +6754,7 @@ mod policy_tests {
                 replayable_faults_supported: true,
             }))
         }
-        fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        fn release_gpu(&mut self, _gpu: u8, _uuid: &[u8; 16]) -> Result<(), Unavailable> {
             Ok(())
         }
         fn create_gpu_va_space(
@@ -8149,7 +8174,7 @@ impl super::tools::ToolsIo for ToolsWorld<'_> {
         self.file
             .va_space()
             .unwrap()
-            .fill_processor_uuid_table(command, table, |minor| self.gpu_slots.slot(minor));
+            .fill_processor_uuid_table(command, table, |uuid| self.gpu_slots.slot(uuid));
     }
     fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
         assert!(

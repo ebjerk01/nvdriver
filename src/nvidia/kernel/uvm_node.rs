@@ -3336,7 +3336,7 @@ impl Backend for KernelUvmBackend {
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
         let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
-        if slots.retain(minor).is_none() {
+        if slots.retain(uuid).is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
         Ok(Ok(GpuProperties::for_arch_impl(
@@ -3347,8 +3347,8 @@ impl Backend for KernelUvmBackend {
         )))
     }
 
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
-        unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(gpu);
+    fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
+        unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(uuid);
         Ok(())
     }
 
@@ -5206,7 +5206,7 @@ impl tools::ToolsIo for KernelToolsIo {
         unsafe {
             nv_rs_uvm_tools_lock();
             let slots = &*ptr::addr_of!(PARENT_GPU_SLOTS);
-            (*self.file).fill_processor_uuid_table(command, table, |minor| slots.slot(minor));
+            (*self.file).fill_processor_uuid_table(command, table, |uuid| slots.slot(uuid));
             nv_rs_uvm_tools_unlock();
         }
     }
