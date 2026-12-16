@@ -913,7 +913,9 @@ def live_parameters(module):
             value = entry.read_text().strip()
             if value in ("", "(null)"):
                 continue
-            if not re.fullmatch(r"[\w.,:@/+=-]+", value):
+            # "*" is nvidia_rs's default pci_target (all GPUs). modprobe gets
+            # each argument as is, without a shell.
+            if not re.fullmatch(r"[\w.,:@/+=*-]+", value):
                 return None
             arguments.append(f"{entry.name}={value}")
     except (OSError, UnicodeDecodeError):

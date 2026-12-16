@@ -118,6 +118,8 @@ class ModuleCycleTest(unittest.TestCase):
             (params / "unset").write_text("(null)\n")
             (params / "blank").write_text("\n")
             self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=0000:01:00.0"])
+            (params / "pci_target").write_text("*\n")
+            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=*"])
             (params / "name").write_text("has space\n")
             self.assertIsNone(bench.live_parameters("m"))
             (params / "name").write_text("\n")
