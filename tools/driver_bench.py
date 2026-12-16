@@ -505,7 +505,10 @@ def execute_worker(args, case, reps):
                 try:
                     llm.private_dir(cache)
                 except llm.Skip as exc:
-                    return [{"error": error("llm_skipped", str(exc), "llm")}]
+                    # Return the shared list: an interrupt during cleanup below
+                    # appends its marker to it.
+                    events.append({"error": error("llm_skipped", str(exc), "llm")})
+                    return events
                 options["staging_dir"] = resources.enter_context(
                     tempfile.TemporaryDirectory(prefix=".worker-", dir=cache))
             command = [sys.executable, str(SCRIPT), "_worker", case, str(args.device),
@@ -897,6 +900,11 @@ def running_build_id(module):
         return None
 
 
+# Parameters that only report state: their setter refuses every value, also at
+# load time (nvidia_rs sriov_reveal_armed, kernel-open/nvidia/sriov_reveal.c).
+STATUS_ONLY_PARAMETERS = frozenset({"sriov_reveal_armed"})
+
+
 def live_parameters(module):
     """The module's current parameters as modprobe arguments, or None if unknown.
 
@@ -911,6 +919,8 @@ def live_parameters(module):
     arguments = []
     try:
         for entry in sorted(directory.iterdir()):
+            if entry.name in STATUS_ONLY_PARAMETERS:
+                continue
             value = entry.read_text().strip()
             if value in ("", "(null)"):
                 continue
@@ -1007,6 +1017,11 @@ def module_cycle(args, module):
                 budget = 0
             reload = command_sample(["modprobe", "--first-time", module, *parameters], MODULE_METRICS[1],
                                     max(budget, MODULE_RELOAD_TIMEOUT))
+            if "error" in reload and parameters and loaded_module() != module:
+                # A parameter the module refuses at load must not leave the GPU
+                # without its driver: load once more with the configured options
+                # only. The cycle still ends with the original reload error.
+                command_sample(["modprobe", module], MODULE_METRICS[1], MODULE_RELOAD_TIMEOUT)
             # A zero exit status does not prove insertion, for example with a
             # configured install command. Check the module and its build.
             if "error" not in reload:

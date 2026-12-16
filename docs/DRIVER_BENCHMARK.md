@@ -77,7 +77,12 @@ unset values are omitted). It also requires a use count of 0
 (`/sys/module/MODULE/refcnt`): a GPU still bound to the driver or an open device
 file keeps the count above 0, `rmmod` would refuse with "in use", and the test
 is refused as `module_in_use` instead. On nvidia_rs a bound GPU holds the count,
-so unbind it first (as `tools/dev_reload.sh` does). This narrows the chance that `modprobe` loads a
+and the benchmark needs that GPU bound to find its CUDA device, so on a
+single-GPU nvidia_rs system the module test is always refused; time a reload
+with `tools/dev_reload.sh` instead (it unbinds first). Status-only parameters
+such as `sriov_reveal_armed` are not passed back, and if `modprobe` refuses the
+passed-back parameters the tool loads the module once more without them so the
+GPU keeps a driver; the cycle still records the failed reload. This narrows the chance that `modprobe` loads a
 different build under the same name. It does not prevent it, for example when
 a configured install command loads another build, and `srcversion` alone cannot
 tell two builds of the same source apart. The tool cannot read the build-id

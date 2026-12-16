@@ -105,6 +105,21 @@ class ModuleCycleTest(unittest.TestCase):
                                       params=[["a=1"], ["a=2"]])
         self.assertEqual((problem["code"], problem["driver_state"]), ("module_params_changed", "loaded"))
 
+    def test_refused_parameters_fall_back_to_a_plain_reload(self):
+        def command(argv, name, timeout):
+            if argv[:2] == ["modprobe", "--first-time"]:
+                return {"error": bench.error(1, name, "exit")}
+            return sample()
+
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs", None, "nvidia_rs"], running=["ABC"],
+                                             command=command)
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["rmmod", "nvidia_rs"],
+                          ["modprobe", "--first-time", "nvidia_rs", "pci_target=0000:01:00.0"],
+                          ["modprobe", "nvidia_rs"]])
+        self.assertEqual((problem["code"], problem["driver_state"]), (1, "loaded"))
+        self.assertIn("error", trials[0]["module_load_us"])
+
     def test_cycle_refuses_a_module_in_use_before_rmmod(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
         run.assert_not_called()
@@ -130,6 +145,8 @@ class ModuleCycleTest(unittest.TestCase):
             (params / "blank").write_text("\n")
             self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=0000:01:00.0"])
             (params / "pci_target").write_text("*\n")
+            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=*"])
+            (params / "sriov_reveal_armed").write_text("N\n")
             self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=*"])
             (params / "name").write_text("has space\n")
             self.assertIsNone(bench.live_parameters("m"))
@@ -160,9 +177,11 @@ class ModuleCycleTest(unittest.TestCase):
         def command(argv, name, timeout):
             return {"error": bench.error("timeout", name)} if argv[0] == "modprobe" else sample()
 
-        _, problem, _, stderr = self.cycle(loaded=["nvidia_rs", None], running=["ABC"], command=command)
+        _, problem, run, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command)
         self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
                          ("timeout", "unconfirmed", "nvidia_rs"))
+        # The plain fallback reload was tried and also failed.
+        self.assertEqual(run.call_args_list[-1].args[0], ["modprobe", "nvidia_rs"])
         self.assertIn("Run `modprobe nvidia_rs` as root", stderr)
 
     def test_health_blocked_reload_gets_the_same_handoff(self):
@@ -628,6 +647,24 @@ class CaptureHandlingTest(unittest.TestCase):
                 patch.object(args, "cache_dir", tmp):
             events = bench.execute_worker(args, "llm_cuda", 1)
         self.assertEqual(events, [sample_event, {"error": bench.error(3, "llm_cuda", "exit")},
+                                  {"error": bench.error("interrupted", "llm_cuda")}])
+
+    def test_interrupt_after_a_cache_refusal_keeps_the_marker(self):
+        args = bench.parse_args(["run", "--reps", "1"])
+        temporary_directory = bench.tempfile.TemporaryDirectory
+
+        @contextmanager
+        def directory(**kwargs):
+            with temporary_directory(**kwargs) as path:
+                yield path
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bench.tempfile, "TemporaryDirectory", side_effect=directory), \
+                patch.object(bench.llm, "private_dir", side_effect=bench.llm.Skip("cache not private")), \
+                patch.object(args, "cache_dir", tmp):
+            events = bench.execute_worker(args, "llm_cuda", 1)
+        self.assertEqual(events, [{"error": bench.error("llm_skipped", "cache not private", "llm")},
                                   {"error": bench.error("interrupted", "llm_cuda")}])
 
     def test_version_fields_keep_real_versions_and_drop_addresses(self):
