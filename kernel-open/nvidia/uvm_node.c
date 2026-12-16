@@ -73,6 +73,8 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
 /* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
 static bool nv_rs_uvm_proc_exists;
+/* Set only when the top-level mkdir fails, for the current ioctl under nv_rs_uvm_lock. */
+static bool nv_rs_uvm_proc_root_failed;
 /* Bumped under nv_rs_uvm_lock whenever the built-in tree is created or removed, so a
  * registration can tell that its unlocked lookup raced with a tree change. */
 static unsigned int nv_rs_uvm_proc_gen;
@@ -814,12 +816,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     void *mm_other = NULL;
     bool mm_same = false;
     bool proc_checked = false, proc_exists = false;
+    bool proc_retry = false;
     unsigned int proc_gen = 0;
     bool need_rm_lock;
     size_t size = 0;
     u8 stack_buf[128];
     u8 *buf = NULL;
-    int route, rc;
+    int route, rc = 0;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
@@ -865,8 +868,22 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             return -ERESTARTSYS;
         }
         if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
-            (proc_checked && proc_gen == nv_rs_uvm_proc_gen))
-            break;
+            (proc_checked && proc_gen == nv_rs_uvm_proc_gen)) {
+            if (proc_retry && !proc_exists)
+                break; /* Preserve the original registration status. */
+            if (proc_checked && !nv_rs_uvm_proc_live)
+                nv_rs_uvm_proc_exists = proc_exists;
+            nv_rs_uvm_proc_root_failed = false;
+            rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
+                                      &diagnostic, need_rm_lock);
+            if (cmd != NV_RS_UVM_REGISTER_GPU || !nv_rs_uvm_proc_root_failed || proc_retry)
+                break;
+
+            /* mkdir cannot distinguish a duplicate from allocation failure. Rust has
+             * rolled back the retain and written only the output status. Recheck the
+             * path and retry the registration once if it now exists. */
+            proc_retry = true;
+        }
 
         /* Path lookup can block, so drop both locks for it. If the built-in tree is
          * created or removed meanwhile, the result may describe that tree: look again. */
@@ -877,10 +894,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         proc_exists = nv_rs_uvm_proc_tree_exists();
         proc_checked = true;
     }
-    if (proc_checked)
-        nv_rs_uvm_proc_exists = proc_exists;
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
-                              &diagnostic, need_rm_lock);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -1070,8 +1083,10 @@ static int nv_rs_uvm_proc_root_create(void)
         return 0;
     }
     nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
-    if (!nv_rs_uvm_proc_root)
+    if (!nv_rs_uvm_proc_root) {
+        nv_rs_uvm_proc_root_failed = true;
         return -ENOMEM;
+    }
     nv_rs_uvm_proc_gen++;
     nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
     if (!nv_rs_uvm_proc_gpus ||

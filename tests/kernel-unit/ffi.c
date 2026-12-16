@@ -352,7 +352,22 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
-int nv_rs_uvm_procfs_add_gpu(u32, u32, u32, const uint8_t *, const void *) { return 0; }
+static _Thread_local bool fail_next_uvm_procfs_add;
+
+void nv_rs_test_fail_next_uvm_procfs_add(void)
+{
+    fail_next_uvm_procfs_add = true;
+}
+
+int nv_rs_uvm_procfs_add_gpu(u32, u32, u32, const uint8_t *, const void *)
+{
+    if (fail_next_uvm_procfs_add) {
+        fail_next_uvm_procfs_add = false;
+        return -ENOMEM;
+    }
+    return 0;
+}
+
 void nv_rs_uvm_procfs_set_retained(u32, u64) {}
 void nv_rs_uvm_procfs_remove_gpu(u32) {}
 void nv_rs_uvm_schedule_deferred_drain(void) {}

@@ -11,9 +11,11 @@
 //!
 //! Stock creates a GPU's entries when the first VA space retains it
 //! (`uvm_gpu_retain_by_uuid` -> `add_gpu`) and removes them when the last retain is
-//! released (`uvm_gpu_release_locked` -> `remove_gpu`). [`GpuTable`] mirrors that lifetime and
-//! the GPU id choice (`find_unused_gpu_id`); `kernel-open/nvidia/uvm_node.c` creates the
-//! entries and prints `info` through [`format_gpu_info`].
+//! released (`uvm_gpu_release_locked` -> `remove_gpu`). [`GpuTable`] mirrors that lifetime.
+//! Stock 580's `uvm_gpu.c:find_unused_gpu_id` picks the lowest free parent slot, independent
+//! of the device minor. [`gpu_id_value`] follows `uvm_processors.h` for the resulting ID.
+//! `kernel-open/nvidia/uvm_node.c` creates the entries and prints `info` through
+//! [`format_gpu_info`].
 //!
 //! nvdriver has no MIG, so every GPU is sub-processor 0 of its parent and its GPU-instance
 //! UUID is the GPU UUID (`nvGpuOpsGetGpuInfo` copies the GPU UUID unless SMC is enabled).
@@ -87,8 +89,9 @@ impl GpuTable {
     }
 
     /// `gpu_retain_by_uuid_locked`: a GPU already present gains a retain; a new one takes the
-    /// lowest free parent slot (`find_unused_gpu_id`). `None` when all slots are taken, where
-    /// stock fails the retain with `NV_ERR_INSUFFICIENT_RESOURCES`.
+    /// lowest free parent slot (`find_unused_gpu_id`). The minor only identifies an existing
+    /// retain. `None` when all slots are taken, where stock fails the retain with
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`.
     pub fn retain(&mut self, minor: u8) -> Option<Retained> {
         if let Some(index) = self.find(minor) {
             let slot = &mut self.slots[index];
@@ -121,7 +124,8 @@ impl GpuTable {
 }
 
 /// `uvm_id_value` of the GPU in parent slot `slot`
-/// (`uvm_gpu_id_from_sub_processor_index(slot, 0)`): 1, 9, 17, ...
+/// (`uvm_gpu_id_from_sub_processor_index(slot, 0)` in stock 580's `uvm_processors.h`):
+/// `slot * 8 + 1`.
 pub const fn gpu_id_value(slot: u8) -> u32 {
     slot as u32 * MAX_SUB_PROCESSORS + SUB_PROCESSOR_INDEX + GPU0_ID_VALUE
 }

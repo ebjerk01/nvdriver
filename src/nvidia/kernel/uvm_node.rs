@@ -3176,6 +3176,7 @@ unsafe fn procfs_retain(minor: u8, gpu_id: u32, uuid: &[u8; 16]) -> NvStatus {
                 nv_rs_uvm_procfs_add_gpu(u32::from(slot), id_value, gpu_id, uuid.as_ptr(), names)
             };
             if rc != 0 {
+                // C may retry REGISTER_GPU after checking for a foreign procfs tree.
                 let _ = table.release(minor);
                 return status::OPERATING_SYSTEM;
             }
@@ -5629,6 +5630,26 @@ fn retire_page_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" {
+        fn nv_rs_test_fail_next_uvm_procfs_add();
+    }
+
+    #[test]
+    fn failed_procfs_add_leaves_no_retain_for_registration_retry() {
+        let minor = 3;
+        let uuid = [0x36; 16];
+        // The kernel-unit runner serializes tests that access UVM globals.
+        unsafe {
+            nv_rs_test_fail_next_uvm_procfs_add();
+            assert_eq!(procfs_retain(minor, 0, &uuid), status::OPERATING_SYSTEM);
+            // Another forced failure must reach add_gpu again through Retained::First.
+            nv_rs_test_fail_next_uvm_procfs_add();
+            assert_eq!(procfs_retain(minor, 0, &uuid), status::OPERATING_SYSTEM);
+            assert_eq!(procfs_retain(minor, 0, &uuid), status::OK);
+            procfs_release(minor);
+        }
+    }
 
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };

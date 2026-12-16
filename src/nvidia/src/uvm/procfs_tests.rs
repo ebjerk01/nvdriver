@@ -130,6 +130,20 @@ fn entry_names_match_stock() {
     assert!(names.parent_dir[40..].iter().all(|&b| b == 0));
 }
 
+#[test]
+fn first_two_retained_gpus_get_ids_one_and_nine_independent_of_minor() {
+    let mut table = GpuTable::new();
+    let mut names = EntryNames::EMPTY;
+    for (minor, expected_slot, expected_id) in [(3, 0, "1"), (0, 1, "9")] {
+        let Some(Retained::First { slot }) = table.retain(minor) else {
+            panic!("expected first retain of minor {minor}");
+        };
+        assert_eq!(slot, expected_slot);
+        names.write(slot, &UUID);
+        assert_eq!(c_str(&names.id_link), expected_id);
+    }
+}
+
 /// `find_unused_gpu_id` takes the lowest free parent slot; the slot is freed with the last
 /// release and reused.
 #[test]
@@ -138,13 +152,16 @@ fn table_assigns_lowest_free_slot_and_counts_retains() {
     assert_eq!(table.retain(3), Some(Retained::First { slot: 0 }));
     assert_eq!(table.retain(3), Some(Retained::Again { slot: 0, count: 2 }));
     assert_eq!(table.retain(0), Some(Retained::First { slot: 1 }));
+    assert_eq!(table.retain(8), Some(Retained::First { slot: 2 }));
     assert_eq!(
         table.release(3),
         Some(Released::Still { slot: 0, count: 1 })
     );
     assert_eq!(table.release(3), Some(Released::Last { slot: 0 }));
     assert_eq!(table.release(3), None);
+    assert_eq!(table.release(0), Some(Released::Last { slot: 1 }));
     assert_eq!(table.retain(7), Some(Retained::First { slot: 0 }));
+    assert_eq!(table.retain(0), Some(Retained::First { slot: 1 }));
     assert_eq!(table.release(0), Some(Released::Last { slot: 1 }));
     assert_eq!(table.release(7), Some(Released::Last { slot: 0 }));
     assert_eq!(table.release(9), None);
