@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 import driver_bench as bench
 import driver_bench_llm as llm
+import driver_bench_share as share
 
 
 def sample(value=20):
@@ -258,6 +259,148 @@ class LlmTrustTest(unittest.TestCase):
             args = bench.parse_args(["run", "--module-cycle", "--yes"])
         self.assertEqual(bench.selection_reason(argparse.Namespace(**{**vars(args), "llm": True}), "llm_cuda"),
                          bench.LLM_WITH_MODULE_CYCLE)
+
+
+class CaptureHandlingTest(unittest.TestCase):
+    def report(self, **extra):
+        driver = {"module": "nvidia", "nvrm_version": "580.1", "module_version": None, "kernel": "7.0",
+                  "device_name": "GPU", "cuda_driver_api": 12090}
+        report = bench.make_report(argparse.Namespace(repetitions=1, timeout=30), driver, {}, [], None)
+        report.update(extra)
+        return report
+
+    def test_llm_metadata_is_validated_when_present(self):
+        bench.validate(self.report())
+        report = self.report()
+        del report["llm"]
+        bench.validate(report)  # Older captures omit the field.
+        artifact = {"sha256": "a" * 64, "size": 1, "verified": True}
+        bench.validate(self.report(llm={"cuda": {"model": artifact, "artifacts": {"cuda": artifact},
+                                                 "runtime": {"tag": "b1"}, "output_sha256": "b" * 64,
+                                                 "error": bench.error("llm_failed", "x", "llm")}}))
+        for bad in (None, [], "x", {"rocm": {}}, {"cuda": None}, {"cuda": {"model": []}},
+                    {"cuda": {"runtime": None}}, {"cuda": {"artifacts": {"cuda": {}}}},
+                    {"cuda": {"artifacts": {"cuda": {"sha256": 5}}}}, {"cuda": {"model": {"sha256": 5}}},
+                    {"cuda": {"output_sha256": 5}}, {"cuda": {"error": "boom"}}):
+            with self.subTest(llm=bad), self.assertRaises(ValueError):
+                bench.validate(self.report(llm=bad))
+
+    def test_compare_reports_a_validation_error_for_null_llm(self):
+        good, bad = self.report(), self.report(llm=None)
+        with self.assertRaises(ValueError):
+            bench.compare(good, bad)
+
+    def test_interrupt_replays_completed_llm_events_into_the_capture(self):
+        events = [{"llm": {"artifact": ["cuda", {"name": "a", "sha256": "a" * 64}]}},
+                  {"llm": {"sample": ["pp512_tps", 1]}},
+                  {"llm": {"reset_samples": True}},
+                  {"llm": {"runtime": {"tag": "b1", "origin": "cuda-source"}}},
+                  {"llm": {"sample": ["pp512_tps", 200]}}]
+        driver = {"module": "nvidia", "nvrm_version": "580", "module_version": None, "kernel": "7",
+                  "device_name": "GPU", "cuda_driver_api": 12090, "persistence_mode": "unknown"}
+        args = bench.parse_args(["run", "--only", "llm", "--reps", "1"])
+        real = bench.llm_results
+        calls = []
+
+        def results(case, items, metadata):
+            calls.append(metadata)
+            if len(calls) == 1:
+                real(case, [next(iter(items))], metadata)
+                raise KeyboardInterrupt
+            return real(case, items, metadata)
+
+        def worker(_, case, reps):
+            return [{"identity": driver}] if case == "identity" else events
+
+        with (patch.object(bench, "driver_identity", return_value=driver),
+              patch.object(bench, "preflight", return_value=None),
+              patch.object(bench, "check_health", return_value=None),
+              patch.object(bench, "execute_worker", side_effect=worker),
+              patch.object(bench, "llm_results", side_effect=results),
+              redirect_stdout(io.StringIO())):
+            report = bench.run(args)
+        self.assertTrue(report["interrupted"])
+        self.assertEqual(report["metrics"]["llm_cuda_pp512_tps"]["stats"]["median"], 200)
+        self.assertEqual(report["llm"]["cuda"]["runtime"]["origin"], "cuda-source")
+        self.assertEqual(report["llm"]["cuda"]["artifacts"]["cuda"]["name"], "a")
+        self.assertEqual(report["metrics"]["llm_cuda_pp512_tps"]["trials"], [{"value": 200, "bytes": None}])
+        self.assertIsNot(calls[0], calls[1])
+        bench.validate(report)
+
+    def test_version_fields_keep_real_versions_and_drop_addresses(self):
+        for value in ("6.8.0-155-generic", "580.196.07", "24.04", "6.12.4+deb13-amd64", "6.1.0-13-amd64"):
+            self.assertEqual(share.version(value), value)
+        self.assertEqual(share.version("6.8.0-192.168.1.10"), "6.8.0")
+        self.assertEqual(share.version("6.8.0-dead.beef.cafe"), "6.8.0")
+        self.assertIsNone(share.version("host-6.8"))
+        self.assertIsNone(share.version(None))
+        driver = {"module": "nvidia", "cuda_driver_api": None, "kernel": "6.8.0-10.0.0.7",
+                  "nvrm_version": "580.1.2.3.4", "module_version": "580.1-aa:bb:cc:dd:ee:ff",
+                  "distro_version": "24.04", "device_name": "GPU", "distro": "Ubuntu"}
+        cleaned = share.identity(driver, [])
+        self.assertEqual((cleaned["kernel"], cleaned["distro_version"]), ("6.8.0", "24.04"))
+        for key in ("nvrm_version", "module_version"):
+            self.assertNotRegex(cleaned[key] or "", r"\d+\.\d+\.\d+\.\d+|[0-9a-f]{2}:[0-9a-f]{2}")
+
+    def test_suggested_result_path_differs_for_distinct_bundles(self):
+        run = {"driver": {"device_name": "RTX 500", "compute_capability": [8, 9]}, "tool": {"date": "20261215"}}
+        first = share.result_path(run, {"runs": [1]})
+        self.assertRegex(first.name, r"^rtx-500-20261215-[0-9a-f]{8}\.json$")
+        self.assertEqual(first, share.result_path(run, {"runs": [1]}))
+        self.assertNotEqual(first, share.result_path(run, {"runs": [2]}))
+
+
+class ModelPathTest(unittest.TestCase):
+    def test_commas_get_aliases_and_ordinary_paths_pass_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "stage"
+            staging.mkdir()
+            plain = root / "model.gguf"
+            plain.touch()
+            self.assertEqual(llm.comma_free(plain, staging), plain)
+            folder = root / "a,b"
+            folder.mkdir()
+            shards = [folder / f"big,v1-{index:05d}-of-00002.gguf" for index in (1, 2)]
+            for shard in shards:
+                shard.write_bytes(b"x")
+            alias = llm.comma_free(shards[0], staging)
+            self.assertNotIn(",", str(alias))
+            self.assertEqual(alias.parent.parent, staging)
+            self.assertEqual(alias.name, "big_v1-00001-of-00002.gguf")
+            self.assertEqual([path.name for path in llm.model_shards(alias)],
+                             ["big_v1-00001-of-00002.gguf", "big_v1-00002-of-00002.gguf"])
+            for path in llm.model_shards(alias):
+                self.assertTrue(path.is_symlink() and path.resolve() in [s.resolve() for s in shards])
+            with self.assertRaisesRegex(llm.Skip, "comma"):
+                llm.comma_free(shards[0], None)
+            commas = root / "st,age"
+            commas.mkdir()
+            with self.assertRaisesRegex(llm.Skip, "comma"):
+                llm.comma_free(shards[0], commas)
+
+    def test_measure_passes_a_comma_free_model_to_both_llama_programs(self):
+        rows = [{"n_prompt": 512, "n_gen": 0, "samples_ts": [200]}, {"n_prompt": 0, "n_gen": 128, "samples_ts": [20]}]
+        log = "llama_model_load: offloaded 29/29 layers to GPU\nCUDA0 model buffer size = 1062.00 MiB"
+        runtime = llm.Runtime(Path("llama-bench"), Path("llama-completion"), (), llm.TAG, "local")
+        seen = []
+
+        def command(argv, *, env, gpu):
+            if "--version" in argv:
+                return "version: b13304", ""
+            seen.append(argv[argv.index("-m") + 1])
+            return (json.dumps(rows) if argv[0] == runtime.bench else "answer", log)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a,b").mkdir()
+            model = root / "a,b" / "m.gguf"
+            model.write_bytes(b"x")
+            (root / "stage").mkdir()
+            llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40}, model, 0,
+                        {"repetitions": 1, "staging_dir": str(root / "stage")}, command, lambda event: None)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all("," not in path and path.endswith("m.gguf") for path in seen))
 
 
 if __name__ == "__main__":

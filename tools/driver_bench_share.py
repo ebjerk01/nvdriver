@@ -2,6 +2,8 @@
 """Allowlisted projection of private driver benchmark captures for sharing."""
 
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import PurePosixPath
 import re
 
@@ -75,9 +77,17 @@ def public_label(value, secrets):
     return match(value, r"[\w .()+®™-]{1,120}")
 
 
+def version(value):
+    # Keep dotted versions and build suffixes, but drop any address-like text.
+    value = match(value, r"\d[\w.+~-]{0,79}")
+    if value and ADDRESS.search(value):
+        value = match(ADDRESS.sub("", value).rstrip("-.+~"), r"\d[\w.+~-]{0,79}")
+    return value
+
+
 def identity(driver, secrets):
     cleaned = {key: public_label(driver.get(key), secrets) for key in ("device_name", "distro")}
-    cleaned.update({key: match(driver.get(key), r"\d[\w.+~-]{0,79}")
+    cleaned.update({key: version(driver.get(key))
                     for key in ("kernel", "nvrm_version", "module_version", "distro_version")})
     for key in ("kernel", "module_version"):
         if cleaned[key] and any(re.search(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
@@ -130,8 +140,9 @@ def inference(data):
                         "origin": match(runtime.get("origin"), r"local|release|cuda-source"),
                         "version": " ".join(part for part in build.groups() if part) if build else None},
         }
-        if type(source.get("page_cache_warmed")) is bool:
-            cleaned[backend]["page_cache_warmed"] = source["page_cache_warmed"]
+        for key in ("page_cache_warmup_done", "page_cache_warmed"):
+            if type(source.get(key)) is bool:
+                cleaned[backend][key] = source[key]
         seconds = source.get("page_cache_warmup_s")
         if type(seconds) in (int, float) and 0 <= seconds < float("inf"):
             cleaned[backend]["page_cache_warmup_s"] = seconds
@@ -209,8 +220,10 @@ def scrub(run, cases, names, operations, secrets):
     }
 
 
-def result_path(run):
+def result_path(run, bundle):
+    """Suggest a repository path that differs for each distinct scrubbed bundle."""
     driver = run["driver"]
+    token = hashlib.sha256(json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:8]
     slug = re.sub(r"[^a-z0-9]+", "-", (driver.get("device_name") or "unknown-gpu").lower()).strip("-")
     date = run["tool"]["date"] or datetime.now(timezone.utc).strftime("%Y%m%d")
-    return PurePosixPath("benchmarks", "results", architecture(driver), f"{slug or 'unknown-gpu'}-{date}.json")
+    return PurePosixPath("benchmarks", "results", architecture(driver), f"{slug or 'unknown-gpu'}-{date}-{token}.json")

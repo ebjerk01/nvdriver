@@ -8,6 +8,7 @@ import io
 import os
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -751,18 +752,19 @@ class DriverBenchTest(unittest.TestCase):
         right["llm"]["cuda"]["model"]["sha256"] = "d" * 64
         self.assertIn("different workloads", bench.compare(left, right))
 
-    def test_compare_llm_load_requires_warm_cache_on_both_sides_for_that_backend(self):
+    def test_compare_never_ranks_llm_load_time(self):
         names = ("llm_cuda_load_ms", "llm_vulkan_load_ms")
         left = capture("nvidia", {name: samples([100]) for name in names}, reps=1)
         right = capture("nvidia_rs", {name: samples([250]) for name in names}, reps=1)
-        left["llm"] = {"cuda": {"page_cache_warmed": True}, "vulkan": {"page_cache_warmed": False}}
-        right["llm"] = {"cuda": {"page_cache_warmed": 1}, "vulkan": {"page_cache_warmed": True}}
+        # A finished warmup read cannot prove the page cache state during the timed load.
+        for run in (left, right):
+            run["llm"] = {backend: {"page_cache_warmup_done": True} for backend in ("cuda", "vulkan")}
         rows = bench.metric_comparison(left, right, bench.DEFAULT_MIN_EFFECT)
         self.assertEqual(rows, dict.fromkeys(names, (None, "not comparable")))
-        right["llm"]["cuda"]["page_cache_warmed"] = True
-        rows = bench.metric_comparison(left, right, bench.DEFAULT_MIN_EFFECT)
-        self.assertEqual(rows[names[0]], (2.5, "worse"))
-        self.assertEqual(rows[names[1]], (None, "not comparable"))
+        tables = bench.compare(left, right)
+        self.assertIn("100 ms", tables)
+        self.assertIn("250 ms", tables)
+        self.assertIn("shown but not ranked", tables)
 
     def test_llm_run_prints_disclaimer_once_for_both_backends(self):
         args = bench.parse_args(["run", "--only", "llm", "--llm-backend", "both"])
@@ -771,7 +773,7 @@ class DriverBenchTest(unittest.TestCase):
         def execute(_, case, reps):
             if case == "identity":
                 return [{"identity": driver}]
-            return [{"llm": {"page_cache_warmed": True, "page_cache_warmup_s": 0.25}}]
+            return [{"llm": {"page_cache_warmup_done": True, "page_cache_warmup_s": 0.25}}]
 
         with (patch.object(bench, "driver_identity", return_value=driver),
               patch.object(bench, "preflight", return_value=None),
@@ -782,13 +784,13 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(output.getvalue().count("\n".join(llm.DISCLAIMER)), 1)
         self.assertEqual(set(report["llm"]), {"cuda", "vulkan"})
         for backend in report["llm"].values():
-            self.assertIs(backend["page_cache_warmed"], True)
+            self.assertIs(backend["page_cache_warmup_done"], True)
             self.assertEqual(backend["page_cache_warmup_s"], 0.25)
 
     def test_llm_reset_samples_discards_cache_warmup_metadata(self):
         metadata = {}
         trials = bench.llm_results("llm_cuda", [
-            {"page_cache_warmed": True, "page_cache_warmup_s": 0.25},
+            {"page_cache_warmup_done": True, "page_cache_warmup_s": 0.25},
             {"runtime": "release", "output_sha256": "a" * 64},
             {"sample": ["load_ms", 100]},
             {"reset_samples": True},
@@ -954,6 +956,7 @@ class DriverBenchTest(unittest.TestCase):
             a.write_text(json.dumps(stock))
             b.write_text(json.dumps(run))
             single, paired = root / "single", root / "paired"
+            suggested = []
             for args, directory in (([b], single), ([a, b], paired)):
                 with redirect_stdout(io.StringIO()) as notice:
                     self.assertEqual(bench.main(["report", *map(str, args), "--out-dir", str(directory),
@@ -973,11 +976,15 @@ class DriverBenchTest(unittest.TestCase):
                 self.assertNotIn("git `unknown`", field)
                 self.assertIn("--reps 5 --only cold", field)
                 self.assertIn("persistence enabled", field)
-                self.assertTrue(field.endswith(
-                    "[Benchmark result.json](../benchmarks/results/ada/rtx-500-ada-laptop-gpu-20261215.json)\n"))
+                link = re.search(r"\[Benchmark result.json\]\(\.\./(benchmarks/results/ada/"
+                                 r"rtx-500-ada-laptop-gpu-20261215-[0-9a-f]{8}\.json)\)\n$", field)
+                self.assertTrue(link)
+                self.assertIn(f"Suggested repository path: {link[1]}.", notice.getvalue())
+                suggested.append(link[1])
                 self.assertIn("10de:28ba", data)
                 self.assertIn("107300", data)
                 self.assertEqual(len(json.loads(data)["runs"]), len(args))
+            self.assertEqual(len(set(suggested)), 2)
             self.assertIn("| Metric | Result |", (single / "report.md").read_text())
             single_field = (single / "field-report-benchmark.md").read_text()
             known_tool = "Benchmark tool 3 · git `abcdef123456`  \n"
@@ -1047,7 +1054,7 @@ class DriverBenchTest(unittest.TestCase):
         load = "llm_cuda_load_ms"
         baseline = capture("nvidia", {metric: samples([30] * 5), load: samples([100])})
         candidate = capture("nvidia_rs", {metric: samples([33] * 5), load: samples([250])})
-        cache = {"page_cache_warmed": True, "page_cache_warmup_s": 0.5}
+        cache = {"page_cache_warmup_done": True, "page_cache_warmup_s": 0.5}
         for run in (baseline, candidate):
             run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
         candidate["llm"]["cuda"].update(cache)
@@ -1297,7 +1304,7 @@ class LlamaBenchTest(unittest.TestCase):
                             self.assertFalse(reader.read.called)
                             return "version: b13304", ""
                         self.assertEqual(reader.read.call_count, 3 if readable else 2)
-                        self.assertIs(events[1]["page_cache_warmed"], readable)
+                        self.assertIs(events[1]["page_cache_warmup_done"], readable)
                         return (json.dumps(self.BENCH_ROWS) if argv[0] == runtime.bench else "answer", log)
 
                     stream = Mock()
@@ -1310,7 +1317,7 @@ class LlamaBenchTest(unittest.TestCase):
                     open_model.assert_called_once_with("rb")
                     self.assertEqual([call.args for call in reader.read.call_args_list],
                                      [(llm.MIB,)] * (3 if readable else 2))
-                    self.assertIs(events[1]["page_cache_warmed"], readable)
+                    self.assertIs(events[1]["page_cache_warmup_done"], readable)
                     self.assertGreaterEqual(events[1]["page_cache_warmup_s"], 0)
                     self.assertEqual(stderr.getvalue(), "")
 
@@ -1447,7 +1454,7 @@ class LlamaBenchTest(unittest.TestCase):
         self.assertFalse(data["model"]["verified"])
         self.assertEqual(data["compute_capability"], [6, 1])
         self.assertEqual(data["runtime"]["tag"], "b13304")
-        self.assertIs(data["page_cache_warmed"], True)
+        self.assertIs(data["page_cache_warmup_done"], True)
         self.assertGreaterEqual(data["page_cache_warmup_s"], 0)
         self.assertEqual(data["output_sha256"], hashlib.sha256(b"sample completion").hexdigest())
         bench_args = command.call_args_list[1].args[0]

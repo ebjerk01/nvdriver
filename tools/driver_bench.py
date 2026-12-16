@@ -39,8 +39,8 @@ TOOL_VERSION = "3"
 DEFAULT_MIN_EFFECT = 5
 MODULE_RELOAD_TIMEOUT = 10
 LLM_LOAD_CACHE_NOTE = (
-    "LLM load times are not comparable when either capture lacks page_cache_warmed=true "
-    "for that backend, because the page cache state is unknown."
+    "LLM load times are shown but not ranked. The tool reads the model once before the timed "
+    "load, but the page cache state during that load is unknown."
 )
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 STOP_CODES = {"timeout", "interrupted", "kernel_health", "blocked_driver_task",
@@ -636,7 +636,7 @@ def llm_results(case, events, metadata):
             metadata.setdefault("artifacts", {})[key] = record
         elif "reset_samples" in event:
             trials.clear()
-            for key in ("runtime", "output_sha256", "page_cache_warmed", "page_cache_warmup_s"):
+            for key in ("runtime", "output_sha256", "page_cache_warmup_done", "page_cache_warmup_s"):
                 metadata.pop(key, None)
         elif "sample" in event:
             name, value = event["sample"]
@@ -760,6 +760,7 @@ def run(args):
             timeout = getattr(args, "llm_timeout", args.timeout) if llm_case(case) else args.timeout
             args.deadline = started + timeout
             reason, failure, attempts = selection_reason(args, case), None, {}
+            replay = None
             pending = True
             try:
                 if reason:
@@ -790,7 +791,9 @@ def run(args):
                             print(*llm.DISCLAIMER, sep="\n", flush=True)
                         metadata = inference.setdefault(case.removeprefix("llm_"), {})
                         events, failure = execute(case, args.repetitions)
-                        attempts = llm_results(case, (event["llm"] for event in events if "llm" in event), metadata)
+                        # Keep the completed events so an interrupt can still replay them.
+                        replay = (case, [event["llm"] for event in events if "llm" in event])
+                        attempts = llm_results(case, replay[1], metadata)
                         if failure:
                             metadata["error"] = failure
                     if failure and (failure["code"] in STOP_CODES
@@ -826,6 +829,10 @@ def run(args):
     except KeyboardInterrupt:
         stop = error("interrupted", operation)
         if pending and case not in tests:
+            if replay:
+                # Rebuild from fresh state, applying the same resets as normal aggregation.
+                metadata = inference[replay[0].removeprefix("llm_")] = {}
+                attempts = llm_results(replay[0], replay[1], metadata)
             record(case, attempts, stop, describe(stop), started)
         return finish()
 
@@ -968,6 +975,27 @@ def check_error(problem):
         raise ValueError("invalid error record")
 
 
+def check_llm(data):
+    # Comparison and rendering read these records, so reject malformed shapes up front.
+    if not isinstance(data, dict):
+        raise ValueError("invalid llm metadata")
+    for backend, entry in data.items():
+        if backend not in ("cuda", "vulkan") or not isinstance(entry, dict):
+            raise ValueError("invalid llm backend record")
+        for key in ("model", "runtime", "artifacts"):
+            if key in entry and not isinstance(entry[key], dict):
+                raise ValueError(f"invalid llm {key} record")
+        for record in entry.get("artifacts", {}).values():
+            if not isinstance(record, dict) or not isinstance(record.get("sha256", 0), (str, type(None))):
+                raise ValueError("invalid llm artifact record")
+        if not isinstance(entry.get("model", {}).get("sha256", ""), (str, type(None))):
+            raise ValueError("invalid llm model record")
+        if not isinstance(entry.get("output_sha256", ""), (str, type(None))):
+            raise ValueError("invalid llm output digest")
+        if "error" in entry:
+            check_error(entry["error"])
+
+
 def validate(report):
     if (not isinstance(report, dict) or type(report.get("schema")) is not int
             or report["schema"] != SCHEMA):
@@ -987,6 +1015,8 @@ def validate(report):
             raise ValueError(f"invalid driver identity field {key}")
     if type(report.get("passed")) is not bool or not isinstance(report.get("worker_errors"), list):
         raise ValueError("invalid run outcome")
+    if "llm" in report:
+        check_llm(report["llm"])
     if report.get("stop") is not None:
         check_error(report["stop"])
     for issue in report["worker_errors"]:
@@ -1154,12 +1184,11 @@ def metric_comparison(a, b, min_effect, context=None):
     for name in a["metrics"].keys() | b["metrics"].keys():
         left, right = a["metrics"].get(name), b["metrics"].get(name)
         have_left, have_right = (bool(entry and entry["stats"]) for entry in (left, right))
+        # The cache state during the timed load cannot be confirmed, so keep
+        # the raw timings visible and unranked.
         if (have_left or have_right) and name.startswith("llm_") and name.endswith("_load_ms"):
-            backend = name.removeprefix("llm_").removesuffix("_load_ms")
-            if any(run.get("llm", {}).get(backend, {}).get("page_cache_warmed") is not True
-                   for run in (a, b)):
-                rows[name] = (None, "not comparable")
-                continue
+            rows[name] = (None, "not comparable")
+            continue
         if not (have_left and have_right):
             rows[name] = (None, "failed on one side" if have_left != have_right else "unavailable")
             continue
@@ -1387,8 +1416,9 @@ def write_sharing_report(args):
     for run in runs:
         validate(run)
     preferred = next((run for run in runs if run["driver"]["module"] == "nvidia_rs"), runs[-1])
-    destination = share.result_path(preferred)
     context = comparison_context(*original) if len(runs) == 2 else None
+    bundle = {"schema": 1, "runs": runs, "min_effect_pct": args.min_effect, "comparison": context}
+    destination = share.result_path(preferred, bundle)
     comparison = render_tables(*runs, min_effect=args.min_effect, context=context)
     header = sharing_header(runs)
     output = args.out_dir
@@ -1399,8 +1429,7 @@ def write_sharing_report(args):
         raise ValueError("--out-dir would overwrite an input capture")
     output.mkdir(parents=True, exist_ok=True)
     outputs[0].write_text(f"# Driver benchmark report\n\n{header}{comparison}", encoding="utf-8")
-    save_report(outputs[1], {"schema": 1, "runs": runs, "min_effect_pct": args.min_effect,
-                             "comparison": context})
+    save_report(outputs[1], bundle)
     if args.field_report:
         tables, llm_note = field_report_tables(original, runs, args.min_effect, context, comparison)
         result_link = args.result_link if args.result_link is not None else f"../{destination.as_posix()}"

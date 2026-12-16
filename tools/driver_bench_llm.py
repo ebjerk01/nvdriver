@@ -61,7 +61,7 @@ DISCLAIMER = (
     "The LLM test is an end-to-end indicator, not a driver micro-benchmark. "
     "The default workload uses a pinned third-party llama.cpp build and model.",
     "Compare pp512/tg128 speed and the output hash across drivers. load_ms depends on storage and page cache. "
-    "The tool warms the cache first, but captures without page_cache_warmed may show a cold first load.",
+    "The tool reads the model once first, but cannot confirm it stayed cached, so load_ms is not ranked.",
 )
 
 RATES = {(512, 0): "pp512_tps", (0, 128): "tg128_tps"}
@@ -443,6 +443,24 @@ def verify_vulkan_device(log, selected, device):
         raise Skip(f"could not verify that {selected} used the selected CUDA GPU's PCI address")
 
 
+def comma_free(model, staging):
+    """Return a model path that llama-bench's comma-separated -m accepts.
+
+    Paths with a comma get aliases in a worker-owned directory. All shards
+    stay together there, with the same name changed in every shard.
+    """
+    shards = model_shards(model)
+    if not any("," in str(path) for path in shards):
+        return model
+    if staging is None or "," in str(staging):
+        raise Skip("llama-bench cannot load a model path containing a comma. Move the model, "
+                   "or use a --cache-dir without commas")
+    alias = Path(tempfile.mkdtemp(prefix="model-", dir=staging))
+    for shard in shards:
+        (alias / shard.name.replace(",", "_")).symlink_to(shard.absolute())
+    return alias / model.name.replace(",", "_")
+
+
 def measure(runtime, backend, device, model, weights, options, command, emit):
     env = llama_env(runtime, backend, options.get("libcuda"))
     listing = ""
@@ -456,7 +474,7 @@ def measure(runtime, backend, device, model, weights, options, command, emit):
     tag = f"b{build[1]}" if runtime.origin == "local" and build else runtime.tag
     emit({"runtime": {"tag": tag, "origin": runtime.origin, "device": selected,
                       "version": version_text[-500:]}})
-    common = ["-m", str(model), "-ngl", "99", "--device", selected]
+    common = ["-m", str(comma_free(model, options.get("staging_dir"))), "-ngl", "99", "--device", selected]
     started = time.monotonic()
     warmed = True
     try:
@@ -465,7 +483,7 @@ def measure(runtime, backend, device, model, weights, options, command, emit):
                 pass
     except OSError:
         warmed = False
-    emit({"page_cache_warmed": warmed, "page_cache_warmup_s": time.monotonic() - started})
+    emit({"page_cache_warmup_done": warmed, "page_cache_warmup_s": time.monotonic() - started})
     output, log = command([runtime.bench, *common, "-p", "512", "-n", "128",
                            "-r", str(options["repetitions"]), "-o", "json", "--verbose"],
                           env=env, gpu=True)
