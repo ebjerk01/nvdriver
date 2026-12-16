@@ -4,6 +4,7 @@ import contextlib
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import mmap
 import multiprocessing
 import os
 import shutil
@@ -621,6 +622,12 @@ class CaptureHandlingTest(unittest.TestCase):
             self.assertEqual(share.version(value), value)
         self.assertEqual(share.version("6.8.0-192.168.1.10"), "6.8.0")
         self.assertEqual(share.version("6.8.0-dead.beef.cafe"), "6.8.0")
+        # Four-part releases stay. An address joined by "_" is still removed.
+        self.assertEqual(share.version("6.6.87.2-microsoft-standard-WSL2"), "6.6.87.2-microsoft-standard-WSL2")
+        self.assertEqual(share.version("6.8.0-192.168.1.10_private"), "6.8.0_private")
+        self.assertEqual(share.version("6.6.87.2-192.168.1.10"), "6.6.87.2")
+        self.assertIsNone(share.version("192.168.1.10"))
+        self.assertNotIn("192.168", share.version("6.8.0-x_192.168.1.10_y") or "")
         self.assertIsNone(share.version("host-6.8"))
         self.assertIsNone(share.version(None))
         driver = {"module": "nvidia", "cuda_driver_api": None, "kernel": "6.8.0-10.0.0.7",
@@ -628,6 +635,8 @@ class CaptureHandlingTest(unittest.TestCase):
                   "distro_version": "24.04", "device_name": "GPU", "distro": "Ubuntu"}
         cleaned = share.identity(driver, [])
         self.assertEqual((cleaned["kernel"], cleaned["distro_version"]), ("6.8.0", "24.04"))
+        wsl = share.identity({**driver, "kernel": "6.6.87.2-microsoft-standard-WSL2"}, [])
+        self.assertEqual(wsl["kernel"], "6.6.87.2-microsoft-standard-WSL2")
         for key in ("nvrm_version", "module_version"):
             self.assertNotRegex(cleaned[key] or "", r"\d+\.\d+\.\d+\.\d+|[0-9a-f]{2}:[0-9a-f]{2}")
 
@@ -731,6 +740,11 @@ class CudaWorkerTest(unittest.TestCase):
 
     def test_confirmed_unregister_releases_the_mapping_after_the_context(self):
         events = []
+        mappings = []
+
+        class Tracked(mmap.mmap):
+            def __init__(self, *args, **kwargs):
+                mappings.append(self)
 
         class FakeCuda:
             pci_bdf = None
@@ -744,15 +758,17 @@ class CudaWorkerTest(unittest.TestCase):
             @contextmanager
             def context(self):
                 yield
-                events.append("context closed")
+                events.append(("context closed", mappings[0].closed))
 
         output = io.StringIO()
         before = len(cuda.ABANDONED_MAPPINGS)
-        with patch.object(cuda, "Cuda", return_value=FakeCuda()):
+        with patch.object(cuda, "Cuda", return_value=FakeCuda()), patch.object(cuda.mmap, "mmap", Tracked):
             bench.worker("register", 0, "", 2, output)
         self.assertEqual(sum("value" in json.loads(line)["trial"]["host_register_us"]
                              for line in output.getvalue().splitlines()), 2)
-        self.assertEqual(events[-1], "context closed")
+        # Still mapped while the context exits, closed once the worker returns.
+        self.assertEqual(events[-1], ("context closed", False))
+        self.assertEqual((len(mappings), mappings[0].closed), (1, True))
         self.assertEqual(len(cuda.ABANDONED_MAPPINGS), before)
 
     def test_stop_send_failure_keeps_the_allocator_error(self):

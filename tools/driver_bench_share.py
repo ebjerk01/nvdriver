@@ -77,11 +77,23 @@ def public_label(value, secrets):
     return match(value, r"[\w .()+®™-]{1,120}")
 
 
+# An IPv4 address inside a build suffix, with the separator before it. Word
+# boundaries do not work here because "_" counts as a word character.
+SUFFIX_IPV4 = re.compile(r"[-.+~_]?(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
+
+
 def version(value):
     # Keep dotted versions and build suffixes, but drop any address-like text.
     value = match(value, r"\d[\w.+~-]{0,79}")
-    if value and ADDRESS.search(value):
-        value = match(ADDRESS.sub("", value).rstrip("-.+~"), r"\d[\w.+~-]{0,79}")
+    if value and (ADDRESS.search(value) or SUFFIX_IPV4.search(value)):
+        # The leading release has up to four numeric parts (6.6.87.2-microsoft-...)
+        # and is kept. Only the suffix after it is scrubbed.
+        lead = re.match(r"(\d+(?:\.\d+){0,3})([-+~_].*)", value)
+        if lead:
+            value = lead[1] + ADDRESS.sub("", SUFFIX_IPV4.sub("", lead[2]))
+        else:
+            value = ADDRESS.sub("", value)
+        value = match(value.rstrip("-.+~_"), r"\d[\w.+~-]{0,79}")
     return value
 
 
