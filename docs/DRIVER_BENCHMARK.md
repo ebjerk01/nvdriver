@@ -83,7 +83,8 @@ the weights, KV cache and working buffers.
 Files are cached in `${XDG_CACHE_HOME:-~/.cache}/nvdriver-bench` or the folder
 given by `--cache-dir`. Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
-currently prints and records its computed SHA-256 and marks it unverified.
+archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful
+fallback records `verified: true`.
 `--offline` (also `--no-download`) uses cached or local files and prints the
 manifest URL when a needed file is missing. Copy manually fetched files into
 the cache under their manifest names.
@@ -152,7 +153,7 @@ posting. The report command also accepts a single capture.
 
 ```sh
 python3 tools/driver_bench.py report stock.json nvdriver.json --out-dir share
-python3 tools/driver_bench.py report nvdriver.json --field-report --out-dir share
+python3 tools/driver_bench.py report nvdriver.json --field-report --out-dir share-field-report
 ```
 
 The field report links to the result from `docs/` by default. Use

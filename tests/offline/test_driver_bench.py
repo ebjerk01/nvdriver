@@ -42,7 +42,9 @@ def failed(code, count):
 
 class DriverBenchTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(bench, "command_output", return_value=None))
+        patcher = patch.object(bench, "command_output", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
