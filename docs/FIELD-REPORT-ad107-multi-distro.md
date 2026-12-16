@@ -14,6 +14,18 @@ Redacted: hostnames, user names, LAN addresses, local paths, GPU UUID, serial nu
 - Module: `tools/dev_reload.sh <ko> uvm_sysfs_compat=1 runtime_engines=1`, version `0.3.2` everywhere. `srcversion` `3DCC8D20481D97BD3825F24` on Ubuntu, Debian 12 and Debian 13 (gcc 12 to 14); `DA8D6068D1FEBAA600D4672` on Fedora and Arch (gcc 16.2.1, kernel 7.x).
 
 ### Commands `[O]`
+Two files are not in a plain checkout of this `master`; get them from the repository root first.
+- `native_hello.ptx` is written by `write_ptx` in `tools/ada_single_gpu_trial.sh`. This extracts the PTX from that function:
+  ```sh
+  sed -n '/^write_ptx() {/,/^EOF$/{/^write_ptx() {$/d;/^    cat > /d;/^EOF$/d;p}' tools/ada_single_gpu_trial.sh > native_hello.ptx
+  ```
+- `driver_bench.py` comes from #1644 as `tools/driver_bench.py` (with `tools/driver_bench_llm.py`). Until that is merged:
+  ```sh
+  git fetch origin pull/1644/head && git checkout FETCH_HEAD -- tools/driver_bench.py tools/driver_bench_llm.py
+  ```
+
+The commands below run from the repository root, so the benchmark is called as `tools/driver_bench.py`.
+
 ```sh
 make modules -j8
 python3 tools/check_kernel_module.py
@@ -21,8 +33,8 @@ sh tools/test_kernel_unit.sh
 sudo NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh kernel-open/nvidia_rs.ko uvm_sysfs_compat=1 runtime_engines=1
 nvidia-smi
 cc -O2 tools/cuda_parity_suite.c -ldl -o suite && ./suite native_hello.ptx 0000:01:00.0
-python3 driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
-python3 driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
+python3 tools/driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
+python3 tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
 ```
 
 ### Matrix `[O]`
