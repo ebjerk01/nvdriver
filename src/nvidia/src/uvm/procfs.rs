@@ -36,14 +36,14 @@ const GPU0_ID_VALUE: u32 = 1;
 /// The sub-processor index of a GPU without MIG partitions.
 const SUB_PROCESSOR_INDEX: u32 = 0;
 
-/// One registered GPU: its UUID and `gpu_id`, the token of this registration, how many VA
-/// spaces retain it (0: free slot) and whether its entries exist. A retained GPU whose
-/// entries do not exist (a foreign tree owns the path, or creating them failed) is pending:
-/// it holds its slot and count but no procfs state.
+/// One registered GPU: its UUID, the token of this registration, how many VA spaces retain it
+/// (0: free slot) and whether its entries exist. A retained GPU whose entries do not exist (a
+/// foreign tree owns the path, or creating them failed) is pending: it holds its slot and
+/// count but no procfs state. No device is kept: one found at registration may be gone, and
+/// another GPU may have its location, by the time a pending GPU is published.
 #[derive(Clone, Copy)]
 struct Slot {
     uuid: [u8; 16],
-    gpu_id: u32,
     token: u64,
     retained: u64,
     published: bool,
@@ -51,7 +51,6 @@ struct Slot {
 
 const FREE: Slot = Slot {
     uuid: [0; 16],
-    gpu_id: 0,
     token: 0,
     retained: 0,
     published: false,
@@ -86,12 +85,12 @@ pub enum Released {
     },
 }
 
-/// A retained GPU without entries ([`GpuTable::pending`]).
+/// A retained GPU without entries ([`GpuTable::pending`]). The caller finds its device by
+/// `uuid` when it publishes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub slot: u8,
     pub uuid: [u8; 16],
-    pub gpu_id: u32,
     /// Its `retained_count`.
     pub count: u64,
 }
@@ -139,7 +138,7 @@ impl GpuTable {
     /// `NV_ERR_INSUFFICIENT_RESOURCES`; here a slot can stay held by a removed GPU that a VA
     /// space still retains, so the caller registers the GPU without entries instead. A new
     /// GPU starts pending: [`Self::set_published`] once its entries exist.
-    pub fn retain(&mut self, uuid: &[u8; 16], gpu_id: u32) -> Option<Retained> {
+    pub fn retain(&mut self, uuid: &[u8; 16]) -> Option<Retained> {
         if let Some(index) = self.find(uuid) {
             let slot = &mut self.slots[index];
             slot.retained = slot.retained.saturating_add(1);
@@ -155,7 +154,6 @@ impl GpuTable {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         self.slots[index] = Slot {
             uuid: *uuid,
-            gpu_id,
             token,
             retained: 1,
             published: false,
@@ -214,7 +212,6 @@ impl GpuTable {
             .map(|(index, s)| Pending {
                 slot: index as u8,
                 uuid: s.uuid,
-                gpu_id: s.gpu_id,
                 count: s.retained,
             })
     }

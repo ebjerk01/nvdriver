@@ -392,6 +392,7 @@ static _Thread_local bool skip_uvm_procfs_add;
 static _Thread_local u32 uvm_procfs_add_calls;
 static _Thread_local u32 uvm_procfs_remove_calls;
 static _Thread_local u32 uvm_procfs_untracked_calls;
+static _Thread_local u32 uvm_procfs_last_gpu_id;
 
 void nv_rs_test_fail_next_uvm_procfs_add(void)
 {
@@ -410,9 +411,16 @@ void nv_rs_test_uvm_procfs_calls(u32 *add, u32 *remove)
     *remove = uvm_procfs_remove_calls;
 }
 
-int nv_rs_uvm_procfs_add_gpu(u32, u32, u32, const uint8_t *, const void *)
+/* The gpu_id the last add_gpu was asked to resolve the device of. */
+u32 nv_rs_test_uvm_procfs_last_gpu_id(void)
+{
+    return uvm_procfs_last_gpu_id;
+}
+
+int nv_rs_uvm_procfs_add_gpu(u32, u32, u32 gpu_id, const uint8_t *, const void *)
 {
     uvm_procfs_add_calls++;
+    uvm_procfs_last_gpu_id = gpu_id;
     if (fail_next_uvm_procfs_add) {
         fail_next_uvm_procfs_add = false;
         return -ENOMEM;

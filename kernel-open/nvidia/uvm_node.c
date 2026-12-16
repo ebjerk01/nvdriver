@@ -1180,7 +1180,8 @@ static struct notifier_block nv_rs_uvm_proc_module_nb = {
  * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. Nonzero when the entries do not
  * exist: 1 when a foreign tree owns the path, a negative errno when an entry could not be
  * made, after undoing the rest. Neither fails the GPU registration, and only a published GPU
- * counts as live. Called with nv_rs_uvm_lock held. */
+ * counts as live. gpu_id is the device that has `uuid` at this call (Rust looks it up again
+ * for a later try), which gives closest_cpu_numa_node. Called with nv_rs_uvm_lock held. */
 int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
                              const struct nv_rs_uvm_procfs_names *names)
 {

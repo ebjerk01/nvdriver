@@ -3185,13 +3185,25 @@ unsafe fn procfs_publish(table: &mut GpuTable, slot: u8, gpu_id: u32, uuid: &[u8
 /// foreign tree when none of ours is live, so this is where a GPU skipped under one becomes
 /// visible once the path is free.
 ///
+/// The device is looked up again by UUID (`gpu_id_of`) under the locks this runs under, not
+/// taken from the registration: the GPU may have been removed since and another GPU may have
+/// its PCI location and `gpu_id`, whose NUMA node `uvm_node.c` would then report under this
+/// UUID. A GPU that no device has any more is not published; it stays pending until its last
+/// release or until it is back.
+///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_publish_pending(table: &mut GpuTable) {
+unsafe fn procfs_publish_pending(
+    table: &mut GpuTable,
+    gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+) {
     let mut from = 0;
     while let Some(gpu) = table.pending(from) {
         from = gpu.slot.saturating_add(1);
-        if unsafe { procfs_publish(table, gpu.slot, gpu.gpu_id, &gpu.uuid) } && gpu.count > 1 {
+        let Some(gpu_id) = gpu_id_of(&gpu.uuid) else {
+            continue;
+        };
+        if unsafe { procfs_publish(table, gpu.slot, gpu_id, &gpu.uuid) } && gpu.count > 1 {
             unsafe { nv_rs_uvm_procfs_set_retained(u32::from(gpu.slot), gpu.count) };
         }
     }
@@ -3204,14 +3216,19 @@ unsafe fn procfs_publish_pending(table: &mut GpuTable) {
 /// here a slot can stay held by a removed GPU that a VA space still retains, while RM API
 /// admits its replacement; the slot table only limits which GPUs get entries
 /// (`uvm_node.c` logs it once). Returns the token the release must present, 0 for an
-/// untracked retain, whose release does nothing.
+/// untracked retain, whose release does nothing. `gpu_id` is the device the caller just found
+/// for `uuid`; `gpu_id_of` finds the device of a pending GPU's UUID now.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> u64 {
+unsafe fn procfs_retain(
+    gpu_id: u32,
+    uuid: &[u8; 16],
+    gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+) -> u64 {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    unsafe { procfs_publish_pending(table) };
-    match table.retain(uuid, gpu_id) {
+    unsafe { procfs_publish_pending(table, gpu_id_of) };
+    match table.retain(uuid) {
         None => {
             unsafe { nv_rs_uvm_procfs_untracked() };
             0
@@ -3480,7 +3497,11 @@ impl Backend for KernelUvmBackend {
         let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
-        let registration = unsafe { procfs_retain(gpu_id, uuid) };
+        // Under the RM node lock, which RM API GPU add and remove hold: the UUID's device and
+        // the device `uvm_node.c` resolves from its `gpu_id` stay the same GPU.
+        let gpu_id_of =
+            |uuid: &[u8; 16]| unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id);
+        let registration = unsafe { procfs_retain(gpu_id, uuid, gpu_id_of) };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
         let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
@@ -5720,6 +5741,12 @@ mod tests {
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
         fn nv_rs_test_uvm_procfs_untracked_calls() -> u32;
+        fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
+    }
+
+    /// Every UUID is on a device (`gpu_id` 0).
+    fn present(_: &[u8; 16]) -> Option<u32> {
+        Some(0)
     }
 
     /// `(add_gpu, remove_gpu)` calls so far, which the stub counts per test thread.
@@ -5736,11 +5763,11 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_fail_next_uvm_procfs_add();
-            let token = procfs_retain(0, &uuid);
+            let token = procfs_retain(0, &uuid, present);
             assert_ne!(token, 0);
             assert_eq!(procfs_calls(), (add0 + 1, remove0));
             // The next retain publishes it (add_gpu again), then raises its count.
-            assert_eq!(procfs_retain(0, &uuid), token);
+            assert_eq!(procfs_retain(0, &uuid, present), token);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
             procfs_release(token);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
@@ -5755,19 +5782,47 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_skip_uvm_procfs_add(true);
-            let a = procfs_retain(0, &uuid_a);
-            let b = procfs_retain(1, &uuid_b);
+            let a = procfs_retain(0, &uuid_a, present);
+            let b = procfs_retain(1, &uuid_b, present);
             // Each retain retries the one before it; nothing is live, so nothing is removed.
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             procfs_release(b);
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             nv_rs_test_skip_uvm_procfs_add(false);
             // The path is free again: A is published first, then the new GPU.
-            let c = procfs_retain(2, &uuid_c);
+            let c = procfs_retain(2, &uuid_c, present);
             assert_eq!(procfs_calls(), (add0 + 5, remove0));
             procfs_release(a);
             procfs_release(c);
             assert_eq!(procfs_calls(), (add0 + 5, remove0 + 2));
+        }
+    }
+
+    /// A deferred publication is for the device that has the GPU's UUID when it runs. A GPU
+    /// that was removed and replaced at its location (same `gpu_id`) is not published with the
+    /// replacement's device; once it is back elsewhere it is published with its own device.
+    #[test]
+    fn deferred_publication_revalidates_the_device_by_uuid() {
+        let (old, new) = ([0x51; 16], [0x52; 16]);
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let a = procfs_retain(3, &old, present);
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            // `old` is gone and `new` took gpu_id 3: only `new` is published.
+            let b = procfs_retain(3, &new, |uuid| (*uuid == new).then_some(3));
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 3);
+            // `old` is back at gpu_id 9: published for that device, then retained again.
+            let back = |uuid: &[u8; 16]| Some(if *uuid == old { 9 } else { 3 });
+            assert_eq!(procfs_retain(9, &old, back), a);
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 9);
+            for token in [a, a, b] {
+                procfs_release(token);
+            }
+            assert_eq!(procfs_calls(), (add0 + 3, remove0 + 2));
         }
     }
 
@@ -5780,16 +5835,16 @@ mod tests {
             let untracked0 = nv_rs_test_uvm_procfs_untracked_calls();
             let mut tokens = [0u64; procfs::MAX_PARENT_GPUS];
             for (i, token) in tokens.iter_mut().enumerate() {
-                *token = procfs_retain(i as u32, &[0x80 + i as u8; 16]);
+                *token = procfs_retain(i as u32, &[0x80 + i as u8; 16], present);
                 assert_ne!(*token, 0);
             }
             let full = procfs::MAX_PARENT_GPUS as u32;
             assert_eq!(procfs_calls(), (add0 + full, remove0));
-            assert_eq!(procfs_retain(full, &[0x7f; 16]), 0);
+            assert_eq!(procfs_retain(full, &[0x7f; 16], present), 0);
             assert_eq!(procfs_calls(), (add0 + full, remove0));
             assert_eq!(nv_rs_test_uvm_procfs_untracked_calls(), untracked0 + 1);
             // A tracked GPU still gains retains, and the untracked release is a no-op.
-            assert_eq!(procfs_retain(0, &[0x80; 16]), tokens[0]);
+            assert_eq!(procfs_retain(0, &[0x80; 16], present), tokens[0]);
             procfs_release(0);
             procfs_release(tokens[0]);
             assert_eq!(procfs_calls(), (add0 + full, remove0));
