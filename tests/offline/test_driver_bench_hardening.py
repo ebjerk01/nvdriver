@@ -60,8 +60,8 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertEqual(problem["driver_state"], "unconfirmed")
         self.assertEqual(trials[0]["module_load_us"], {"error": {k: problem[k] for k in ("source", "code", "operation")}})
         self.assertNotIn("value", trials[0]["module_load_us"])
-        self.assertIn("modprobe nvidia_rs", stderr)
-        self.assertIn("run `modprobe nvidia_rs`", bench.describe(problem))
+        self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", stderr)
+        self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", bench.describe(problem))
 
     def test_unload_requires_the_installed_build_to_match_the_running_one(self):
         for running, installed in ((["ABC"], "DEF"), ([None], "DEF"), (["ABC"], None)):
@@ -182,7 +182,31 @@ class ModuleCycleTest(unittest.TestCase):
                          ("timeout", "unconfirmed", "nvidia_rs"))
         # The plain fallback reload was tried and also failed.
         self.assertEqual(run.call_args_list[-1].args[0], ["modprobe", "nvidia_rs"])
-        self.assertIn("Run `modprobe nvidia_rs` as root", stderr)
+        self.assertIn("load it as root with the parameters it had before the cycle", stderr)
+
+    def test_recovery_advice_reloads_with_the_parameters_seen_before_the_cycle(self):
+        def command(argv, name, timeout):
+            return {"error": bench.error("timeout", name)} if argv[0] == "modprobe" else sample()
+
+        _, problem, _, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command,
+                                           params=lambda m: ["enable=Y", "pci_target=0000:01:00.0"])
+        reload = "`modprobe nvidia_rs enable=Y pci_target=0000:01:00.0`"
+        self.assertEqual(problem["parameters"], ["enable=Y", "pci_target=0000:01:00.0"])
+        for text in (stderr, bench.describe(problem)):
+            with self.subTest(text=text[:40]):
+                # A bare modprobe would drop the GPU restriction, so it is only
+                # named as the thing that may not restore it.
+                self.assertIn(reload, text)
+                self.assertNotIn("Run `modprobe nvidia_rs` as root", text)
+                self.assertIn("/sys/module/nvidia_rs/parameters", text)
+                self.assertIn("bare `modprobe nvidia_rs` or a reboot", text)
+        # A capture written before parameters were recorded gets no bare command.
+        older = {key: value for key, value in problem.items() if key != "parameters"}
+        self.assertNotIn("`modprobe", bench.describe(older))
+        self.assertIn("intended parameters", bench.describe(older))
+        # A module with no parameters set can be reloaded plainly.
+        self.assertIn("`modprobe nvidia_rs` (it had no parameters set",
+                      bench.describe({**problem, "parameters": []}))
 
     def test_health_blocked_reload_gets_the_same_handoff(self):
         health = bench.error("kernel_health", "kernel taint check")

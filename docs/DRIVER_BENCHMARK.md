@@ -98,8 +98,15 @@ recorded as a failed reload. The module stays loaded then, so no recovery
 command is printed for it. If `modprobe` exits nonzero, those checks are
 skipped. The same applies to an `rmmod` that times out: the module may or may
 not be gone, so the capture records the observed driver state. In every failure
-the tool prints a recovery command (`modprobe MODULE` as root, or reboot) only
-when the module is not confirmed loaded.
+the tool prints recovery advice only when the module is not confirmed loaded.
+It names the parameters the module had before the cycle, for example
+`modprobe nvidia_rs pci_target=0000:01:00.0`, and the capture records them.
+Load the module as root with those parameters (or with your `modprobe.d`
+configuration if it holds them), then check `/sys/module/MODULE/parameters`
+before using the GPU. A bare `modprobe MODULE` or a reboot applies only the
+`modprobe.d` configuration: if a restriction such as `pci_target` was set only
+for the running load (for example after installing with `CONFIGURE_MODPROBE=0`),
+it is lost and the driver can claim other GPUs.
 A failed cycle keeps its unload timing but compares as
 partial. Because it runs as root, `--module-cycle` cannot be combined with
 `--llm`. Run the LLM test in a separate invocation as a normal user.

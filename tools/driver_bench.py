@@ -592,8 +592,26 @@ def make_report(args, identity, results, issues, stop, tests=None, inference=Non
 def describe(problem):
     text = describe_reason(problem)
     if problem.get("driver_state") == "unconfirmed" and problem.get("module") in MODULES:
-        text += f". The driver may not be loaded: run `modprobe {problem['module']}` as root or reboot"
+        text += f". The driver may not be loaded: {recovery_advice(problem['module'], problem.get('parameters'))}"
     return text
+
+
+def recovery_advice(module, parameters):
+    """How to load a module the cycle left unloaded without widening its scope.
+
+    A bare modprobe or a reboot applies only the modprobe.d configuration, so
+    options that were set only for the running load, such as a pci_target
+    restriction, would be lost and the driver could claim other GPUs.
+    """
+    check = f"then check /sys/module/{module}/parameters before using the GPU"
+    if not isinstance(parameters, list) or not all(isinstance(item, str) for item in parameters):
+        return (f"load it as root with its intended parameters (the ones it had before the cycle, "
+                f"or your modprobe.d configuration if it holds them), {check}")
+    if not parameters:
+        return f"load it as root with `modprobe {module}` (it had no parameters set before the cycle), {check}"
+    return (f"load it as root with the parameters it had before the cycle: "
+            f"`{' '.join(['modprobe', module, *parameters])}`, {check}. A bare `modprobe {module}` "
+            "or a reboot applies only the modprobe.d configuration, which may not restore them")
 
 
 def describe_reason(problem):
@@ -938,14 +956,15 @@ def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
 
-def reload_failure(problem, module):
-    # Record what is actually loaded so the user knows whether to recover by hand.
+def reload_failure(problem, module, parameters):
+    # Record what is actually loaded so the user knows whether to recover by
+    # hand, and with which parameters.
     state = "loaded" if loaded_module() == module else "unconfirmed"
     if state != "loaded":
         print(f"WARNING: the {module} driver is not confirmed loaded after the reload attempt. "
-              f"Run `modprobe {module}` as root or reboot before using the GPU.",
+              f"To recover, {recovery_advice(module, parameters)}.",
               file=sys.stderr, flush=True)
-    return {**problem, "driver_state": state, "module": module}
+    return {**problem, "driver_state": state, "module": module, "parameters": parameters}
 
 
 def module_cycle(args, module):
@@ -1006,11 +1025,11 @@ def module_cycle(args, module):
             trials.append(row)
             if "error" in unload:
                 # A timed-out rmmod may still have removed the module.
-                return trials, reload_failure(unload["error"], module)
+                return trials, reload_failure(unload["error"], module, parameters)
             # Once removed, allow a minimum recovery window for the reload.
             if problem := check_health():
                 return trials, reload_failure(
-                    {**error("module_unloaded", MODULE_METRICS[1]), "cause": problem}, module)
+                    {**error("module_unloaded", MODULE_METRICS[1]), "cause": problem}, module, parameters)
             try:
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
@@ -1033,7 +1052,7 @@ def module_cycle(args, module):
                     reload = {"error": error("module_params_changed", MODULE_METRICS[1])}
             row[MODULE_METRICS[1]] = reload
             if "error" in reload:
-                return trials, reload_failure(reload["error"], module)
+                return trials, reload_failure(reload["error"], module, parameters)
         return trials, error("interrupted", "module") if interrupted else None
     finally:
         signal.signal(signal.SIGINT, handler)
