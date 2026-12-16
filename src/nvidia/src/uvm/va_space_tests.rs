@@ -9,6 +9,7 @@
 //!   of a captured libcuda run on the original driver, replied byte for byte.
 use super::channel_stop;
 use super::gpu_ops::Unavailable;
+use super::gpu_slots::GpuSlots;
 use super::ioctl::{self, put32, put64, MappingAttributes};
 use super::mmu_v3::{va_indices_4k, NUM_VA_BITS};
 use super::status;
@@ -38,6 +39,7 @@ struct Mock {
     unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
     known: Vec<[u8; 16]>,
+    gpu_slots: GpuSlots,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
@@ -163,8 +165,12 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
+        let minor = id as u8;
+        if self.gpu_slots.retain(minor).is_none() {
+            return Ok(Err(status::INSUFFICIENT_RESOURCES));
+        }
         Ok(Ok(GpuProperties::for_arch_impl(
-            id as u8,
+            minor,
             *uuid,
             self.arch,
             self.implementation,
@@ -172,6 +178,7 @@ impl Backend for Mock {
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
+        self.gpu_slots.release(gpu);
         Ok(())
     }
     fn create_gpu_va_space(
@@ -512,6 +519,9 @@ impl Backend for Mock {
         Ok(self.step("pool_alloc", format!("pool_alloc {base:x} {length:x}")))
     }
     fn semaphore_pool_map_kernel(&mut self, base: u64, gpu: u8) -> Result<NvStatus, Unavailable> {
+        if self.unavailable == Some("pool_map_kernel") {
+            return Err(Unavailable("pool_map_kernel"));
+        }
         Ok(self.step("pool_map_kernel", format!("pool_map_kernel {base:x} {gpu}")))
     }
     fn semaphore_pool_map_user(
@@ -2093,6 +2103,55 @@ fn resource(id: u32, alignment: u64, size: u64, page_size: u64) -> ChannelResour
         size,
         page_size,
     }
+}
+
+#[test]
+fn gpu_slot_retains_balance_across_registration_and_teardown() {
+    let (mut first, mut mock) = ready();
+    let mut second = TestFile::open();
+    assert_eq!(
+        call(&mut second, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        0
+    );
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_A).0, DEVICE);
+
+    assert_eq!(pool(&mut second, &mut mock, 0x10_0000, 0x1000, &[], 0), 0);
+    mock.fail = Some(("pool_map_kernel", status::NO_MEMORY));
+    assert_eq!(
+        register_gpu(&mut second, &mut mock, &UUID_B).0,
+        status::NO_MEMORY.0
+    );
+    assert_eq!(mock.gpu_slots.slot(1), None);
+    mock.fail = None;
+
+    mock.unavailable = Some("pool_map_kernel");
+    let command = ioctl::UVM_REGISTER_GPU;
+    let mut block = vec![0u8; ioctl::route_of(command).unwrap().size];
+    block[..16].copy_from_slice(&UUID_B);
+    assert_eq!(
+        second.ioctl(&ENV, &mut mock, command, &mut block, MmTarget::NotUvm),
+        Err(Unavailable("pool_map_kernel"))
+    );
+    assert_eq!(mock.gpu_slots.slot(1), None);
+    mock.unavailable = None;
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_B).0, 0);
+    assert_eq!(mock.gpu_slots.slot(1), Some(1));
+
+    assert_eq!(
+        call(
+            &mut first,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.gpu_slots.slot(0), Some(0));
+    assert_eq!(second.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(0), None);
+    assert_eq!(mock.gpu_slots.slot(1), None);
 }
 
 #[test]
@@ -8056,6 +8115,7 @@ fn external_replace_prepares_whole_interval_including_gap_between_records() {
 /// `TOOLS_MANAGED`, as `uvm::tools::finish` sees them through the adapter.
 struct ToolsWorld<'a> {
     file: &'a TestFile,
+    gpu_slots: &'a GpuSlots,
     user: Vec<u8>,
     managed: Vec<u8>,
 }
@@ -8089,7 +8149,7 @@ impl super::tools::ToolsIo for ToolsWorld<'_> {
         self.file
             .va_space()
             .unwrap()
-            .fill_processor_uuid_table(command, table);
+            .fill_processor_uuid_table(command, table, |minor| self.gpu_slots.slot(minor));
     }
     fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
         assert!(
@@ -8123,6 +8183,7 @@ fn tools_call(
     let (result, mut block) = call(file, mock, command, fill);
     let mut tools = ToolsWorld {
         file,
+        gpu_slots: &mock.gpu_slots,
         user: core::mem::take(world.0),
         managed: core::mem::take(world.1),
     };
@@ -8166,8 +8227,17 @@ fn tools_ioctls_follow_uvm_tools_c() {
     }
     assert!(user.iter().all(|byte| *byte == 0xee));
 
-    // GPU A has parent index 0 and GPU B index 1 (the mock's registration order).
-    let (mut file, mut mock) = ready();
+    // GPU A has minor 3 but is retained first. GPU B has minor 0 and is retained second.
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            known: vec![UUID_B, UUID_C, [0xd4; 16], UUID_A],
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
     assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
     // Version 1: UVM_MAX_PROCESSORS_V1 entries, the GPU at its parent id value (index + 1).
     let (result, _) = tools_call(

@@ -22,6 +22,7 @@ pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
 pub mod gpu_ops;
+pub mod gpu_slots;
 pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;

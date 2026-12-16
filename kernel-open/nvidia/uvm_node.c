@@ -789,7 +789,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     void *mm_other = NULL;
     bool mm_same = false;
     bool need_rm_lock;
-    size_t size = 0;
+    bool log_runtime, have_status = false;
+    size_t size = 0, status_off = 0;
     u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc;
@@ -838,10 +839,22 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                               &diagnostic, need_rm_lock);
-    if (nv_rs_runtime_engines()) {
-        size_t status_off = 0;
+    /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
+    log_runtime = nv_rs_runtime_engines();
+    if (log_runtime)
+        have_status = nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 &&
+                      status_off + sizeof(u32) <= size;
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (need_rm_lock)
+        nv_rs_rmapi_node_unlock();
+    if (target_file)
+        fput(target_file);
+    /* the tools commands that move data through user memory finish here, outside both locks */
+    if (rc == 0)
+        rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
+    if (log_runtime) {
         u32 rm_st = 0;
-        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (have_status)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         /* Skip benign NV_WARN_* status codes (0x10000..=0x1ffff, e.g.
          * NV_WARN_NOTHING_TO_DO 0x10006 from UVM_MM_INITIALIZE when HMM is off)
@@ -865,14 +878,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
-    mutex_unlock(&nv_rs_uvm_lock);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_unlock();
-    if (target_file)
-        fput(target_file);
-    /* the tools commands that move data through user memory finish here, outside both locks */
-    if (rc == 0)
-        rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
     if (buf != stack_buf)

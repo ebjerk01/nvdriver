@@ -10,6 +10,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
+use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
@@ -3013,6 +3014,8 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
+static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
 /// window using 64-entry DMA-batched `write64_batch` calls. Returns the exact number of 4 KiB
@@ -3332,6 +3335,10 @@ impl Backend for KernelUvmBackend {
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
+        let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+        if slots.retain(minor).is_none() {
+            return Ok(Err(status::INSUFFICIENT_RESOURCES));
+        }
         Ok(Ok(GpuProperties::for_arch_impl(
             minor,
             *uuid,
@@ -3340,7 +3347,8 @@ impl Backend for KernelUvmBackend {
         )))
     }
 
-    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+        unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(gpu);
         Ok(())
     }
 
@@ -5197,7 +5205,8 @@ impl tools::ToolsIo for KernelToolsIo {
     fn uuid_table(&mut self, command: u32, table: &mut [u8]) {
         unsafe {
             nv_rs_uvm_tools_lock();
-            (*self.file).fill_processor_uuid_table(command, table);
+            let slots = &*ptr::addr_of!(PARENT_GPU_SLOTS);
+            (*self.file).fill_processor_uuid_table(command, table, |minor| slots.slot(minor));
             nv_rs_uvm_tools_unlock();
         }
     }

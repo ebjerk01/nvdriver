@@ -1494,11 +1494,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             else {
                 continue;
             };
-            let result = backend.semaphore_pool_map_kernel(start, properties.id)?;
-            if result != status::OK {
+            let result = backend.semaphore_pool_map_kernel(start, properties.id);
+            if !matches!(result, Ok(status::OK)) {
                 self.gpus[slot] = None;
                 backend.release_gpu(properties.id)?;
-                return Ok(result);
+                return result;
             }
         }
         // uvm_uuid_copy(&params->gpu_uuid, &gpu_instance_uuid) and the NUMA outputs.
@@ -3096,17 +3096,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_tools_get_processor_uuid_table_common` (`uvm_tools.c`): `table` (the whole user table,
     /// [`super::tools::uuid_table_bytes`]) zeroed, the CPU UUID at index 0 and each registered GPU's
-    /// UUID at its processor id value. No SMC partitions here, so the parent and the GPU UUID are the
-    /// same and the GPU is sub-processor 0 of its parent.
-    pub fn fill_processor_uuid_table(&self, command: u32, table: &mut [u8]) {
+    /// UUID at the index computed from its global UVM parent slot. V1 uses the parent ID and V2
+    /// uses the processor ID for sub-processor 0. The parent and GPU UUIDs are the same without SMC.
+    pub fn fill_processor_uuid_table(
+        &self,
+        command: u32,
+        table: &mut [u8],
+        parent_slot: impl Fn(u8) -> Option<usize>,
+    ) {
         crate::le::idx::zero(table);
         crate::le::idx::copy(&mut table[..16], &CPU_UUID);
         for gpu in self.gpus.iter().flatten() {
-            if let Some(slot) = super::tools::uuid_table_slot(command, gpu.properties.id) {
-                let at = slot * 16;
-                if let Some(entry) = table.get_mut(at..at + 16) {
-                    crate::le::idx::copy(entry, &gpu.properties.uuid);
-                }
+            let Some(slot) = parent_slot(gpu.properties.id)
+                .and_then(|slot| super::tools::uuid_table_slot(command, slot))
+            else {
+                continue;
+            };
+            let at = slot * 16;
+            if let Some(entry) = table.get_mut(at..at + 16) {
+                crate::le::idx::copy(entry, &gpu.properties.uuid);
             }
         }
     }
@@ -4048,11 +4056,17 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     }
 
     /// [`VaSpace::fill_processor_uuid_table`]; false when this file is not a VA space.
-    pub fn fill_processor_uuid_table(&self, command: u32, table: &mut [u8]) -> bool {
+    pub fn fill_processor_uuid_table(
+        &self,
+        command: u32,
+        table: &mut [u8],
+        parent_slot: impl Fn(u8) -> Option<usize>,
+    ) -> bool {
         if !self.is_va_space() {
             return false;
         }
-        self.va_space.fill_processor_uuid_table(command, table);
+        self.va_space
+            .fill_processor_uuid_table(command, table, parent_slot);
         true
     }
 

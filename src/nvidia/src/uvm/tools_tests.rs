@@ -55,6 +55,7 @@ fn uuid_table_geometry_follows_uvm_types_h() {
     assert_eq!(STAGE_BYTES, 4112);
     // Slot 0 is the CPU; V1 indexes by parent id value, V2 by id value (8 sub-processors each).
     assert_eq!(uuid_table_slot(V1, 0), Some(1));
+    assert_eq!(uuid_table_slot(V1, 1), Some(2));
     assert_eq!(uuid_table_slot(V1, 31), Some(32));
     assert_eq!(uuid_table_slot(V1, 32), None);
     assert_eq!(uuid_table_slot(V2, 0), Some(1));

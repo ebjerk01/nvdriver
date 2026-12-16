@@ -12,6 +12,7 @@
 //! Managed memory is backed by CPU pages only (no VRAM residency yet), so every access is a CPU copy
 //! of the backing page, the `UVM_ID_IS_CPU(proc)` branch of `uvm_va_block_read_to_cpu` /
 //! `uvm_va_block_write_from_cpu`.
+use super::gpu_slots::PARENT_SLOTS;
 use super::ioctl::{self, get32, get64, put32, put64};
 use super::status;
 use nv_rs_abi::NvStatus;
@@ -21,10 +22,10 @@ pub const PAGE: u64 = 0x1000;
 /// `UVM_PARENT_ID_MAX_SUB_PROCESSORS` (`uvm_types.h`).
 pub const SUB_PROCESSORS: usize = 8;
 /// `UVM_MAX_PROCESSORS_V1` = `NV_MAX_DEVICES` + 1 (`uvm_types.h`): entries of the version 1 table.
-pub const UUID_TABLE_V1_ENTRIES: usize = 33;
+pub const UUID_TABLE_V1_ENTRIES: usize = PARENT_SLOTS + 1;
 /// `UVM_ID_MAX_PROCESSORS` = `NV_MAX_DEVICES` * `UVM_PARENT_ID_MAX_SUB_PROCESSORS` + 1
 /// (`uvm_processors.h`): entries of the version 2 table.
-pub const UUID_TABLE_V2_ENTRIES: usize = 32 * SUB_PROCESSORS + 1;
+pub const UUID_TABLE_V2_ENTRIES: usize = PARENT_SLOTS * SUB_PROCESSORS + 1;
 /// Bytes of the staging buffer [`finish`] needs: the larger of the version 2 table and one page.
 pub const STAGE_BYTES: usize = UUID_TABLE_V2_ENTRIES * 16;
 
@@ -50,16 +51,17 @@ pub fn uuid_table_bytes(command: u32) -> Option<usize> {
     }
 }
 
-/// Table index of the GPU whose parent GPU index is `gpu` (sub-processor 0): version 1 uses
+/// Table index of sub-processor 0 of `parent_slot`: version 1 uses
 /// `uvm_parent_id_value` (index + 1), version 2 `uvm_id_value` (index * 8 + sub-processor + 1).
-pub fn uuid_table_slot(command: u32, gpu: u8) -> Option<usize> {
-    let index = usize::from(gpu);
-    let slot = match command {
-        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE => index + 1,
-        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => index * SUB_PROCESSORS + 1,
-        _ => return None,
-    };
-    (slot * 16 < uuid_table_bytes(command)?).then_some(slot)
+pub fn uuid_table_slot(command: u32, parent_slot: usize) -> Option<usize> {
+    if parent_slot >= PARENT_SLOTS {
+        return None;
+    }
+    match command {
+        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE => Some(parent_slot + 1),
+        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => Some(parent_slot * SUB_PROCESSORS + 1),
+        _ => None,
+    }
 }
 
 /// What [`finish`] needs from the OS and from the file's VA space.
