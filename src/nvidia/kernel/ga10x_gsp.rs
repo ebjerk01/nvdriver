@@ -5441,7 +5441,7 @@ impl Ga10xGsp {
             reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(fw_family),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
-            registry: &REGISTRY_GMC,
+            registry: &gsp_gmc::BOOT_REGISTRY,
             ..gsp_gmc::SystemInfo::default()
         }
     }
