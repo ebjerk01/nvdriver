@@ -212,7 +212,11 @@ skip for these configurations.
 [CUDA 13.3 feature archive](https://docs.nvidia.com/cuda/cuda-features-archive/#cuda-13-3)
 
 To contribute results, generate local sharing files and review them before
-posting. The report command also accepts a single capture.
+posting. The report command also accepts a single capture. The raw capture
+keeps the full kernel release (`uname -r`). The sharing files keep its numeric
+release and known distribution suffix parts, such as `-155-generic`, `-pve`,
+`.fc41.x86_64` or `-microsoft-standard-WSL2`, and show any other suffix part,
+for example a local version naming the machine, as `redacted`.
 
 ```sh
 python3 tools/driver_bench.py report stock.json nvdriver.json --out-dir share

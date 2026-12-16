@@ -1533,7 +1533,8 @@ def write_sharing_report(args):
         outputs[2].write_text(field_report, encoding="utf-8")
     print(f"Saved {', '.join(str(path) for path in outputs)}. Suggested repository path: {destination}.")
     print("Removed UUIDs, serials, PCI addresses, host and user identifiers, local paths, "
-          "MAC/IP addresses and raw diagnostics. Review the files before sharing.")
+          "MAC/IP addresses and raw diagnostics. Unrecognized kernel release suffixes are shown "
+          "as 'redacted'. Review the files before sharing.")
 
 
 def print_summary(report, path):

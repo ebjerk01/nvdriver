@@ -97,9 +97,41 @@ def version(value):
     return value
 
 
+# Parts of a kernel release suffix that distributions and kernel builds use.
+# Anything else, such as a CONFIG_LOCALVERSION naming the machine, is replaced.
+KERNEL_SUFFIX_PART = re.compile(
+    r"\d+|rc\d+|g[0-9a-f]{7,40}|dirty|generic|lowlatency|virtual|aws|azure|gcp|gke|oracle|kvm|ibm"
+    r"|nvidia|raspi|realtime|rt\d*|amd64|arm64|armmp|lpae|i686|x86_64|aarch64|ppc64le|s390x|cloud"
+    r"|microsoft|standard|wsl2|pve|lts|zen\d*|hardened\d*|arch\d*|fc\d+|el\d+(?:_\d+)?|amzn\d+"
+    r"|oe\d+|default|deb\d+u?|bpo|gentoo|dist|manjaro|xanmod\d*|x64v\d|cachyos|rpt|rpi\d*|v[678]l?"
+    r"|2712|liquorix|lqx\d*|debug|desktop|server|mainline|tegra|pae|current|edge|virt|smp|asahi",
+    re.I)
+KERNEL_PLACEHOLDER = "redacted"
+
+
+def kernel_release(value):
+    """The numeric kernel release and its known distribution flavour parts.
+
+    A release string can end in a local version that names the machine
+    (6.12.0-myhost). Unrecognized suffix parts become "redacted", so the
+    report shows that something was removed.
+    """
+    value = version(value)
+    lead = re.match(r"(\d+(?:\.\d+){0,3})(.*)", value) if value else None
+    if not lead:
+        return value
+    parts = re.split(r"([-.+~])", lead[2])
+    for index in range(0, len(parts), 2):
+        if parts[index] and not KERNEL_SUFFIX_PART.fullmatch(parts[index]):
+            parts[index] = KERNEL_PLACEHOLDER
+    suffix = re.sub(rf"{KERNEL_PLACEHOLDER}(?:[-.+~]{KERNEL_PLACEHOLDER})+", KERNEL_PLACEHOLDER, "".join(parts))
+    # Keep the placeholder apart from the numeric release (6.12.0myhost).
+    return lead[1] + ("-" if suffix.startswith(KERNEL_PLACEHOLDER) else "") + suffix
+
+
 def identity(driver, secrets):
     cleaned = {key: public_label(driver.get(key), secrets) for key in ("device_name", "distro")}
-    cleaned.update({key: version(driver.get(key))
+    cleaned.update({key: (kernel_release if key == "kernel" else version)(driver.get(key))
                     for key in ("kernel", "nvrm_version", "module_version", "distro_version")})
     for key in ("kernel", "module_version"):
         if cleaned[key] and any(re.search(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",

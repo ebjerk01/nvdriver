@@ -769,6 +769,34 @@ class CaptureHandlingTest(unittest.TestCase):
         for key in ("nvrm_version", "module_version"):
             self.assertNotRegex(cleaned[key] or "", r"\d+\.\d+\.\d+\.\d+|[0-9a-f]{2}:[0-9a-f]{2}")
 
+    def test_kernel_release_keeps_distro_flavours_and_redacts_local_suffixes(self):
+        for value in ("6.8.0-155-generic", "7.0.14-32-pve", "6.6.87.2-microsoft-standard-WSL2",
+                      "6.12.4+deb13-amd64", "6.11.5-300.fc41.x86_64", "5.14.0-427.13.1.el9_4.x86_64",
+                      "6.12.9-arch1-1", "6.4.0-150600.23.25-default", "6.6.51+rpt-rpi-2712",
+                      "6.13.0-rc3-00123-gabcdef123", "6.1.0-27-cloud-amd64", "6.12.0"):
+            self.assertEqual(share.kernel_release(value), value)
+        for value, expected in (("6.12.0-labhost", "6.12.0-redacted"),
+                                ("6.12.0-lab-host-gpu", "6.12.0-redacted"),
+                                ("6.8.0-155-generic-labhost", "6.8.0-155-generic-redacted"),
+                                ("6.12.0labhost", "6.12.0-redacted"),
+                                ("6.8.0-192.168.1.10_labhost", "6.8.0-redacted")):
+            self.assertEqual(share.kernel_release(value), expected)
+        self.assertIsNone(share.kernel_release("host-6.8"))
+        # A machine name in the release is removed from both shared files even
+        # when the capture has no separate hostname field.
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+            root = Path(tmp)
+            capture = self.report()
+            capture["driver"]["kernel"] = "6.12.0-labhost01"
+            (root / "a.json").write_text(json.dumps(capture))
+            self.assertEqual(bench.main(["report", str(root / "a.json"), "--field-report",
+                                         "--out-dir", str(root / "share")]), 0)
+            shared = {path.name: path.read_text() for path in (root / "share").iterdir()}
+        self.assertEqual(json.loads(shared["result.json"])["runs"][0]["driver"]["kernel"], "6.12.0-redacted")
+        for name, text in shared.items():
+            self.assertNotIn("labhost", text, name)
+        self.assertIn("kernel release suffixes", out.getvalue())
+
     def test_suggested_result_path_differs_for_distinct_bundles(self):
         run = {"driver": {"device_name": "RTX 500", "compute_capability": [8, 9]}, "tool": {"date": "20261215"}}
         first = share.result_path(run, {"runs": [1]})
