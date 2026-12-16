@@ -85,6 +85,7 @@ step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_ext
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step connector_edid python3 tests/vm/test_connector_edid.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
