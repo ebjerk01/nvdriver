@@ -1035,7 +1035,8 @@ static struct miscdevice nv_rs_uvm_device = {
  * and so its load, if the name is taken. A module notifier therefore removes the built-in tree
  * while nvidia_uvm is coming up, before its init runs, and keeps the path free until it is gone
  * or its load failed; the retained GPUs become pending and are published again by a later
- * registration. */
+ * registration. A load that was already past that point when the notifier was registered is
+ * found in /sys/module before the tree is made (nv_rs_uvm_stock_uvm_present). */
 #define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::procfs::MAX_PARENT_GPUS */
 #define NV_RS_UVM_PROCFS_INFO_MAX 320 /* uvm::procfs::INFO_TEXT_MAX */
 #define NV_RS_UVM_PROCFS_DIR_MODE (S_IFDIR | S_IRUGO | S_IXUGO) /* NV_CREATE_PROC_DIR */
@@ -1095,10 +1096,40 @@ static void nv_rs_uvm_proc_root_remove(void)
     nv_rs_uvm_proc_gen++;
 }
 
+/* Whether a stock nvidia_uvm is loading or loaded: a live or coming module of that name in
+ * module_kset (/sys/module, reached through our own module's kobject; the uvm_sysfs_compat
+ * symlink is not a kset member). The module notifier is registered before the UVM device, so
+ * it sees every load whose MODULE_STATE_COMING notification comes later. A load that was
+ * notified earlier adds its kobject after that notification and before its init, which makes
+ * /proc/driver/nvidia-uvm; this lookup finds it from then on. That leaves only a load still
+ * between those two steps when the first GPU registers, so the startup of a mixed-driver host
+ * (stock nvidia_uvm next to nvidia_rs) is safe without serializing the module loads unless
+ * that window is hit. Called with nv_rs_uvm_lock held: a GOING notification takes it too, and
+ * the state is GOING before that notification, so a module that is going away is never taken
+ * for a coming one. kset_find_obj only takes a spinlock, and its reference keeps the module
+ * (and so mk->mod) alive until kobject_put. */
+static bool nv_rs_uvm_stock_uvm_present(void)
+{
+    struct kset *modules = THIS_MODULE->mkobj.kobj.kset;
+    struct kobject *kobj;
+    bool present = false;
+
+    if (!modules)
+        return false;
+    kobj = kset_find_obj(modules, "nvidia_uvm");
+    if (kobj) {
+        struct module_kobject *mk = container_of(kobj, struct module_kobject, kobj);
+
+        present = mk->mod && READ_ONCE(mk->mod->state) != MODULE_STATE_GOING;
+        kobject_put(kobj);
+    }
+    return present;
+}
+
 /* uvm_procfs_init */
 static int nv_rs_uvm_proc_root_create(void)
 {
-    if (nv_rs_uvm_proc_exists || nv_rs_uvm_proc_yield) {
+    if (nv_rs_uvm_proc_exists || nv_rs_uvm_proc_yield || nv_rs_uvm_stock_uvm_present()) {
         pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm belongs to another driver; skipping built-in UVM procfs\n");
         return 0;
     }
@@ -1272,18 +1303,26 @@ static bool nv_rs_uvm_proc_module_nb_registered;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status;
 
-    if (status)
+    /* Before the device exists, so no GPU registration runs unwatched; a stock nvidia_uvm
+     * notified earlier is found by nv_rs_uvm_stock_uvm_present. */
+    nv_rs_uvm_proc_module_nb_registered = register_module_notifier(&nv_rs_uvm_proc_module_nb) == 0;
+    if (!nv_rs_uvm_proc_module_nb_registered)
+        pr_warn("nvidia_rs: cannot watch for nvidia_uvm; a later stock nvidia_uvm load may fail while built-in UVM holds /proc/driver/nvidia-uvm\n");
+    status = misc_register(&nv_rs_uvm_device);
+    if (status) {
+        if (nv_rs_uvm_proc_module_nb_registered) {
+            unregister_module_notifier(&nv_rs_uvm_proc_module_nb);
+            nv_rs_uvm_proc_module_nb_registered = false;
+        }
         return status;
+    }
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
     if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
         nv_rs_sysfs_nvidia_uvm_linked =
             sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
-    nv_rs_uvm_proc_module_nb_registered = register_module_notifier(&nv_rs_uvm_proc_module_nb) == 0;
-    if (!nv_rs_uvm_proc_module_nb_registered)
-        pr_warn("nvidia_rs: cannot watch for nvidia_uvm; a later stock nvidia_uvm load may fail while built-in UVM holds /proc/driver/nvidia-uvm\n");
     return 0;
 }
 
