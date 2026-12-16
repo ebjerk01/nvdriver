@@ -3,15 +3,17 @@ import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 import driver_bench as bench
+import driver_bench_llm as llm
 
 
 def sample(value=20):
@@ -120,6 +122,142 @@ class ModuleCycleTest(unittest.TestCase):
                                                             other["metrics"]["module_unload_us"]["trials"], 1)
         rows = bench.metric_comparison(other, report, 5)
         self.assertEqual(rows["module_unload_us"][1], "partial")
+
+
+class LlmTrustTest(unittest.TestCase):
+    def test_local_runtime_needs_an_explicit_choice(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            checkout = Path(tmp) / "target/llama.cpp/build/bin"
+            checkout.mkdir(parents=True)
+            for name in ("llama-bench", "llama-completion"):
+                (checkout / name).touch(mode=0o755)
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                self.assertIsNone(llm.local_runtime({"llama_bin": None}))
+            finally:
+                os.chdir(cwd)
+            with patch.dict(os.environ, {"LLAMA_BENCH": str(checkout / "llama-bench")}):
+                runtime = llm.local_runtime({"llama_bin": None})
+                self.assertEqual((runtime.bench.name, runtime.completion.name, runtime.origin),
+                                 ("llama-bench", "llama-completion", "local"))
+            with patch.dict(os.environ, {"LLAMA_COMPLETION": str(checkout / "missing")}):
+                with self.assertRaisesRegex(llm.Skip, "incomplete"):
+                    llm.local_runtime({"llama_bin": None})
+            self.assertEqual(llm.local_runtime({"llama_bin": str(checkout)}).bench, checkout / "llama-bench")
+
+    def test_cache_must_be_private_to_this_user(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            llm.private_dir(cache)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+            for mode in (0o770, 0o707, 0o777):
+                cache.chmod(mode)
+                with self.subTest(mode=oct(mode)), self.assertRaisesRegex(llm.Skip, "others cannot write"):
+                    llm.private_dir(cache)
+            cache.chmod(0o755)
+            llm.private_dir(cache)
+            with patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaisesRegex(llm.Skip, "owned by this user"):
+                    llm.private_dir(cache)
+            link = Path(tmp) / "link"
+            link.symlink_to(cache)
+            with self.assertRaisesRegex(llm.Skip, "real directory"):
+                llm.private_dir(link)
+
+    def test_extracted_tree_is_reused_only_when_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            archive = cache / "tool.tar.gz"
+            archive.touch()
+            dest = cache / "tool.tar.gz-ab"
+            (dest / "bin").mkdir(parents=True)
+            program = dest / "bin" / "llama-bench"
+            program.touch(mode=0o755)
+            with patch.object(llm, "fetch", return_value=(archive, {"sha256": "ab"})):
+                self.assertEqual(llm.cached_archive("cuda", cache, True, Mock(), cache)[0], dest)
+                program.chmod(0o775)
+                with self.assertRaisesRegex(RuntimeError, "not private"):
+                    llm.cached_archive("cuda", cache, True, Mock(), cache)
+                program.chmod(0o755)
+                # A tree owned by someone else is refused even in a private cache.
+                with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
+                    with self.assertRaisesRegex(RuntimeError, "not private"):
+                        llm.cached_archive("cuda", cache, True, Mock(), cache)
+
+    def test_cached_source_build_is_reused_only_when_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            dest = cache / f"llama-{llm.TAG}-sm70-{llm.MANIFEST['source'].sha256[:12]}"
+            for name in ("llama-bench", "llama-completion"):
+                (dest / "bin").mkdir(parents=True, exist_ok=True)
+                (dest / "bin" / name).touch(mode=0o755)
+            (dest / "source.json").write_text("{}")
+            options = {"cache_dir": cache, "staging_dir": cache, "offline": True}
+            self.assertEqual(llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock()).origin,
+                             "cuda-source")
+            (dest / "bin" / "llama-bench").chmod(0o757)
+            with self.assertRaisesRegex(RuntimeError, "not private"):
+                llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
+
+    def test_untrusted_cache_skips_before_a_worker_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            cache.chmod(0o777)
+            args = bench.parse_args(["run", "--only", "llm", "--cache-dir", str(cache)])
+            with patch.object(bench, "bounded") as worker:
+                events = bench.execute_worker(args, "llm_cuda", 1)
+            worker.assert_not_called()
+            self.assertEqual(events[0]["error"]["code"], "llm_skipped")
+            self.assertIn("others cannot write", events[0]["error"]["operation"])
+
+    def release_run(self, **options):
+        gpu = {"free_bytes": 8 * 1024 * llm.MIB, "compute_capability": [6, 1], "ordinal": 0}
+        runtime = llm.Runtime(Path("llama-bench"), Path("llama-completion"), (), llm.TAG, "release")
+        built = llm.Runtime(Path("b"), Path("c"), (), llm.TAG, "cuda-source")
+        measure = Mock(side_effect=[llm.NoCudaKernel(), None])
+        build = Mock(return_value=built)
+        opts = {"cache_dir": "/unused", "offline": False, "llm_model": None, "llama_bin": None,
+                "repetitions": 1, **options}
+        with (patch.object(llm, "local_runtime", return_value=None),
+              patch.object(llm, "release_runtime", return_value=runtime),
+              patch.object(llm, "fetch", return_value=(Path("model.gguf"), {"sha256": "ab"})),
+              patch.object(llm, "measure", measure), patch.object(llm, "build_cuda", build)):
+            try:
+                llm.run_llm("cuda", gpu, opts, Mock(), Mock())
+            except llm.Skip as exc:
+                return build, measure, str(exc)
+        return build, measure, None
+
+    def test_source_build_needs_its_own_opt_in(self):
+        build, measure, skipped = self.release_run()
+        build.assert_not_called()
+        self.assertEqual(measure.call_count, 1)
+        self.assertIn("--allow-source-build", skipped)
+        build, measure, skipped = self.release_run(allow_source_build=True)
+        build.assert_called_once()
+        self.assertEqual((measure.call_count, skipped), (2, None))
+
+    def test_source_build_flag_is_recorded_and_listed(self):
+        args = bench.parse_args(["run", "--llm", "--allow-source-build"])
+        self.assertTrue(args.allow_source_build)
+        self.assertFalse(bench.parse_args(["run", "--llm"]).allow_source_build)
+        report = bench.make_report(args, {}, {}, [], None)
+        self.assertIs(report["settings"]["allow_source_build"], True)
+        entry = next(row for row in bench.test_catalogue() if row["name"] == "llm")
+        self.assertEqual([item["flag"] for item in entry["extra_opt_ins"]], ["--allow-source-build", "--llama-bin DIR"])
+        self.assertTrue(all(item["ask_user"] for item in entry["extra_opt_ins"]))
+        self.assertTrue(all(row["extra_opt_ins"] == [] for row in bench.test_catalogue() if row["name"] != "llm"))
+
+    def test_llm_never_shares_an_invocation_with_module_cycling(self):
+        with patch.object(bench.os, "geteuid", return_value=0):
+            for extra in (["--llm"], ["--only", "llm"]):
+                with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                    bench.parse_args(["run", "--module-cycle", "--yes", *extra])
+                self.assertIn("separate invocations", stderr.getvalue())
+            args = bench.parse_args(["run", "--module-cycle", "--yes"])
+        self.assertEqual(bench.selection_reason(argparse.Namespace(**{**vars(args), "llm": True}), "llm_cuda"),
+                         bench.LLM_WITH_MODULE_CYCLE)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
@@ -22,7 +23,7 @@ from urllib.request import Request, urlopen
 from compare_performance_evidence import number
 from evidence_json import loads
 from llama_cpp_load import CUDA_WEIGHTS, LOAD_MS, MIB, model_shards
-from llama_cpp_parity import BUILD_BIN, _has_model_offload, _pick_path, greedy_output_digest
+from llama_cpp_parity import _has_model_offload, greedy_output_digest
 
 TAG = "b13304"  # PIN: llama.cpp release
 RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{TAG}/"
@@ -102,9 +103,38 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def private_dir(path):
+    """Create the cache and require that only this user can change it.
+
+    Cached archives are checked by hash, but extracted programs and libraries
+    are reused and executed, so they must not be writable by anyone else.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise Skip(f"{path} must be a real directory owned by this user that others cannot write. "
+                   "Fix its owner and permissions or choose another --cache-dir")
+
+
+def trusted_tree(path):
+    owner = os.geteuid()
+    for root, directories, files in os.walk(path):
+        for entry in (Path(root), *(Path(root, name) for name in (*directories, *files))):
+            info = entry.lstat()
+            if info.st_uid != owner or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+                return False
+    return True
+
+
+def require_trusted(path):
+    if not trusted_tree(path):
+        raise RuntimeError(f"{path} is not private to this user, so its programs will not be run. "
+                           "Remove it and run again")
+
+
 @contextmanager
 def cache_lock(cache, name):
-    cache.mkdir(parents=True, exist_ok=True)
+    private_dir(cache)
     with (cache / f"{name}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -243,25 +273,26 @@ def local_runtime(options):
         if runtime:
             return runtime
         raise Skip("--llama-bin must contain executable llama-bench and llama-completion or llama-cli")
-    completion = _pick_path("LLAMA_COMPLETION", f"{BUILD_BIN}/llama-completion", allow_vm=False)
-    bench = _pick_path("LLAMA_BENCH", f"{BUILD_BIN}/llama-bench", allow_vm=False)
-    if "LLAMA_BENCH" not in os.environ:
-        bench = completion.parent / bench.name
-    if "LLAMA_COMPLETION" not in os.environ:
-        completion = bench.parent / completion.name
-        completion = executable(completion, completion.with_name("llama-cli"))
-    if completion and executable(bench) and executable(completion):
+    # A build left in the checkout is never used implicitly. A local runtime
+    # needs --llama-bin or an explicit LLAMA_BENCH or LLAMA_COMPLETION.
+    bench_env, completion_env = (os.environ.get(name) for name in ("LLAMA_BENCH", "LLAMA_COMPLETION"))
+    if not (bench_env or completion_env):
+        return None
+    bench = Path(bench_env or Path(completion_env).parent / "llama-bench").resolve()
+    completion = (Path(completion_env).resolve() if completion_env else
+                  executable(bench.parent / "llama-completion", bench.parent / "llama-cli"))
+    if executable(bench) and completion and executable(completion):
         return Runtime(bench, completion, (bench.parent, completion.parent), "external", "local")
-    if "LLAMA_BENCH" in os.environ or "LLAMA_COMPLETION" in os.environ:
-        raise Skip("LLAMA_BENCH or LLAMA_COMPLETION points to an incomplete llama.cpp build")
-    return None
+    raise Skip("LLAMA_BENCH or LLAMA_COMPLETION points to an incomplete llama.cpp build")
 
 
 def cached_archive(key, cache, offline, report_artifact, staging_root):
     archive, info = fetch(key, cache, offline, report_artifact)
     dest = cache / f"{archive.name}-{info['sha256']}"
     with cache_lock(cache, dest.name):
-        if not dest.is_dir():
+        if dest.is_dir():
+            require_trusted(dest)
+        else:
             with tempfile.TemporaryDirectory(dir=staging_root) as staging:
                 tree = Path(staging) / "tree"
                 tree.mkdir()
@@ -315,6 +346,7 @@ def build_cuda(device, options, command, report_artifact):
     with cache_lock(cache, dest.name):
         runtime = runtime_in(dest / "bin", TAG, "cuda-source")
         if runtime:
+            require_trusted(dest)
             info = loads((dest / "source.json").read_text())
             report_artifact("source", info)
             return runtime
@@ -533,6 +565,10 @@ def run_llm(backend, device, options, command, emit):
     except NoCudaKernel as exc:
         if backend != "cuda" or runtime.origin != "release":
             raise Skip("this llama.cpp binary has no kernel image for the selected GPU") from exc
+        if not options.get("allow_source_build"):
+            raise Skip("the pinned CUDA binary has no kernel image for this GPU. Run again with "
+                       "--allow-source-build to compile the pinned llama.cpp source here (needs nvcc, "
+                       "CMake and several more minutes), or use --llama-bin or --llm-backend vulkan") from exc
         emit({"reset_samples": True})
         runtime = build_cuda(device, options, command, report_artifact)
         try:

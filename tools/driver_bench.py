@@ -117,6 +117,8 @@ TEST_HELP = {
 }
 
 LLM_NOT_SELECTED = f"not selected (opt-in: add --llm; {llm.OPT_IN_COST})"
+LLM_WITH_MODULE_CYCLE = ("not run with --module-cycle, which needs root. "
+                         "Run the LLM test separately as a normal user")
 AGENT_HELP = ("Running this as an AI agent? Read `driver_bench.py --list --json` and ask the user\n"
               "about every opt-in or driver-unloading test before enabling it. Never pass --yes\n"
               "without their consent.")
@@ -137,6 +139,16 @@ def test_catalogue():
         "llm": "The LLM test downloads about 2 GB once and adds several minutes. Include it?",
         "module": "This unloads and reloads the GPU driver and can disrupt GPU workloads. Allow it?",
     }
+    extra_opt_ins = {
+        "llm": [
+            {"flag": "--allow-source-build",
+             "ask_user": "If the downloaded CUDA binary does not support this GPU, compile the pinned "
+                         "llama.cpp source here (needs nvcc and CMake, adds several minutes). Allow it?"},
+            {"flag": "--llama-bin DIR",
+             "ask_user": "Run llama-bench and llama-completion from a local build you name instead of the "
+                         "pinned download? Only do this for a build you trust."},
+        ],
+    }
     return [
         {
             "name": name, "group": groups[name], "description": description,
@@ -145,6 +157,7 @@ def test_catalogue():
             "downloads_bytes": llm.DEFAULT_DOWNLOAD_BYTES if name == "llm" else 0,
             "typical_seconds": 300 if name == "llm" else 10 if name == "module" else 5,
             "ask_user": questions.get(name, ""),
+            "extra_opt_ins": extra_opt_ins.get(name, []),
         }
         for name, description in TEST_HELP.items()
     ]
@@ -159,6 +172,8 @@ def selection_reason(args, case):
         return "not selected by --only"
     if group == "llm" and group not in only and not getattr(args, "llm", False):
         return LLM_NOT_SELECTED
+    if group == "llm" and getattr(args, "module_cycle", False):
+        return LLM_WITH_MODULE_CYCLE
     if case == "module" and not args.module_cycle:
         return "requires --module-cycle --yes as root"
     return None
@@ -479,14 +494,18 @@ def execute_worker(args, case, reps):
         path = Path(directory) / "results.jsonl"
         options = {"libcuda": getattr(args, "libcuda", None)}
         if llm_case(case):
-            for key in ("llama_bin", "llm_model", "cache_dir", "offline", "repetitions"):
-                value = getattr(args, key)
+            for key in ("llama_bin", "llm_model", "cache_dir", "offline", "repetitions",
+                        "allow_source_build"):
+                value = getattr(args, key, False if key == "allow_source_build" else None)
                 options[key] = str(value) if isinstance(value, Path) else value
         failure = None
         try:
             if llm_case(case):
                 cache = Path(options["cache_dir"])
-                cache.mkdir(parents=True, exist_ok=True)
+                try:
+                    llm.private_dir(cache)
+                except llm.Skip as exc:
+                    return [{"error": error("llm_skipped", str(exc), "llm")}]
                 options["staging_dir"] = resources.enter_context(
                     tempfile.TemporaryDirectory(prefix=".worker-", dir=cache))
             command = [sys.executable, str(SCRIPT), "_worker", case, str(args.device),
@@ -549,6 +568,7 @@ def make_report(args, identity, results, issues, stop, tests=None, inference=Non
                      "llm": getattr(args, "llm", False),
                      "llm_backend": getattr(args, "llm_backend", "cuda"),
                      "offline": getattr(args, "offline", False),
+                     "allow_source_build": getattr(args, "allow_source_build", False),
                      "module_cycle": getattr(args, "module_cycle", False)},
         "passed": stop is None and any(
             row["stats"] and not name.endswith(("_load_ms", "_model_mib"))
@@ -1318,6 +1338,8 @@ def sharing_header(runs):
             options.append(f"--llm-backend {settings['llm_backend']}")
         if settings.get("offline"):
             options.append("--offline")
+        if settings.get("allow_source_build"):
+            options.append("--allow-source-build")
         if settings.get("module_cycle"):
             options.append("--module-cycle --yes")
         if driver["gpu_state"] != "unknown":
@@ -1450,7 +1472,11 @@ def parse_args(argv):
     capture.add_argument("--yes", action="store_true", help="confirm the requested unload/reload cycle")
     capture.add_argument("--llm", action="store_true", help=f"opt in to llama.cpp inference ({llm.OPT_IN_COST})")
     capture.add_argument("--llama-bin", type=Path, metavar="DIR",
-                         help="use llama-bench and llama-completion or llama-cli from this directory")
+                         help="use llama-bench and llama-completion or llama-cli from this directory. "
+                              "A local build is only used when named here or by LLAMA_BENCH or LLAMA_COMPLETION")
+    capture.add_argument("--allow-source-build", action="store_true",
+                         help="with --llm, compile the pinned llama.cpp source (nvcc, CMake, several minutes) "
+                              "if the downloaded CUDA binary does not support this GPU")
     capture.add_argument("--llm-model", type=Path, metavar="FILE",
                          help="use this GGUF instead of the pinned Qwen2.5-1.5B-Instruct Q4_K_M")
     capture.add_argument("--llm-backend", choices=("cuda", "vulkan", "both"), default="cuda",
@@ -1497,6 +1523,9 @@ def parse_args(argv):
             args.pci_bdf = args.pci_bdf.lower()
         if args.module_cycle and (os.geteuid() != 0 or not args.yes):
             capture.error("--module-cycle requires root and explicit confirmation with --yes")
+        if args.module_cycle and (args.llm or "llm" in args.only):
+            capture.error("--module-cycle runs as root, so it cannot be combined with the LLM test. "
+                          "Run them in separate invocations")
         if args.cache_dir is None:
             cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
             args.cache_dir = Path(cache) / "nvdriver-bench"

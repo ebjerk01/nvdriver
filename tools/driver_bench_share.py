@@ -179,7 +179,7 @@ def scrub(run, cases, names, operations, secrets):
 
     settings = run["settings"]
     clean_settings = {"repetitions": settings["repetitions"], "timeout_s": settings["timeout_s"]}
-    for key in ("quick", "offline", "module_cycle", "llm"):
+    for key in ("quick", "offline", "module_cycle", "llm", "allow_source_build"):
         if type(settings.get(key)) is bool:
             clean_settings[key] = settings[key]
     if type(settings.get("llm_timeout_s")) in (int, float):
