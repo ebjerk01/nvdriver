@@ -353,23 +353,42 @@ void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
 static _Thread_local bool fail_next_uvm_procfs_add;
+static _Thread_local bool skip_uvm_procfs_add;
+static _Thread_local u32 uvm_procfs_add_calls;
+static _Thread_local u32 uvm_procfs_remove_calls;
 
 void nv_rs_test_fail_next_uvm_procfs_add(void)
 {
     fail_next_uvm_procfs_add = true;
 }
 
+/* A foreign tree owns the path: add_gpu publishes nothing and returns nonzero. */
+void nv_rs_test_skip_uvm_procfs_add(bool skip)
+{
+    skip_uvm_procfs_add = skip;
+}
+
+void nv_rs_test_uvm_procfs_calls(u32 *add, u32 *remove)
+{
+    *add = uvm_procfs_add_calls;
+    *remove = uvm_procfs_remove_calls;
+}
+
 int nv_rs_uvm_procfs_add_gpu(u32, u32, u32, const uint8_t *, const void *)
 {
+    uvm_procfs_add_calls++;
     if (fail_next_uvm_procfs_add) {
         fail_next_uvm_procfs_add = false;
         return -ENOMEM;
     }
-    return 0;
+    return skip_uvm_procfs_add ? 1 : 0;
 }
 
 void nv_rs_uvm_procfs_set_retained(u32, u64) {}
-void nv_rs_uvm_procfs_remove_gpu(u32) {}
+void nv_rs_uvm_procfs_remove_gpu(u32)
+{
+    uvm_procfs_remove_calls++;
+}
 void nv_rs_uvm_schedule_deferred_drain(void) {}
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \

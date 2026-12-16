@@ -134,8 +134,11 @@ const UUID_B: [u8; 16] = [0x11; 16];
 const UUID_C: [u8; 16] = [0x22; 16];
 
 fn first(table: &mut GpuTable, uuid: &[u8; 16]) -> (u8, u64) {
-    match table.retain(uuid) {
-        Some(Retained::First { slot, token }) => (slot, token),
+    match table.retain(uuid, 0) {
+        Some(Retained::First { slot, token }) => {
+            table.set_published(slot);
+            (slot, token)
+        }
         other => panic!("expected a first retain, got {other:?}"),
     }
 }
@@ -160,11 +163,12 @@ fn table_assigns_lowest_free_slot_and_counts_retains() {
     let (slot, a) = first(&mut table, &UUID);
     assert_eq!(slot, 0);
     assert_eq!(
-        table.retain(&UUID),
+        table.retain(&UUID, 0),
         Some(Retained::Again {
             slot: 0,
             count: 2,
-            token: a
+            token: a,
+            published: true
         })
     );
     let (slot, b) = first(&mut table, &UUID_B);
@@ -172,15 +176,37 @@ fn table_assigns_lowest_free_slot_and_counts_retains() {
     assert_eq!(first(&mut table, &UUID_C).0, 2);
     assert_eq!(
         table.release(a),
-        Some(Released::Still { slot: 0, count: 1 })
+        Some(Released::Still {
+            slot: 0,
+            count: 1,
+            published: true
+        })
     );
-    assert_eq!(table.release(a), Some(Released::Last { slot: 0 }));
+    assert_eq!(
+        table.release(a),
+        Some(Released::Last {
+            slot: 0,
+            published: true
+        })
+    );
     assert_eq!(table.release(a), None);
-    assert_eq!(table.release(b), Some(Released::Last { slot: 1 }));
+    assert_eq!(
+        table.release(b),
+        Some(Released::Last {
+            slot: 1,
+            published: true
+        })
+    );
     let (slot, d) = first(&mut table, &[0x33; 16]);
     assert_eq!(slot, 0);
     assert_eq!(first(&mut table, &UUID).0, 1);
-    assert_eq!(table.release(d), Some(Released::Last { slot: 0 }));
+    assert_eq!(
+        table.release(d),
+        Some(Released::Last {
+            slot: 0,
+            published: true
+        })
+    );
     assert_eq!(table.release(0), None);
     assert_eq!(table.release(999), None);
 }
@@ -191,12 +217,13 @@ fn table_full_refuses_a_new_gpu() {
     for i in 0..MAX_PARENT_GPUS as u8 {
         assert_eq!(first(&mut table, &[i + 1; 16]).0, i);
     }
-    assert_eq!(table.retain(&[0xee; 16]), None);
+    assert_eq!(table.retain(&[0xee; 16], 0), None);
     assert!(matches!(
-        table.retain(&[6; 16]),
+        table.retain(&[6; 16], 0),
         Some(Retained::Again {
             slot: 5,
             count: 2,
+            published: true,
             ..
         })
     ));
@@ -212,24 +239,38 @@ fn replacement_gpu_does_not_inherit_the_old_entry_or_count() {
     assert_ne!((old_slot, old), (new_slot, new));
     // A second VA space retains the replacement: its count is its own.
     assert_eq!(
-        table.retain(&UUID_B),
+        table.retain(&UUID_B, 0),
         Some(Retained::Again {
             slot: new_slot,
             count: 2,
-            token: new
+            token: new,
+            published: true
         })
     );
     // A release that arrives late for the old registration leaves the new entry alone.
-    assert_eq!(table.release(old), Some(Released::Last { slot: old_slot }));
+    assert_eq!(
+        table.release(old),
+        Some(Released::Last {
+            slot: old_slot,
+            published: true
+        })
+    );
     assert_eq!(table.release(old), None);
     assert_eq!(
         table.release(new),
         Some(Released::Still {
             slot: new_slot,
-            count: 1
+            count: 1,
+            published: true
         })
     );
-    assert_eq!(table.release(new), Some(Released::Last { slot: new_slot }));
+    assert_eq!(
+        table.release(new),
+        Some(Released::Last {
+            slot: new_slot,
+            published: true
+        })
+    );
 }
 
 /// A GPU that comes back on another minor while a VA space still retains it joins its
@@ -239,18 +280,29 @@ fn returning_uuid_joins_the_existing_publication() {
     let mut table = GpuTable::new();
     let (slot, token) = first(&mut table, &UUID);
     assert_eq!(
-        table.retain(&UUID),
+        table.retain(&UUID, 0),
         Some(Retained::Again {
             slot,
             count: 2,
-            token
+            token,
+            published: true
         })
     );
     assert_eq!(
         table.release(token),
-        Some(Released::Still { slot, count: 1 })
+        Some(Released::Still {
+            slot,
+            count: 1,
+            published: true
+        })
     );
-    assert_eq!(table.release(token), Some(Released::Last { slot }));
+    assert_eq!(
+        table.release(token),
+        Some(Released::Last {
+            slot,
+            published: true
+        })
+    );
 }
 
 /// A freed slot's next registration gets a new token, so a stale release of the previous
@@ -259,10 +311,121 @@ fn returning_uuid_joins_the_existing_publication() {
 fn a_reused_slot_gets_a_new_token() {
     let mut table = GpuTable::new();
     let (slot, old) = first(&mut table, &UUID);
-    assert_eq!(table.release(old), Some(Released::Last { slot }));
+    assert_eq!(
+        table.release(old),
+        Some(Released::Last {
+            slot,
+            published: true
+        })
+    );
     let (again, new) = first(&mut table, &UUID);
     assert_eq!(again, slot);
     assert_ne!(old, new);
     assert_eq!(table.release(old), None);
-    assert_eq!(table.release(new), Some(Released::Last { slot }));
+    assert_eq!(
+        table.release(new),
+        Some(Released::Last {
+            slot,
+            published: true
+        })
+    );
+}
+
+/// A GPU whose entries were skipped (a foreign tree owns the path) or failed holds its slot
+/// and count but no entries: it is offered for publication, not removed or updated, and is
+/// not published until its entries exist.
+#[test]
+fn unpublished_retains_are_pending_until_published() {
+    let mut table = GpuTable::new();
+    let Some(Retained::First { slot: a, token: ta }) = table.retain(&UUID, 7) else {
+        panic!("first retain");
+    };
+    let (b, tb) = first(&mut table, &UUID_B);
+    assert_eq!(
+        table.pending(0),
+        Some(Pending {
+            slot: a,
+            uuid: UUID,
+            gpu_id: 7,
+            count: 1
+        })
+    );
+    // Another VA space retains the pending GPU: its count rises but nothing is published.
+    assert_eq!(
+        table.retain(&UUID, 7),
+        Some(Retained::Again {
+            slot: a,
+            count: 2,
+            token: ta,
+            published: false
+        })
+    );
+    assert_eq!(table.pending(0).map(|p| (p.slot, p.count)), Some((a, 2)));
+    // Publishing it leaves nothing pending; the published GPU `b` was never listed.
+    assert_eq!(table.pending(a + 1), None);
+    table.set_published(a);
+    assert_eq!(table.pending(0), None);
+    assert_eq!(
+        table.release(ta),
+        Some(Released::Still {
+            slot: a,
+            count: 1,
+            published: true
+        })
+    );
+    assert_eq!(
+        table.release(tb),
+        Some(Released::Last {
+            slot: b,
+            published: true
+        })
+    );
+}
+
+/// Releasing a retain that never had entries reports it, so no entry is removed (and the
+/// live-entry count of the C side is not decremented) for it.
+#[test]
+fn releasing_an_unpublished_gpu_reports_no_entries() {
+    let mut table = GpuTable::new();
+    let Some(Retained::First { slot, token }) = table.retain(&UUID, 0) else {
+        panic!("first retain");
+    };
+    assert!(matches!(
+        table.retain(&UUID, 0),
+        Some(Retained::Again { .. })
+    ));
+    assert_eq!(
+        table.release(token),
+        Some(Released::Still {
+            slot,
+            count: 1,
+            published: false
+        })
+    );
+    assert_eq!(
+        table.release(token),
+        Some(Released::Last {
+            slot,
+            published: false
+        })
+    );
+    assert_eq!(table.pending(0), None);
+}
+
+/// `pending` walks the slots in order from `from`, so a failed publication is tried once per
+/// pass.
+#[test]
+fn pending_lists_unpublished_gpus_in_slot_order() {
+    let mut table = GpuTable::new();
+    for uuid in [&UUID, &UUID_B, &UUID_C] {
+        assert!(matches!(
+            table.retain(uuid, 0),
+            Some(Retained::First { .. })
+        ));
+    }
+    table.set_published(1);
+    assert_eq!(table.pending(0).map(|p| p.slot), Some(0));
+    assert_eq!(table.pending(1).map(|p| p.slot), Some(2));
+    assert_eq!(table.pending(3), None);
+    assert_eq!(table.pending(u8::MAX), None);
 }

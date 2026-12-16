@@ -3152,34 +3152,69 @@ static mut PROCFS_GPUS: GpuTable = GpuTable::new();
 /// Names handed to `nv_rs_uvm_procfs_add_gpu`, written in place under `nv_rs_uvm_lock`.
 static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 
+/// Creates the entries of the retained GPU in `slot` (`add_gpu` -> `init_parent_procfs_dir`,
+/// `init_procfs_dirs`, `init_procfs_files`). False when they were not created: a foreign tree
+/// owns the path, or an entry could not be made (`uvm_node.c` logs it). The GPU stays retained
+/// without entries, and [`procfs_publish_pending`] tries again.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_publish(table: &mut GpuTable, slot: u8, gpu_id: u32, uuid: &[u8; 16]) -> bool {
+    let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
+    names.write(slot, uuid);
+    let id_value = procfs::gpu_id_value(slot);
+    let rc = unsafe {
+        nv_rs_uvm_procfs_add_gpu(u32::from(slot), id_value, gpu_id, uuid.as_ptr(), names)
+    };
+    if rc != 0 {
+        return false;
+    }
+    table.set_published(slot);
+    true
+}
+
+/// Publishes every retained GPU that has no entries yet. `uvm_node.c` has just looked for a
+/// foreign tree when none of ours is live, so this is where a GPU skipped under one becomes
+/// visible once the path is free.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_publish_pending(table: &mut GpuTable) {
+    let mut from = 0;
+    while let Some(gpu) = table.pending(from) {
+        from = gpu.slot.saturating_add(1);
+        if unsafe { procfs_publish(table, gpu.slot, gpu.gpu_id, &gpu.uuid) } && gpu.count > 1 {
+            unsafe { nv_rs_uvm_procfs_set_retained(u32::from(gpu.slot), gpu.count) };
+        }
+    }
+}
+
 /// The procfs half of `uvm_gpu_retain_by_uuid`: the first retain of a GPU creates its
-/// `gpus/` entries (`add_gpu` -> `init_parent_procfs_dir`, `init_procfs_dirs`,
-/// `init_procfs_files`), later ones raise `retained_count`. A failed entry fails the retain
-/// with `NV_ERR_OPERATING_SYSTEM` and a full slot table with `NV_ERR_INSUFFICIENT_RESOURCES`,
-/// as in stock. On success returns the token its release must present.
+/// `gpus/` entries, later ones raise `retained_count`. Diagnostics never fail a registration:
+/// a GPU whose entries cannot be made is retained without them. Only a full slot table
+/// fails the retain, with `NV_ERR_INSUFFICIENT_RESOURCES` as in stock. On success returns the
+/// token its release must present.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
 unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    match table.retain(uuid) {
+    unsafe { procfs_publish_pending(table) };
+    match table.retain(uuid, gpu_id) {
         None => Err(status::INSUFFICIENT_RESOURCES),
-        Some(Retained::Again { slot, count, token }) => {
-            unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
+        Some(Retained::Again {
+            slot,
+            count,
+            token,
+            published,
+        }) => {
+            if published {
+                unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
+            }
             Ok(token)
         }
         Some(Retained::First { slot, token }) => {
-            let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
-            names.write(slot, uuid);
-            let id_value = procfs::gpu_id_value(slot);
-            let rc = unsafe {
-                nv_rs_uvm_procfs_add_gpu(u32::from(slot), id_value, gpu_id, uuid.as_ptr(), names)
-            };
-            if rc != 0 {
-                // C may retry REGISTER_GPU after checking for a foreign procfs tree.
-                let _ = table.release(token);
-                return Err(status::OPERATING_SYSTEM);
-            }
+            unsafe { procfs_publish(table, slot, gpu_id, uuid) };
             Ok(token)
         }
     }
@@ -3192,11 +3227,16 @@ unsafe fn procfs_retain(gpu_id: u32, uuid: &[u8; 16]) -> Result<u64, NvStatus> {
 unsafe fn procfs_release(token: u64) {
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
     match table.release(token) {
-        Some(Released::Last { slot }) => unsafe { nv_rs_uvm_procfs_remove_gpu(u32::from(slot)) },
-        Some(Released::Still { slot, count }) => unsafe {
-            nv_rs_uvm_procfs_set_retained(u32::from(slot), count)
-        },
-        None => {}
+        Some(Released::Last {
+            slot,
+            published: true,
+        }) => unsafe { nv_rs_uvm_procfs_remove_gpu(u32::from(slot)) },
+        Some(Released::Still {
+            slot,
+            count,
+            published: true,
+        }) => unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) },
+        _ => {}
     }
 }
 
@@ -5630,20 +5670,55 @@ mod tests {
 
     unsafe extern "C" {
         fn nv_rs_test_fail_next_uvm_procfs_add();
+        fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
+        fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
+    }
+
+    /// `(add_gpu, remove_gpu)` calls so far, which the stub counts per test thread.
+    fn procfs_calls() -> (u32, u32) {
+        let (mut add, mut remove) = (0, 0);
+        unsafe { nv_rs_test_uvm_procfs_calls(&mut add, &mut remove) };
+        (add, remove)
     }
 
     #[test]
-    fn failed_procfs_add_leaves_no_retain_for_registration_retry() {
+    fn failed_procfs_add_does_not_fail_the_registration() {
         let uuid = [0x36; 16];
         // The kernel-unit runner serializes tests that access UVM globals.
         unsafe {
+            let (add0, remove0) = procfs_calls();
             nv_rs_test_fail_next_uvm_procfs_add();
-            assert_eq!(procfs_retain(0, &uuid), Err(status::OPERATING_SYSTEM));
-            // Another forced failure must reach add_gpu again through Retained::First.
-            nv_rs_test_fail_next_uvm_procfs_add();
-            assert_eq!(procfs_retain(0, &uuid), Err(status::OPERATING_SYSTEM));
-            let token = procfs_retain(0, &uuid).unwrap();
+            let token = procfs_retain(0, &uuid).expect("diagnostics must not fail the retain");
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            // The next retain publishes it (add_gpu again), then raises its count.
+            assert_eq!(procfs_retain(0, &uuid), Ok(token));
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
             procfs_release(token);
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            procfs_release(token);
+            assert_eq!(procfs_calls(), (add0 + 2, remove0 + 1));
+        }
+    }
+
+    #[test]
+    fn skipped_retains_are_published_after_the_foreign_tree_is_gone() {
+        let (uuid_a, uuid_b, uuid_c) = ([0x41; 16], [0x42; 16], [0x43; 16]);
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let a = procfs_retain(0, &uuid_a).unwrap();
+            let b = procfs_retain(1, &uuid_b).unwrap();
+            // Each retain retries the one before it; nothing is live, so nothing is removed.
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            procfs_release(b);
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            // The path is free again: A is published first, then the new GPU.
+            let c = procfs_retain(2, &uuid_c).unwrap();
+            assert_eq!(procfs_calls(), (add0 + 5, remove0));
+            procfs_release(a);
+            procfs_release(c);
+            assert_eq!(procfs_calls(), (add0 + 5, remove0 + 2));
         }
     }
 

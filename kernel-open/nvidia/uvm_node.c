@@ -73,8 +73,6 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
 /* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
 static bool nv_rs_uvm_proc_exists;
-/* Set only when the top-level mkdir fails, for the current ioctl under nv_rs_uvm_lock. */
-static bool nv_rs_uvm_proc_root_failed;
 /* Bumped under nv_rs_uvm_lock whenever the built-in tree is created or removed, so a
  * registration can tell that its unlocked lookup raced with a tree change. */
 static unsigned int nv_rs_uvm_proc_gen;
@@ -816,7 +814,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     void *mm_other = NULL;
     bool mm_same = false;
     bool proc_checked = false, proc_exists = false;
-    bool proc_retry = false;
     unsigned int proc_gen = 0;
     bool need_rm_lock;
     size_t size = 0;
@@ -869,20 +866,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
         if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
             (proc_checked && proc_gen == nv_rs_uvm_proc_gen)) {
-            if (proc_retry && !proc_exists)
-                break; /* Preserve the original registration status. */
             if (proc_checked && !nv_rs_uvm_proc_live)
                 nv_rs_uvm_proc_exists = proc_exists;
-            nv_rs_uvm_proc_root_failed = false;
             rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                                       &diagnostic, need_rm_lock);
-            if (cmd != NV_RS_UVM_REGISTER_GPU || !nv_rs_uvm_proc_root_failed || proc_retry)
-                break;
-
-            /* mkdir cannot distinguish a duplicate from allocation failure. Rust has
-             * rolled back the retain and written only the output status. Recheck the
-             * path and retry the registration once if it now exists. */
-            proc_retry = true;
+            break;
         }
 
         /* Path lookup can block, so drop both locks for it. If the built-in tree is
@@ -1016,7 +1004,9 @@ static struct miscdevice nv_rs_uvm_device = {
  *
  * Stock creates driver/nvidia-uvm, gpus and cpu at load. Here the tree exists only while the
  * built-in UVM retains a GPU, and never when the directory already exists: made at load, it
- * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load. */
+ * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load.
+ * A GPU whose entries are skipped (a foreign tree owns the path) or fail is still registered;
+ * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations. */
 #define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::procfs::MAX_PARENT_GPUS */
 #define NV_RS_UVM_PROCFS_INFO_MAX 320 /* uvm::procfs::INFO_TEXT_MAX */
 #define NV_RS_UVM_PROCFS_DIR_MODE (S_IFDIR | S_IRUGO | S_IXUGO) /* NV_CREATE_PROC_DIR */
@@ -1083,10 +1073,8 @@ static int nv_rs_uvm_proc_root_create(void)
         return 0;
     }
     nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
-    if (!nv_rs_uvm_proc_root) {
-        nv_rs_uvm_proc_root_failed = true;
+    if (!nv_rs_uvm_proc_root)
         return -ENOMEM;
-    }
     nv_rs_uvm_proc_gen++;
     nv_rs_uvm_proc_gpus = proc_mkdir_mode("gpus", NV_RS_UVM_PROCFS_DIR_MODE, nv_rs_uvm_proc_root);
     if (!nv_rs_uvm_proc_gpus ||
@@ -1115,9 +1103,11 @@ void nv_rs_uvm_procfs_remove_gpu(u32 slot)
         nv_rs_uvm_proc_root_remove();
 }
 
-/* First retain of a GPU (add_gpu): GPU-<uuid>/0 with its info file and the gpus/<id> and
- * gpus/GI-<uuid> symlinks. Nonzero when an entry could not be made, after undoing the rest.
- * Called with nv_rs_uvm_lock held. */
+/* First retain of a GPU (add_gpu), or a later try for one that has none: GPU-<uuid>/0 with its
+ * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. Nonzero when the entries do not
+ * exist: 1 when a foreign tree owns the path, a negative errno when an entry could not be
+ * made, after undoing the rest. Neither fails the GPU registration, and only a published GPU
+ * counts as live. Called with nv_rs_uvm_lock held. */
 int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
                              const struct nv_rs_uvm_procfs_names *names)
 {
@@ -1129,12 +1119,15 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
     if (nv_rs_uvm_proc_live == 0) {
         int err = nv_rs_uvm_proc_root_create();
 
-        if (err)
+        if (err) {
+            pr_warn_once("nvidia_rs: cannot create /proc/driver/nvidia-uvm (%d); GPU registration continues without built-in UVM procfs\n",
+                         err);
             return err;
+        }
+        if (!nv_rs_uvm_proc_gpus)
+            return 1;
     }
     nv_rs_uvm_proc_live++;
-    if (!nv_rs_uvm_proc_gpus)
-        return 0;
     gpu = &nv_rs_uvm_proc_gpu[slot];
     memcpy(gpu->uuid, uuid, sizeof(gpu->uuid));
     gpu->id_value = id_value;
@@ -1161,6 +1154,7 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
         proc_create_single_data("info", 0444, gpu->gpu_dir, nv_rs_uvm_proc_gpu_info_show, gpu))
         return 0;
     nv_rs_uvm_procfs_remove_gpu(slot);
+    pr_warn_once("nvidia_rs: cannot create the /proc/driver/nvidia-uvm entries of a GPU; GPU registration continues without them\n");
     return -ENOMEM;
 }
 
