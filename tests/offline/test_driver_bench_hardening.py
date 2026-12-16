@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+import cuda_driver_bench as cuda
 import driver_bench as bench
 import driver_bench_llm as llm
 import driver_bench_share as share
@@ -401,6 +403,142 @@ class ModelPathTest(unittest.TestCase):
                         {"repetitions": 1, "staging_dir": str(root / "stage")}, command, lambda event: None)
         self.assertEqual(len(seen), 2)
         self.assertTrue(all("," not in path and path.endswith("m.gguf") for path in seen))
+
+
+class CudaWorkerTest(unittest.TestCase):
+    def test_failed_unregister_stops_the_workload_and_keeps_the_mapping(self):
+        events = []
+
+        class FakeCuda:
+            pci_bdf = None
+
+            def init(self):
+                pass
+
+            def entry(self, name):
+                pass
+
+            def __call__(self, name, *args):
+                events.append(name)
+                if name == "cuMemHostUnregister":
+                    raise cuda.CudaError(name, 1)
+
+            @contextmanager
+            def context(self):
+                try:
+                    yield
+                finally:
+                    events.append("context closed")
+
+        output = io.StringIO()
+        before = len(cuda.ABANDONED_MAPPINGS)
+        with patch.object(cuda, "Cuda", return_value=FakeCuda()):
+            bench.worker("register", 0, "", 3, output)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(events, ["cuMemHostRegister_v2", "cuMemHostUnregister", "context closed"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["trial"]["host_register_us"]["error"]["operation"], "cuMemHostUnregister")
+        self.assertEqual(len(cuda.ABANDONED_MAPPINGS), before + 1)
+        self.assertFalse(cuda.ABANDONED_MAPPINGS[-1].closed)
+        cuda.ABANDONED_MAPPINGS.pop().close()
+
+    def test_confirmed_unregister_releases_the_mapping_after_the_context(self):
+        events = []
+
+        class FakeCuda:
+            pci_bdf = None
+
+            def init(self):
+                pass
+
+            def __call__(self, name, *args):
+                events.append(name)
+
+            @contextmanager
+            def context(self):
+                yield
+                events.append("context closed")
+
+        output = io.StringIO()
+        before = len(cuda.ABANDONED_MAPPINGS)
+        with patch.object(cuda, "Cuda", return_value=FakeCuda()):
+            bench.worker("register", 0, "", 2, output)
+        self.assertEqual(sum("value" in json.loads(line)["trial"]["host_register_us"]
+                             for line in output.getvalue().splitlines()), 2)
+        self.assertEqual(events[-1], "context closed")
+        self.assertEqual(len(cuda.ABANDONED_MAPPINGS), before)
+
+    def test_stop_send_failure_keeps_the_allocator_error(self):
+        failure = {"source": "cuda", "code": 2, "operation": "cuMemAlloc_v2"}
+        local, remote = multiprocessing.Pipe()
+        remote.send(failure)
+        remote.close()
+        with local:
+            self.assertEqual(cuda.stop_load(local), failure)  # send("stop") hits a closed pipe
+        local, remote = multiprocessing.Pipe()
+        remote.close()
+        with local:
+            self.assertEqual(cuda.stop_load(local)["code"], "EOFError")
+
+    def test_contention_reports_the_child_error_and_reaps_it(self):
+        failure = {"source": "cuda", "code": 2, "operation": "cuMemAlloc_v2"}
+        local, remote = multiprocessing.Pipe()
+        remote.send(None)
+        remote.send(failure)
+        remote.close()
+        process = Mock()
+        process.is_alive.return_value = True
+        context = Mock()
+        context.Pipe.return_value = (local, Mock())
+        context.Process.return_value = process
+
+        class FakeCuda:
+            ordinal, pci_bdf, libcuda = 0, None, None
+
+            def alloc(self, size):
+                return 1
+
+            def __call__(self, *args):
+                pass
+
+            @contextmanager
+            def context(self):
+                yield
+
+        with patch.object(cuda.multiprocessing, "get_context", return_value=context):
+            with self.assertRaises(cuda.CudaError) as caught:
+                cuda.contention(FakeCuda(), 2, Mock(), True)
+        self.assertEqual((caught.exception.operation, caught.exception.status), ("cuMemAlloc_v2", 2))
+        process.join.assert_called_with()
+        process.kill.assert_called_once_with()
+
+    def test_contention_reaps_the_child_when_startup_fails(self):
+        local, remote = multiprocessing.Pipe()
+        remote.close()
+        process = Mock()
+        process.is_alive.return_value = False
+        context = Mock()
+        context.Pipe.return_value = (local, Mock())
+        context.Process.return_value = process
+
+        class FakeCuda:
+            ordinal, pci_bdf, libcuda = 0, None, None
+
+            def alloc(self, size):
+                return 1
+
+            def __call__(self, *args):
+                pass
+
+            @contextmanager
+            def context(self):
+                yield
+
+        with patch.object(cuda.multiprocessing, "get_context", return_value=context):
+            with self.assertRaises(cuda.ProbeError):
+                cuda.contention(FakeCuda(), 1, Mock(), True)
+        process.join.assert_called_once_with(10)
+        process.kill.assert_not_called()
 
 
 if __name__ == "__main__":

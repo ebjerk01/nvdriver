@@ -454,33 +454,57 @@ def contention(cu, reps, trial, under_load):
         process = spawn.Process(target=allocator_load, args=(remote, cu.ordinal, cu.pci_bdf, cu.libcuda))
         process.start()
         remote.close()
-        with local:
-            failure = local.recv()
-            if failure:
-                raise_remote(failure)
-            # Keep results provisional until the load process confirms it
-            # completed successfully. A failed load would invalidate them.
-            measured = []
-            try:
-                for _ in range(reps):
-                    # Allow the load process to run between attempts. This
-                    # delay is outside the small-allocation timing window.
-                    time.sleep(0.001)
-                    try:
-                        measured.append(small_alloc_us(cu))
-                    except CudaError as exc:
-                        measured.append(exc)
-            finally:
-                local.send("stop")
-                failure = local.recv()
-                process.join()
+        try:
+            with local:
+                failure = receive_load(local)
                 if failure:
                     raise_remote(failure)
+                # Keep results provisional until the load process confirms it
+                # completed successfully. A failed load would invalidate them.
+                measured = []
+                try:
+                    for _ in range(reps):
+                        # Allow the load process to run between attempts. This
+                        # delay is outside the small-allocation timing window.
+                        time.sleep(0.001)
+                        try:
+                            measured.append(small_alloc_us(cu))
+                        except CudaError as exc:
+                            measured.append(exc)
+                finally:
+                    failure = stop_load(local)
+                if failure:
+                    raise_remote(failure)
+        finally:
+            reap(process)
         for duration in measured:
             with trial() as sample:
                 if isinstance(duration, CudaError):
                     raise duration
                 sample("small_alloc_contended_us", duration, SMALL_BYTES)
+
+
+def receive_load(channel):
+    try:
+        return channel.recv()
+    except (EOFError, OSError) as exc:
+        return error_record(exc)
+
+
+def stop_load(channel):
+    """Ask the allocator process to stop and return its terminal result."""
+    try:
+        channel.send("stop")
+    except OSError:
+        pass  # It already exited. Any error it sent is still buffered in the pipe.
+    return receive_load(channel)
+
+
+def reap(process):
+    process.join(10)
+    if process.is_alive():
+        process.kill()
+        process.join()
 
 
 def raise_remote(failure):
@@ -536,16 +560,36 @@ def transfer(cu, reps, trial, mode):
                     sample(f"{mode}_d2h_gbps", rate, size)
 
 
+ABANDONED_MAPPINGS = []
+
+
 def host_register(cu, reps, trial, arg):
     size = TRANSFER_BYTES
-    with cu.context(), mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as buffer:
+    buffer = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    registered = False
+    try:
         host = C.addressof(C.c_char.from_buffer(buffer))
         C.memset(host, 0, size)
-        for _ in range(reps):
-            with trial() as sample:
-                duration = time_call(cu, "cuMemHostRegister_v2", host, size, 0)
-                cu("cuMemHostUnregister", host)
-                sample("host_register_us", duration, size)
+        # The context closes first, which releases any registration before
+        # the mapping goes away.
+        with cu.context():
+            for _ in range(reps):
+                registered = False
+                with trial() as sample:
+                    duration = time_call(cu, "cuMemHostRegister_v2", host, size, 0)
+                    registered = True
+                    cu("cuMemHostUnregister", host)
+                    registered = False
+                    sample("host_register_us", duration, size)
+                if registered:
+                    # Registering the same address again would be undefined, so stop here.
+                    break
+    finally:
+        if registered:
+            # An unconfirmed unregister leaves the mapping in use. Keep it alive until the worker exits.
+            ABANDONED_MAPPINGS.append(buffer)
+        else:
+            buffer.close()
 
 
 def mapped_host(cu, reps, trial, arg):
