@@ -256,11 +256,11 @@ class ProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             s, p = tree(d)
             for roots in (["--sys-root", s], ["--proc-root", p]):
-                with self.subTest(roots=roots), mock.patch.object(hp.subprocess, "run") as run:
+                with self.subTest(roots=roots), mock.patch.object(hp, "probe") as probe:
                     with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
                         hp.main(["--bdf", "0000:01:00.0", "--pcm-test", *roots])
                     self.assertEqual(cm.exception.code, 2)
-                    run.assert_not_called()
+                    probe.assert_not_called()
 
 
 if __name__ == "__main__":
