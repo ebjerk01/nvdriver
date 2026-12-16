@@ -152,7 +152,7 @@ def render_combined(bundles):
         lines.extend(("<tbody>", f'<tr><th colspan="{1 + 3 * len(pairs)}">{title}</th></tr>'))
         for name in members:
             cells = []
-            for _, _, _, stock, candidate, rows in pairs:
+            for _, model, _, stock, candidate, rows in pairs:
                 ratio, verdict = rows.get(name, (None, "unavailable"))
                 reasons = []
                 for run in (stock, candidate):
@@ -176,6 +176,12 @@ def render_combined(bundles):
                     cells.append(unavailable([bench.LLM_LOAD_CACHE_NOTE], verdict))
                 else:
                     cells.append(unavailable(reasons or [verdict]))
+                # Startup and tool timings can include GPU initialization when the
+                # runs differ in persistence or initial state.
+                if name in bench.COLD_METRICS and bench.startup_caveat(stock["driver"], candidate["driver"]):
+                    note = (f"{model}: " + bench.startup_note(stock["driver"], candidate["driver"],
+                                                              ("stock", "nvidia_rs")))
+                    cells[-1] += f" <sup>[{notes.setdefault(note, len(notes) + 1)}]</sup>"
             lines.append(f"<tr><th>{escape(name)}</th>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
         if title == "LLM":
             lines.append(f'<tr><td colspan="{1 + 3 * len(pairs)}"><em>{escape(" ".join(DISCLAIMER))}</em></td></tr>')

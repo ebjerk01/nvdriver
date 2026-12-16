@@ -12,4 +12,4 @@ Verdict counts apply to the B/A comparison and appear on the candidate row.
 | NVIDIA GeForce GTX 1650 | turing | nvidia 580.196.07 | 35.9 ms | 27.9 ms | 11 GB/s | 7.63 GB/s | 92.7 tokens/s | — | — | — | — | [A](turing/nvidia-geforce-gtx-1650-20261215.json) |
 | NVIDIA GeForce GTX 1650 | turing | nvidia_rs 580.196.07 | 10.6 ms | 27.8 ms | 10.4 GB/s | 8.17 GB/s | 92.6 tokens/s | — | 12 | 1 | 27 | [B](turing/nvidia-geforce-gtx-1650-20261215.json) |
 
-*LLM load times are not comparable when either capture lacks page_cache_warmed=true for that backend, because the page cache state is unknown.*
+*LLM load times are shown but not ranked. The tool reads the model once before the timed load, but the page cache state during that load is unknown.*

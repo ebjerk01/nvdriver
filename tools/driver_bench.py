@@ -1139,6 +1139,11 @@ def startup_caveat(left, right):
             and left.get("persistence_mode") == "disabled" and startup_state(left) == "unknown")
 
 
+def startup_note(left, right, labels=("A", "B")):
+    return (f"Persistence or initialization may differ ({labels[0]}: {persistence_label(left)}. "
+            f"{labels[1]}: {persistence_label(right)}). These timings may include GPU initialization.")
+
+
 def pci_addresses_differ(a, b):
     left, right = (report["driver"].get("pci_bdf") for report in (a, b))
     return bool(left and right and left != right)
@@ -1311,8 +1316,7 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
                     else f"- {backend} SHA-256 · `{first}` ({verdict})")
             lines.append(text)
     if flagged:
-        lines.extend(("", f"[1] Persistence or initialization may differ (A: {persistence_label(left)}. "
-                      f"B: {persistence_label(right)}). These timings may include GPU initialization."))
+        lines.extend(("", f"[1] {startup_note(left, right)}"))
     if cache_note:
         lines.extend(("", f"[{cache_note}] {escape_md(LLM_LOAD_CACHE_NOTE)}"))
     return "\n".join(lines) + "\n"

@@ -68,6 +68,16 @@ Regular runs need no root and leave module management to you. The separate
 root and both `--module-cycle` and `--yes`. Use it only in an idle, disposable
 GPU guest. Switch between drivers using the installation workflow above.
 
+Before unloading, the test checks that `modinfo` reports the same `srcversion`
+as the running module, so `modprobe` cannot bring back a different build under
+the same name. After the reload it checks again that the module is loaded and
+is the same build. A zero exit status from `modprobe` alone is not accepted.
+If the reload fails or cannot be confirmed, the capture records the observed
+driver state and the tool prints a recovery command (`modprobe MODULE` as
+root, or reboot). A failed cycle keeps its unload timing but compares as
+partial. Because it runs as root, `--module-cycle` cannot be combined with
+`--llm`. Run the LLM test in a separate invocation as a normal user.
+
 ## llama.cpp inference
 
 CUDA inference is opt-in for both full and quick runs. Add `--llm` to include
@@ -81,7 +91,10 @@ build. The default model is sized for 3 GB and
 the weights, KV cache and working buffers.
 
 Files are cached in `${XDG_CACHE_HOME:-~/.cache}/nvdriver-bench` or the folder
-given by `--cache-dir`. Downloads can resume and are checked against the size
+given by `--cache-dir`. The cache folder must be owned by you and not writable
+by group or others. Extracted llama.cpp programs and libraries are reused only
+from such a folder, and a tree with other owners or group/other write
+permission is refused. Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
 archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful
 fallback records `verified: true`.
@@ -91,15 +104,23 @@ the cache under their manifest names.
 
 Use `--llama-bin DIR` for a local build and `--llm-model PATH` for a local
 GGUF. The benchmark also recognizes `LLAMA_BENCH`, `LLAMA_COMPLETION`,
-`LLAMA_MODEL`, and `CUDA_LIB_DIR`, and looks in
-`target/llama.cpp/build/bin` before fetching binaries. Use the same build and
-GGUF on both drivers.
+`LLAMA_MODEL`, and `CUDA_LIB_DIR`. A local llama.cpp is used only when you
+name it with `--llama-bin`, `LLAMA_BENCH` or `LLAMA_COMPLETION`. A build under
+`target/llama.cpp/build/bin` is not picked up automatically, and the pinned,
+hash-checked downloads are used otherwise. Run only a local build you trust:
+it is recorded as unverified. Use the same build and GGUF on both drivers.
+Model paths with a comma are linked under a comma-free name in a temporary
+folder, because `llama-bench` splits `-m` at commas.
 
 On Maxwell (sm_50/52), Pascal (including sm_61) and Volta, use CUDA 12.x.
 CUDA 13 dropped offline compilation for architectures below sm_75. If
-the pinned binary reports no kernel image for the card, the tool will try
-a local CMake build of the pinned source for that card's compute capability
-when it finds a compatible `nvcc`. For a manual CUDA build, use
+the pinned binary reports no kernel image for the card, the test skips with
+a message unless you also pass `--allow-source-build`. With that opt-in, the
+tool runs a local CMake build of the pinned source for that card's compute
+capability when it finds a compatible `nvcc`. The build takes several more
+minutes and its result is cached in the private cache folder.
+`run --list --json` lists both `--allow-source-build` and `--llama-bin` under
+`extra_opt_ins` with a question to ask first. For a manual CUDA build, use
 `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="50;52;61;70;75;80;86;89"`,
 trimming the list to your card. Use `-DGGML_VULKAN=ON` for a Vulkan build.
 
@@ -120,11 +141,11 @@ of a fixed greedy completion checks text agreement.
 The LLM test is an end-to-end indicator, not a driver micro-benchmark.
 The default workload uses a pinned third-party llama.cpp build and model.
 Compare pp512/tg128 speed and the output hash across drivers. Model load time
-(`load_ms`) depends on storage and page cache. Both captures must record
-`page_cache_warmed: true` for the backend to receive a load-time verdict.
-If either capture has unknown cache state, the comparison shows the raw
-timings and marks the row **not comparable**. The row is excluded from
-improvement and regression counts and rankings.
+(`load_ms`) depends on storage and page cache. The tool reads the model once
+before the timed load and records `page_cache_warmup_done`, but it cannot
+confirm that the pages stayed cached during that load. The comparison shows
+the raw timings and always marks the row **not comparable**. The row is
+excluded from improvement and regression counts and rankings.
 
 ## Read and share the comparison
 
@@ -170,6 +191,10 @@ GPU bring-up issue form, or include the result in a field report PR.
   Download sizes and timings are estimates for the default test configuration.
 - Ask the user before enabling an opt-in or driver-unloading test. Use
   the catalogue’s `ask_user` text and pass `--yes` only with their consent.
+  Entries can also list `extra_opt_ins`, such as `--allow-source-build` (compile
+  llama.cpp from the pinned source) and `--llama-bin DIR` (run a local build).
+  Ask for each one separately and add its flag only if the user agrees.
+- Never combine `--module-cycle` with `--llm`. They need separate invocations.
 - The benchmark runs without prompts, including when stdin has no TTY.
   LLM inference requires `--llm` or `--only llm`. A driver unload/reload
   requires `--module-cycle --yes` and root.

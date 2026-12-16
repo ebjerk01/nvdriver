@@ -2,7 +2,8 @@
 
 1. Run the [driver benchmark](../../docs/DRIVER_BENCHMARK.md) on your GPU.
    Add `--llm` to include llama.cpp measurements. Allow roughly 2 GB of
-   downloads on the first run and several minutes of extra runtime.
+   downloads on the first run and several minutes of extra runtime. Compiling
+   llama.cpp from source needs a separate `--allow-source-build`.
    If you have a stock capture, run both drivers with matching settings and
    startup state. A single nvdriver capture is welcome.
 2. Create the local sharing files.
@@ -22,8 +23,9 @@
    and use its requested **Benchmark** field to paste `report.md` and attach
    `result.json`. If the issue form rejects a JSON attachment, use a ZIP.
    For a [field report PR](../../docs/FIELD_REPORTS.md), add `result.json` at
-   `benchmarks/results/<arch>/<gpu-slug>-<YYYYMMDD>.json`, using the path printed
-   by the report command. Regenerate the [results summary](SUMMARY.md) from
+   `benchmarks/results/<arch>/<gpu-slug>-<YYYYMMDD>-<digest>.json`, using the path
+   printed by the report command. The digest comes from the scrubbed result, so
+   a different capture on the same day gets a different name. Regenerate the [results summary](SUMMARY.md) from
    the repository root and include it in the PR.
 
    ```sh

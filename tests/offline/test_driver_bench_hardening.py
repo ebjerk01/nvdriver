@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+import benchmark_results_table as results_table
 import cuda_driver_bench as cuda
 import driver_bench as bench
 import driver_bench_llm as llm
@@ -539,6 +540,34 @@ class CudaWorkerTest(unittest.TestCase):
                 cuda.contention(FakeCuda(), 1, Mock(), True)
         process.join.assert_called_once_with(10)
         process.kill.assert_not_called()
+
+
+class CombinedTableTest(unittest.TestCase):
+    def pair(self, stock_persistence, candidate_persistence):
+        def run(module, persistence, startup, warm):
+            driver = {"module": module, "nvrm_version": "580.1", "module_version": None, "kernel": "7.0",
+                      "device_name": "Test GPU", "cuda_driver_api": 12090, "persistence_mode": persistence,
+                      "nvidia_persistenced": False, "gpu_state": "unknown", "compute_capability": [8, 9]}
+            args = argparse.Namespace(repetitions=3, timeout=30)
+            rows = {"init_us": startup, "warm_context_create_us": warm}
+            metrics = {name: bench.metric(name, [{"value": value, "bytes": None}] * 3, 3)
+                       for name, value in rows.items()}
+            return bench.make_report(args, driver, metrics, [], None)
+
+        runs = [run("nvidia", stock_persistence, 100, 50), run("nvidia_rs", candidate_persistence, 10, 51)]
+        return [(Path("ada/test.json"), runs, 5, None)]
+
+    def test_startup_rows_carry_the_persistence_note_only_when_runs_differ(self):
+        text = results_table.render_combined(self.pair("enabled", "disabled"))
+        init = next(line for line in text.splitlines() if "<th>init_us</th>" in line)
+        warm = next(line for line in text.splitlines() if "<th>warm_context_create_us</th>" in line)
+        self.assertRegex(init, r"0\.100× better <sup>\[1\]</sup>")
+        self.assertNotIn("[1]", warm)
+        self.assertIn("1. Test GPU: Persistence or initialization may differ (stock: persistence enabled, "
+                      "nvidia-persistenced not running, initial GPU state initialized. nvidia_rs: persistence "
+                      "disabled", text)
+        same = results_table.render_combined(self.pair("enabled", "enabled"))
+        self.assertNotIn("Persistence or initialization may differ", same)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ Drop `--llm` if the roughly 2 GB download or several minutes of extra runtime is
 
 Review the files and paste `field-report-benchmark.md` into the report. Add
 the scrubbed `result.json` at the printed path under
-`benchmarks/results/<arch>/` so the Benchmark section link resolves.
+`benchmarks/results/<arch>/` so the Benchmark section link resolves. The file
+name includes a short digest of the scrubbed result, so keep the printed name.
 Regenerate the index with `python3 tools/benchmark_results_table.py`.
 [Contribution and privacy details](../benchmarks/results/README.md)
