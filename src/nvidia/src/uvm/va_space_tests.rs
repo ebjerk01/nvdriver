@@ -8482,8 +8482,5 @@ fn tools_ioctls_follow_uvm_tools_c() {
         ],
         false,
     );
-    assert_eq!(
-        (result, ioctl::get64(&block, 24)),
-        (status::NO_MEMORY.0, 0)
-    );
+    assert_eq!((result, ioctl::get64(&block, 24)), (status::NO_MEMORY.0, 0));
 }
