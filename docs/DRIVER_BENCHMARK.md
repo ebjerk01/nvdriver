@@ -92,11 +92,16 @@ the weights, KV cache and working buffers.
 
 Files are cached in `${XDG_CACHE_HOME:-~/.cache}/nvdriver-bench` or the folder
 given by `--cache-dir`. The tool creates the cache and everything it extracts
-or builds owner-only. An existing cache or tree that you own is tightened in
-place (group/other write removed, with a one-line notice), which covers caches
-made under a umask of 002. Extracted llama.cpp programs and libraries are
-reused only from such a tree: one with entries owned by someone else, or a
-symlink where a folder is expected, is refused. Downloads can resume and are checked against the size
+or builds owner-only. An existing cache folder that you own is tightened in
+place (group/other write removed, with a one-line notice). Extracted llama.cpp
+programs and libraries are different: a cached tree is reused only if it is
+owned by you and nothing in it is group/other writable. A tree that was
+writable by others is deleted and extracted or built again from the verified
+download, because removing the write bit does not prove its contents are
+unchanged. A tree with entries owned by someone else, a symlinked cache entry,
+or a link that leaves the tree is refused. The lock and partial-download files
+are opened without following symlinks and must be regular files you own.
+Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
 archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful
 fallback records `verified: true`.

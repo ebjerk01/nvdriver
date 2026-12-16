@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 import argparse
+import contextlib
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import multiprocessing
 import os
+import shutil
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -179,28 +182,45 @@ class LlmTrustTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
             archive = cache / "tool.tar.gz"
-            archive.touch()
+            with tarfile.open(archive, "w:gz") as tar:
+                data = b"fresh"
+                member = tarfile.TarInfo("bin/llama-bench")
+                member.size, member.mode = len(data), 0o755
+                tar.addfile(member, io.BytesIO(data))
             dest = cache / "tool.tar.gz-ab"
             (dest / "bin").mkdir(parents=True)
             program = dest / "bin" / "llama-bench"
-            program.touch(mode=0o755)
+            program.write_text("planted")
+            program.chmod(0o755)
+            (dest / "bin").chmod(0o755)
+            dest.chmod(0o755)
             with patch.object(llm, "fetch", return_value=(archive, {"sha256": "ab"})):
                 self.assertEqual(llm.cached_archive("cuda", cache, True, Mock(), cache)[0], dest)
+                self.assertEqual(program.read_text(), "planted")  # private: reused as it is
+                # Once group-writable, its contents are not trusted again by chmod alone.
                 program.chmod(0o775)
-                (dest / "bin").chmod(0o775)
                 with patch.object(llm.sys, "stderr", new=io.StringIO()) as err:
                     llm.cached_archive("cuda", cache, True, Mock(), cache)
-                self.assertEqual((program.stat().st_mode & 0o777, (dest / "bin").stat().st_mode & 0o777),
-                                 (0o755, 0o755))
-                self.assertEqual(err.getvalue().count("Tightened"), 1)
+                self.assertEqual(program.read_text(), "fresh")
+                self.assertEqual(program.stat().st_mode & 0o022, 0)
+                self.assertIn("rebuilt from the verified", err.getvalue())
                 (dest / "escape").symlink_to("/etc")
                 with self.assertRaisesRegex(RuntimeError, "not private"):
                     llm.cached_archive("cuda", cache, True, Mock(), cache)
                 (dest / "escape").unlink()
                 # A tree owned by someone else is refused even in a private cache.
-                with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
+                with patch.object(llm, "cache_lock", lambda *a: contextlib.nullcontext()), \
+                        patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
                     with self.assertRaisesRegex(RuntimeError, "not private"):
                         llm.cached_archive("cuda", cache, True, Mock(), cache)
+                # A symlinked cache entry is refused, whatever its target looks like.
+                target = cache / "elsewhere"
+                shutil.copytree(dest, target)
+                shutil.rmtree(dest)
+                dest.symlink_to(target)
+                with self.assertRaisesRegex(RuntimeError, "not private"):
+                    llm.cached_archive("cuda", cache, True, Mock(), cache)
+                self.assertTrue(dest.is_symlink())
 
     def test_cached_source_build_is_reused_only_when_private(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,10 +233,25 @@ class LlmTrustTest(unittest.TestCase):
             options = {"cache_dir": cache, "staging_dir": cache, "offline": True}
             self.assertEqual(llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock()).origin,
                              "cuda-source")
+            # A build that was group/other writable is rebuilt, not just chmod'ed.
             (dest / "bin" / "llama-bench").chmod(0o757)
-            llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
-            self.assertEqual((dest / "bin" / "llama-bench").stat().st_mode & 0o777, 0o755)
-            with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1), \
+            with patch.object(llm.shutil, "which", return_value=None), \
+                    patch.object(llm.sys, "stderr", new=io.StringIO()) as err, \
+                    self.assertRaisesRegex(llm.Skip, "nvcc is unavailable"):
+                llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
+            self.assertFalse(dest.exists())
+            self.assertIn("rebuilt from the verified", err.getvalue())
+
+    def test_source_build_foreign_owner_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            dest = cache / f"llama-{llm.TAG}-sm70-{llm.MANIFEST['source'].sha256[:12]}"
+            for name in ("llama-bench", "llama-completion"):
+                (dest / "bin").mkdir(parents=True, exist_ok=True)
+                (dest / "bin" / name).touch(mode=0o755)
+            options = {"cache_dir": cache, "staging_dir": cache, "offline": True}
+            with patch.object(llm, "cache_lock", lambda *a: contextlib.nullcontext()), \
+                    patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1), \
                     self.assertRaisesRegex(RuntimeError, "not private"):
                 llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
 
@@ -238,8 +273,78 @@ class LlmTrustTest(unittest.TestCase):
                 return info
 
             with patch.object(Path, "lstat", lambda self, **kw: foreign(self)):
-                self.assertFalse(llm.trusted_tree(tree))
+                self.assertEqual(llm.tree_state(tree), "foreign")
             self.assertEqual(program.stat().st_mode & 0o777, 0o775)
+
+    def test_lock_file_is_never_a_followed_symlink_or_foreign_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            victim = Path(tmp) / "victim"
+            victim.write_text("keep")
+            victim.chmod(0o644)
+            llm.private_dir(cache)
+            (cache / "x.lock").symlink_to(victim)
+            with self.assertRaisesRegex(llm.Skip, "lock file"), llm.cache_lock(cache, "x"):
+                self.fail("lock must not be taken through a symlink")
+            self.assertEqual((victim.read_text(), victim.stat().st_mode & 0o777), ("keep", 0o644))
+            (cache / "x.lock").unlink()
+            (cache / "x.lock").touch()
+            with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1), \
+                    self.assertRaisesRegex(llm.Skip, "lock file"), llm.cache_lock(cache, "x"):
+                self.fail("a foreign lock file must be refused")
+            with llm.cache_lock(cache, "x"):
+                pass
+
+    def test_part_file_is_never_a_followed_symlink_or_foreign_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim"
+            victim.write_text("keep")
+            part = Path(tmp) / "m.gguf.part"
+            part.symlink_to(victim)
+            pin = llm.Artifact("m.gguf", "https://example.invalid/m", None, None)
+            with patch.object(llm, "urlopen") as opened:
+                with self.assertRaises(OSError):
+                    llm.resume_download(pin, part)
+                opened.assert_not_called()
+            self.assertEqual(victim.read_text(), "keep")
+            part.unlink()
+            part.write_text("old")
+            with patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1), \
+                    patch.object(llm, "urlopen") as opened:
+                with self.assertRaisesRegex(PermissionError, "owned by this user"):
+                    llm.resume_download(pin, part)
+                opened.assert_not_called()
+            self.assertEqual(part.read_text(), "old")
+
+    def test_valid_part_file_still_resumes_and_restarts(self):
+        class Response:
+            def __init__(self, status, body, headers):
+                self.status, self.headers, self._body = status, headers, io.BytesIO(body)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size):
+                return self._body.read(size)
+
+        pin = llm.Artifact("m.gguf", "https://example.invalid/m", 10, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "m.gguf.part"
+            part.write_bytes(b"abcd")
+            resumed = Response(206, b"efghij", {"Content-Range": "bytes 4-9/10"})
+            with patch.object(llm, "urlopen", return_value=resumed), \
+                    patch.object(llm.sys, "stderr", new=io.StringIO()):
+                llm.resume_download(pin, part)
+            self.assertEqual(part.read_bytes(), b"abcdefghij")
+            part.write_bytes(b"zzzz")
+            restarted = Response(200, b"0123456789", {})
+            with patch.object(llm, "urlopen", return_value=restarted), \
+                    patch.object(llm.sys, "stderr", new=io.StringIO()):
+                llm.resume_download(pin, part)
+            self.assertEqual((part.read_bytes(), part.stat().st_mode & 0o777), (b"0123456789", 0o600))
 
     def test_new_cache_and_trees_are_owner_only_whatever_the_umask(self):
         old = os.umask(0o002)

@@ -129,28 +129,32 @@ def private_dir(path):
         print(f"Tightened {path} to owner-only write", file=sys.stderr, flush=True)
 
 
-def trusted_tree(path):
-    """Accept a tree this user owns, tightening group/other write in place."""
+def tree_state(path):
+    """Classify a cached tree without changing it.
+
+    "private": owned by this user with no group/other write anywhere.
+    "writable": owned by this user, but something in it is or was writable by
+    others, so its contents can no longer be vouched for.
+    "foreign": not a real directory, owned by someone else, or has a link that
+    leaves the tree.
+    """
     owner = os.geteuid()
-    root = Path(path).resolve()
-    tightened = False
+    root = Path(path)
+    if root.is_symlink() or not root.is_dir():
+        return "foreign"
+    resolved = root.resolve()
+    state = "private"
     for current, directories, files in os.walk(path):
         for entry in (Path(current), *(Path(current, name) for name in (*directories, *files))):
             info = entry.lstat()
             if info.st_uid != owner:
-                return False
+                return "foreign"
             if stat.S_ISLNK(info.st_mode):
-                if not entry.resolve().is_relative_to(root):
-                    return False
+                if not entry.resolve().is_relative_to(resolved):
+                    return "foreign"
             elif info.st_mode & 0o022:
-                try:
-                    tighten(entry, info)
-                except OSError:
-                    return False
-                tightened = True
-    if tightened:
-        print(f"Tightened {path} to owner-only write", file=sys.stderr, flush=True)
-    return True
+                state = "writable"
+    return state
 
 
 def secure_tree(path):
@@ -166,19 +170,49 @@ def secure_tree(path):
     Path(path).chmod(0o700)
 
 
-def require_trusted(path):
-    if not trusted_tree(path):
-        raise RuntimeError(f"{path} is not private to this user, so its programs will not be run. "
-                           "Remove it and run again")
+def reusable_tree(path):
+    """True if a cached tree may be run as it is, False if it was removed.
+
+    A tree that was ever group/other writable is not made trustworthy by
+    removing the write bits, so it is deleted and the caller rebuilds it from
+    the hash-verified archive.
+    """
+    state = tree_state(path)
+    if state == "foreign":
+        raise RuntimeError(f"{path} is not private to this user (owner, symlink or location), "
+                           "so its programs will not be run. Remove it and run again")
+    if state == "writable":
+        print(f"Removing {path}: it was writable by others, so it is rebuilt from the "
+              "verified download", file=sys.stderr, flush=True)
+        shutil.rmtree(path)
+        return False
+    return True
+
+
+def open_owned(path, flags):
+    """Open a regular file this user owns without following a final symlink."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        os.close(fd)
+        raise PermissionError(f"{path} is not a regular file owned by this user")
+    return fd
 
 
 @contextmanager
 def cache_lock(cache, name):
     private_dir(cache)
-    with (cache / f"{name}.lock").open("a") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fd = open_owned(cache / f"{name}.lock", os.O_RDWR | os.O_CREAT)
+    except OSError as exc:
+        raise Skip(f"{cache / (name + '.lock')} cannot be used as a lock file ({exc}). "
+                   "Remove it or choose another --cache-dir") from exc
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(fd)
 
 
 def download_progress(name, size, expected):
@@ -187,9 +221,16 @@ def download_progress(name, size, expected):
 
 
 def resume_download(pin, part):
-    offset = part.stat().st_size if part.exists() else 0
-    if pin.size is not None and offset == pin.size:
-        return
+    # A pre-planted symlink or foreign file is refused before anything is
+    # truncated, appended to or chmod'ed.
+    with os.fdopen(open_owned(part, os.O_RDWR | os.O_CREAT), "r+b") as stream:
+        offset = os.fstat(stream.fileno()).st_size
+        if pin.size is not None and offset == pin.size:
+            return
+        fetch_into(pin, part, stream, offset)
+
+
+def fetch_into(pin, part, stream, offset):
     headers = {"Range": f"bytes={offset}-"} if offset else {}
     with urlopen(Request(pin.url, headers=headers), timeout=20) as response:
         if response.status == 206:
@@ -209,17 +250,18 @@ def resume_download(pin, part):
             raise RuntimeError(f"{pin.name}: unexpected HTTP status {response.status}")
         download_progress(pin.name, offset, total)
         next_update = time.monotonic() + 2
-        with part.open("ab" if offset else "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            while chunk := response.read(MIB):
-                stream.write(chunk)
-                offset += len(chunk)
-                if total is not None and offset > total:
-                    part.unlink()
-                    raise RuntimeError(f"{pin.name}: download exceeds expected size")
-                if time.monotonic() >= next_update:
-                    download_progress(pin.name, offset, total)
-                    next_update = time.monotonic() + 2
+        os.fchmod(stream.fileno(), 0o600)
+        stream.truncate(offset)  # 0 when the server ignored Range
+        stream.seek(offset)
+        while chunk := response.read(MIB):
+            stream.write(chunk)
+            offset += len(chunk)
+            if total is not None and offset > total:
+                part.unlink()
+                raise RuntimeError(f"{pin.name}: download exceeds expected size")
+            if time.monotonic() >= next_update:
+                download_progress(pin.name, offset, total)
+                next_update = time.monotonic() + 2
         download_progress(pin.name, offset, total)
         if total is not None and offset < total:
             raise HTTPException(f"short download ({offset}/{total} bytes). Partial file kept for retry")
@@ -332,9 +374,7 @@ def cached_archive(key, cache, offline, report_artifact, staging_root):
     archive, info = fetch(key, cache, offline, report_artifact)
     dest = cache / f"{archive.name}-{info['sha256']}"
     with cache_lock(cache, dest.name):
-        if dest.is_dir():
-            require_trusted(dest)
-        else:
+        if not (os.path.lexists(dest) and reusable_tree(dest)):
             with tempfile.TemporaryDirectory(dir=staging_root) as staging:
                 tree = Path(staging) / "tree"
                 tree.mkdir(mode=0o700)
@@ -388,8 +428,7 @@ def build_cuda(device, options, command, report_artifact):
     dest = cache / f"llama-{TAG}-sm{arch}-{source_hash[:12]}"
     with cache_lock(cache, dest.name):
         runtime = runtime_in(dest / "bin", TAG, "cuda-source")
-        if runtime:
-            require_trusted(dest)
+        if runtime and reusable_tree(dest):
             info = loads((dest / "source.json").read_text())
             report_artifact("source", info)
             return runtime
