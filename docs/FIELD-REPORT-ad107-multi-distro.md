@@ -19,12 +19,12 @@ Two files are not in a plain checkout of this `master`; get them from the reposi
   ```sh
   sed -n '/^write_ptx() {/,/^EOF$/{/^write_ptx() {$/d;/^    cat > /d;/^EOF$/d;p}' tools/ada_single_gpu_trial.sh > native_hello.ptx
   ```
-- `driver_bench.py` comes from #1644 as `tools/driver_bench.py` (with `tools/driver_bench_llm.py`). Until that is merged:
+- `driver_bench.py` comes from #1644 and imports several other files under `tools/` from that PR. Until it is merged, run it from a separate worktree of the PR; it does not need the module sources of that worktree:
   ```sh
-  git fetch origin pull/1644/head && git checkout FETCH_HEAD -- tools/driver_bench.py tools/driver_bench_llm.py
+  git fetch origin pull/1644/head && git worktree add ../nvdriver-bench FETCH_HEAD
   ```
 
-The commands below run from the repository root, so the benchmark is called as `tools/driver_bench.py`.
+The commands below run from the repository root; the benchmark is called from that worktree as `../nvdriver-bench/tools/driver_bench.py`.
 
 ```sh
 make modules -j8
@@ -33,8 +33,8 @@ sh tools/test_kernel_unit.sh
 sudo NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh kernel-open/nvidia_rs.ko uvm_sysfs_compat=1 runtime_engines=1
 nvidia-smi
 cc -O2 tools/cuda_parity_suite.c -ldl -o suite && ./suite native_hello.ptx 0000:01:00.0
-python3 tools/driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
-python3 tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
+python3 ../nvdriver-bench/tools/driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
+python3 ../nvdriver-bench/tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
 ```
 
 ### Matrix `[O]`
