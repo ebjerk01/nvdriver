@@ -288,14 +288,16 @@ class LlmTrustTest(unittest.TestCase):
                 member = tarfile.TarInfo("bin/llama-bench")
                 member.size, member.mode = len(data), 0o755
                 tar.addfile(member, io.BytesIO(data))
-            dest = cache / "tool.tar.gz-ab"
+            data = archive.read_bytes()
+            info = {"sha256": llm.hashlib.sha256(data).hexdigest(), "size": len(data)}
+            dest = cache / f"tool.tar.gz-{info['sha256']}"
             (dest / "bin").mkdir(parents=True)
             program = dest / "bin" / "llama-bench"
             program.write_text("planted")
             program.chmod(0o755)
             (dest / "bin").chmod(0o755)
             dest.chmod(0o755)
-            with patch.object(llm, "fetch", return_value=(archive, {"sha256": "ab"})):
+            with patch.object(llm, "fetch", return_value=(archive, info)):
                 self.assertEqual(llm.cached_archive("cuda", cache, True, Mock(), cache)[0], dest)
                 self.assertEqual(program.read_text(), "planted")  # private: reused as it is
                 # Once group-writable, its contents are not trusted again by chmod alone.
@@ -395,6 +397,59 @@ class LlmTrustTest(unittest.TestCase):
                 self.fail("a foreign lock file must be refused")
             with llm.cache_lock(cache, "x"):
                 pass
+
+    @staticmethod
+    def tool_archive(path, text):
+        with tarfile.open(path, "w:gz") as tar:
+            data = text.encode()
+            member = tarfile.TarInfo("bin/llama-bench")
+            member.size, member.mode = len(data), 0o755
+            tar.addfile(member, io.BytesIO(data))
+        return path.read_bytes()
+
+    def test_archive_is_extracted_from_the_bytes_that_were_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = self.tool_archive(root / "good.tar.gz", "verified")
+            bad = self.tool_archive(root / "bad.tar.gz", "planted")
+            pin = llm.Artifact("tool.tar.gz", "https://example.invalid/tool", len(good),
+                               llm.hashlib.sha256(good).hexdigest())
+            real_extract = llm.extract
+            for swap in ("before_extract", "after_hash", "symlink"):
+                cache, stage = root / swap / "cache", root / swap / "stage"
+                llm.private_dir(cache)
+                stage.mkdir(mode=0o700)
+                final = cache / pin.name
+                report = Mock()
+                if swap == "symlink":
+                    # A verified-looking file outside the cache stays changeable
+                    # by whoever owns it, so the entry is refused, not followed.
+                    (root / swap / "elsewhere").write_bytes(good)
+                    final.symlink_to(root / swap / "elsewhere")
+                else:
+                    final.write_bytes(good)
+                if swap == "after_hash":
+                    report.side_effect = lambda *a: final.write_bytes(bad)
+
+                def swapping(path, directory):
+                    if swap == "before_extract":
+                        final.write_bytes(bad)
+                    return real_extract(path, directory)
+
+                with self.subTest(swap=swap), patch.dict(llm.MANIFEST, {"cuda": pin}), \
+                        patch.object(llm, "extract", side_effect=swapping):
+                    if swap == "before_extract":
+                        dest, _ = llm.cached_archive("cuda", cache, True, report, stage)
+                        self.assertEqual((dest / "bin" / "llama-bench").read_text(), "verified")
+                    elif swap == "after_hash":
+                        with self.assertRaisesRegex(RuntimeError, "changed after it was verified"):
+                            llm.cached_archive("cuda", cache, True, report, stage)
+                        self.assertFalse((cache / f"{pin.name}-{pin.sha256}").exists())
+                    else:
+                        with self.assertRaisesRegex(llm.Skip, "not a regular file owned by this user"):
+                            llm.cached_archive("cuda", cache, True, report, stage)
+                        report.assert_not_called()
+                        self.assertTrue(final.is_symlink())
 
     def test_part_file_is_never_a_followed_symlink_or_foreign_file(self):
         with tempfile.TemporaryDirectory() as tmp:

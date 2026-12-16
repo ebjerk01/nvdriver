@@ -199,6 +199,27 @@ def open_owned(path, flags):
     return fd
 
 
+def read_owned(path, copy=None):
+    """Hash a cached file through one descriptor that did not follow a symlink.
+
+    With copy, the same bytes are written there, so a caller can use exactly
+    what was hashed instead of reopening the cache entry by its name.
+    """
+    try:
+        fd = open_owned(path, os.O_RDONLY)
+    except OSError as exc:
+        raise Skip(f"{path} is not a regular file owned by this user ({exc}). "
+                   "Remove it or choose another --cache-dir") from exc
+    digest, size = hashlib.sha256(), 0
+    with os.fdopen(fd, "rb") as stream:
+        while chunk := stream.read(MIB):
+            digest.update(chunk)
+            size += len(chunk)
+            if copy is not None:
+                copy.write(chunk)
+    return size, digest.hexdigest()
+
+
 @contextmanager
 def cache_lock(cache, name):
     private_dir(cache)
@@ -276,7 +297,7 @@ def fetch(key, cache, offline, report_artifact):
             final.unlink(missing_ok=True)
             part.unlink(missing_ok=True)
             raise RuntimeError(f"{pin.name}: no pinned SHA-256. Removed any cached files")
-        if not final.is_file():
+        if not os.path.lexists(final):
             if offline:
                 raise Skip(f"missing {pin.name}. Fetch {pin.url} and place it in {cache}")
             if pin.size is not None and part.exists() and part.stat().st_size > pin.size:
@@ -285,9 +306,8 @@ def fetch(key, cache, offline, report_artifact):
                 resume_download(pin, part)
             except (OSError, HTTPException) as exc:
                 raise Skip(f"could not download {pin.name} from {pin.url}: {exc}") from exc
-        candidate = final if final.is_file() else part
-        size = candidate.stat().st_size
-        computed = sha256(candidate)
+        candidate = final if os.path.lexists(final) else part
+        size, computed = read_owned(candidate)
         verified = computed == pin.sha256 and (pin.size is None or size == pin.size)
         record = {"name": pin.name, "size": size, "sha256": computed, "verified": verified}
         report_artifact(key, record)
@@ -376,9 +396,17 @@ def cached_archive(key, cache, offline, report_artifact, staging_root):
     with cache_lock(cache, dest.name):
         if not (os.path.lexists(dest) and reusable_tree(dest)):
             with tempfile.TemporaryDirectory(dir=staging_root) as staging:
+                # Extract a private copy of the bytes hashed here, not the
+                # cache entry, which could change after it was verified.
+                snapshot = Path(staging) / "archive"
+                with open(snapshot, "xb") as copy:
+                    size, computed = read_owned(archive, copy)
+                if computed != info["sha256"] or size != info["size"]:
+                    raise RuntimeError(f"{archive.name} changed after it was verified "
+                                       f"(now {size} bytes, {computed}). Run again")
                 tree = Path(staging) / "tree"
                 tree.mkdir(mode=0o700)
-                extract(archive, tree)
+                extract(snapshot, tree)
                 secure_tree(tree)
                 tree.replace(dest)
     return dest, info

@@ -125,8 +125,10 @@ owned by you and nothing in it is group/other writable. A tree that was
 writable by others is deleted and extracted or built again from the verified
 download, because removing the write bit does not prove its contents are
 unchanged. A tree with entries owned by someone else, a symlinked cache entry,
-or a link that leaves the tree is refused. The lock and partial-download files
-are opened without following symlinks and must be regular files you own.
+or a link that leaves the tree is refused. The lock, partial-download and
+downloaded files are opened without following symlinks and must be regular
+files you own. An archive is extracted from a private copy made while it is
+hashed, never by reopening the cache entry after it was verified.
 Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
 archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful
