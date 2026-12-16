@@ -95,6 +95,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_lock_is_contended() -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -247,7 +248,13 @@ pub(crate) struct PciInfo {
     pub pad2: [u8; 5],
     /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
     pub console_fb_size: u64,
+    pub pf0_device_control2: u32,
+    pub chipset_l1ss_enable: u32,
+    pub pcie_atomics_cpl_dev_cap_mask: u32,
+    pub pad3: u32,
+    pub pcie_atomics_op_mask: u64,
 }
+const _: () = assert!(core::mem::size_of::<PciInfo>() == 200);
 
 // ---- logging: a static message and up to four values ----
 
@@ -285,11 +292,41 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
-/// so fast GSP-RM RPCs complete without scheduler sleep latency, then `sleep_us(20)`.
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
+const RPC_SPIN_NS: u64 = 200_000;
+/// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
+/// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
+
+#[inline]
+const fn rpc_spin_should_continue(elapsed_ns: u64, lock_contended: bool) -> bool {
+    if elapsed_ns < RPC_CONTENDED_SPIN_NS {
+        true
+    } else if elapsed_ns < RPC_SPIN_NS {
+        !lock_contended
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn keep_rpc_spinning(now: u64, start: u64) -> bool {
+    let elapsed = now.saturating_sub(start);
+    if elapsed < RPC_CONTENDED_SPIN_NS {
+        return true;
+    }
+    if elapsed >= RPC_SPIN_NS {
+        return false;
+    }
+    rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
+}
+
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
+/// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let start = now_ns();
-    let spin_end = start + 250_000;
     let end = start + us * 1000;
     loop {
         if cond() {
@@ -299,7 +336,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if now > end {
             return cond();
         }
-        if now < spin_end {
+        if keep_rpc_spinning(now, start) {
             for _ in 0..16 {
                 core::hint::spin_loop();
                 if cond() {
@@ -687,6 +724,8 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
+    /// R620 OOMRPT input: retained with the firmware DMA context until quiescence.
+    oom_report: DmaBuf,
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
@@ -1853,6 +1892,7 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        self.append_oom_report(args, LOGS_GMC.len() + 1)?;
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -1876,6 +1916,45 @@ impl Ga10xGsp {
             u64::from(q.count),
         );
         Ok(())
+    }
+
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
+    /// Keep failures fatal here: this release's Turing RM unconditionally queries
+    /// the normal OOMRPT region. A successful boot without the input is not valid.
+    /// Other release profiles retain their current input contract until reviewed.
+    #[inline(never)]
+    fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
+        if !self.gmc
+            || !core::ptr::eq(
+                nv_rs_core::profile::current(),
+                &nv_rs_core::profile::v620_85_02::PROFILE,
+            )
+        {
+            return Ok(());
+        }
+        self.oom_report
+            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        // Preserve the argument page while initializing every byte. Publish only
+        // after the coherent backing's full fence succeeds. Partial allocations
+        // remain owned by self.dma and use the existing checked fini path.
+        let zeros = unsafe {
+            core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
+        };
+        fw::zero(zeros);
+        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+            self.oom_report.write(&mut self.dma, offset, zeros)?;
+        }
+        self.dma
+            .flush_backing(&self.oom_report.backing)
+            .map_err(|e| e.0)?;
+        fw::write_libos_arg(
+            args,
+            index,
+            fw::libos_id8(b"OOMRPT"),
+            self.oom_report.addr(),
+            fw::GSP_OOM_REPORT_BYTES,
+        )
+        .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -3008,10 +3087,10 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        // Spin-poll first (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 20 ms so
-        // runtime alloc/control/ctx RPCs complete without scheduler `usleep_range` wakeup
-        // latency, then fall back to `sleep_us(20)` on long stalls/boot waits.
-        let spin_end = now_ns() + 20_000_000;
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
+        // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
+        let start = now_ns();
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -3034,7 +3113,7 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            if now < spin_end {
+            if keep_rpc_spinning(now, start) {
                 for _ in 0..8 {
                     core::hint::spin_loop();
                 }
@@ -4475,6 +4554,7 @@ impl Ga10xGsp {
             b.free(dma);
         }
         self.rm_state_monitor.free(dma);
+        self.oom_report.free(dma);
     }
 
     pub(crate) fn release_os(&mut self) {
@@ -5235,6 +5315,76 @@ impl Ga10xGsp {
         }
     }
 
+    /// Builds the `gsp_gmc::SystemInfo` payload matching Stock `_kgspEncodeSystemInfo`
+    /// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:6085-6207`).
+    fn build_system_info_gmc(
+        info: &PciInfo,
+        fw_family: GspFirmwareChipFamily,
+        primary: bool,
+    ) -> gsp_gmc::SystemInfo<'static> {
+        let (mirror_base, mirror_size) = fw::pci_config_mirror_for_family(fw_family);
+        let bdf = (u64::from(info.domain) << 32)
+            | u64::from(info.dev_id & 0xff00)
+            | u64::from((info.dev_id >> 3) & 0x1f);
+        gsp_gmc::SystemInfo {
+            pci_device_id: u32::from(info.device) << 16 | u32::from(info.vendor),
+            pci_sub_device_id: u32::from(info.subsystem_device) << 16
+                | u32::from(info.subsystem_vendor),
+            pci_revision_id: u32::from(info.revision),
+            gpu_phys_addr: info.bar[0],
+            gpu_phys_fb_addr: info.bar[1],
+            gpu_phys_inst_addr: info.bar[3],
+            // GPU_PHYS_IO_ADDR is `busInfo.gpuPhysIoAddr` = `GPUATTACHARG.ioPhysAddr`, which the Linux open RM never
+            // sets (580 and 615 alike): 0, and GSP-RM reports BAR 3's offset as 0 (NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO)
+            // as on stock
+            gpu_phys_io_addr: 0,
+            nv_domain_bus_device_func: bdf,
+            host_arch: if cfg!(target_arch = "aarch64") { 4 } else { 1 },
+            host_os_type: 1, // NVGMC_SI_HOST_OS_TYPE_UNIX
+            bif: Some(gsp_gmc::Bif {
+                pci_config_mirror_base: mirror_base,
+                pci_config_mirror_size: mirror_size,
+                flr_supported: info.flr_supported != 0,
+                bar0_64b_supported: info.bar0_64b != 0,
+                chipset_l1ss_enable: info.chipset_l1ss_enable,
+                pf0_device_control2: info.pf0_device_control2,
+                link_cap: info.link_cap,
+                pcie_atomics_op_mask: info.pcie_atomics_op_mask,
+                pcie_atomics_cpl_dev_cap_mask: info.pcie_atomics_cpl_dev_cap_mask,
+                ..gsp_gmc::Bif::default()
+            }),
+            max_user_va: info.max_user_va,
+            core_logic: Some(gsp_gmc::CoreLogic {
+                flags: 1, // clPdbProperties bit 0, as on the 580 path
+                fhb: gsp_gmc::BusInfo {
+                    device_id: info.fhb_device_id,
+                    vendor_id: info.fhb_vendor_id,
+                    subdevice_id: info.fhb_subdevice_id,
+                    subvendor_id: info.fhb_subvendor_id,
+                    revision_id: info.fhb_revision_id,
+                },
+                ..gsp_gmc::CoreLogic::default()
+            }),
+            host_page_size: info.page_size as u32,
+            hypervisor_type: info.hypervisor_type.min(OS_HYPERVISOR_UNKNOWN),
+            gpu_behind_bridge: info.behind_bridge != 0,
+            upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
+            upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
+            upstream_address_valid: info.upstream_address_valid != 0,
+            is_passthru: info.is_passthru != 0,
+            is_primary: primary,
+            console_mem_size: gsp_gmc::reserved_console_size(
+                info.console_fb_size,
+                info.primary_vga != 0,
+            ),
+            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(fw_family),
+            driver_version: gsp_gmc::driver_version(),
+            driver_changelist: gsp_gmc::driver_changelist(),
+            registry: &REGISTRY_GMC,
+            ..gsp_gmc::SystemInfo::default()
+        }
+    }
+
     /// `_kgspEncodeSystemInfo` input from this GPU, encoded as NVKV at `ELEM_GMC_DATA`; returns the word count.
     /// ACPI method data is not sent (GSP-RM then treats it as invalid; desktop boards without a mux).
     #[inline(never)]
@@ -5255,53 +5405,7 @@ impl Ga10xGsp {
             };
             b.get()[0x380] != 0
         };
-        let (mirror_base, mirror_size) = fw::pci_config_mirror_for_family(self.fw_family);
-        let bdf = (u64::from(info.domain) << 32)
-            | u64::from(info.dev_id & 0xff00)
-            | u64::from((info.dev_id >> 3) & 0x1f);
-        let s = gsp_gmc::SystemInfo {
-            pci_device_id: u32::from(info.device) << 16 | u32::from(info.vendor),
-            pci_sub_device_id: u32::from(info.subsystem_device) << 16
-                | u32::from(info.subsystem_vendor),
-            pci_revision_id: u32::from(info.revision),
-            gpu_phys_addr: info.bar[0],
-            gpu_phys_fb_addr: info.bar[1],
-            gpu_phys_inst_addr: info.bar[3],
-            // GPU_PHYS_IO_ADDR is `busInfo.gpuPhysIoAddr` = `GPUATTACHARG.ioPhysAddr`, which the Linux open RM never
-            // sets (580 and 615 alike): 0, and GSP-RM reports BAR 3's offset as 0 (NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO)
-            // as on stock
-            gpu_phys_io_addr: 0,
-            nv_domain_bus_device_func: bdf,
-            host_arch: if cfg!(target_arch = "aarch64") { 4 } else { 1 },
-            host_os_type: 1, // NVGMC_SI_HOST_OS_TYPE_UNIX
-            bif: Some(gsp_gmc::Bif {
-                pci_config_mirror_base: mirror_base,
-                pci_config_mirror_size: mirror_size,
-                flr_supported: info.flr_supported != 0,
-                bar0_64b_supported: info.bar0_64b != 0,
-                link_cap: info.link_cap,
-                ..gsp_gmc::Bif::default()
-            }),
-            max_user_va: info.max_user_va,
-            core_logic: Some(gsp_gmc::CoreLogic {
-                flags: 1, // clPdbProperties bit 0, as on the 580 path
-                ..gsp_gmc::CoreLogic::default()
-            }),
-            host_page_size: info.page_size as u32,
-            hypervisor_type: OS_HYPERVISOR_UNKNOWN,
-            gpu_behind_bridge: info.behind_bridge != 0,
-            is_passthru: info.is_passthru != 0,
-            is_primary: primary,
-            console_mem_size: gsp_gmc::reserved_console_size(
-                info.console_fb_size,
-                info.primary_vga != 0,
-            ),
-            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(self.fw_family),
-            driver_version: gsp_gmc::driver_version(),
-            driver_changelist: gsp_gmc::driver_changelist(),
-            registry: &REGISTRY_GMC,
-            ..gsp_gmc::SystemInfo::default()
-        };
+        let s = Self::build_system_info_gmc(&info, self.fw_family, primary);
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
         // release still reads them is not verified, so they are not sent; say so when one was asked for
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
@@ -6237,4 +6341,99 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+#[test]
+fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
+    let info = PciInfo {
+        bar: [0xfe00_0000, 0x10_0000_0000, 0, 0x12_0000_0000, 0, 0],
+        bar_len: [0x100_0000, 0x1_0000_0000, 0, 0x200_0000, 0, 0],
+        vendor: 0x10de,
+        device: 0x2704,
+        subsystem_vendor: 0x10de,
+        subsystem_device: 0x16bc,
+        revision: 0xa1,
+        flr_supported: 1,
+        bar0_64b: 1,
+        behind_bridge: 1,
+        dev_id: 0x0100,
+        max_user_va: 0x0000_7fff_ffff_f000,
+        page_size: 4096,
+        domain: 0,
+        link_cap: 0x0043_e844,
+        hypervisor_type: 3, // KVM
+        is_passthru: 1,
+        upstream_l0s_unsupported: 1,
+        upstream_l1_unsupported: 1,
+        upstream_address_valid: 1,
+        fhb_revision_id: 0x07,
+        fhb_device_id: 0x14d8,
+        fhb_vendor_id: 0x1022,
+        fhb_subdevice_id: 0x14d8,
+        fhb_subvendor_id: 0x1022,
+        primary_vga: 1,
+        console_fb_size: 0x0100_0000,
+        pf0_device_control2: 0x0000_0050,
+        chipset_l1ss_enable: 0x0000_000f,
+        pcie_atomics_cpl_dev_cap_mask: 0x7f,
+        pcie_atomics_op_mask: 0x7,
+        ..PciInfo::default()
+    };
+    let s = Ga10xGsp::build_system_info_gmc(&info, GspFirmwareChipFamily::Ad10x, true);
+    assert!(s.gpu_behind_bridge);
+    assert!(s.upstream_l0s_unsupported);
+    assert!(s.upstream_l1_unsupported);
+    assert!(s.upstream_address_valid);
+    assert_eq!(s.hypervisor_type, 3);
+    assert!(s.is_passthru);
+    assert!(s.is_primary);
+    assert_eq!(
+        s.console_mem_size,
+        gsp_gmc::reserved_console_size(info.console_fb_size, true)
+    );
+    let bif = s.bif.expect("bif populated");
+    assert_eq!(bif.pf0_device_control2, 0x0000_0050);
+    assert_eq!(bif.chipset_l1ss_enable, 0x0000_000f);
+    assert_eq!(bif.pcie_atomics_cpl_dev_cap_mask, 0x7f);
+    assert_eq!(bif.pcie_atomics_op_mask, 0x7);
+    assert_eq!(bif.link_cap, 0x0043_e844);
+    assert!(bif.flr_supported);
+    assert!(bif.bar0_64b_supported);
+    let cl = s.core_logic.expect("core_logic populated");
+    assert_eq!(cl.flags, 1);
+    assert_eq!(cl.fhb.vendor_id, 0x1022);
+    assert_eq!(cl.fhb.device_id, 0x14d8);
+    assert_eq!(cl.fhb.subvendor_id, 0x1022);
+    assert_eq!(cl.fhb.subdevice_id, 0x14d8);
+    assert_eq!(cl.fhb.revision_id, 0x07);
+
+    // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
+    let mut bare = info;
+    bare.hypervisor_type = 99;
+    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, GspFirmwareChipFamily::Ad10x, false);
+    assert_eq!(s_bare.hypervisor_type, OS_HYPERVISOR_UNKNOWN);
+
+    // Encodes cleanly through gsp_gmc::encode_system_info into a standard NVKV buffer.
+    let mut buf = [0u8; 4096];
+    let words = gsp_gmc::encode_system_info(&mut buf, &s).expect("encode_system_info");
+    assert!(words > 16);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpc_spin_should_continue;
+
+    #[test]
+    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+        assert!(rpc_spin_should_continue(0, false));
+        assert!(rpc_spin_should_continue(0, true));
+        assert!(rpc_spin_should_continue(49_999, true));
+        assert!(!rpc_spin_should_continue(50_000, true));
+        assert!(rpc_spin_should_continue(50_000, false));
+        assert!(rpc_spin_should_continue(199_999, false));
+        assert!(!rpc_spin_should_continue(199_999, true));
+        assert!(!rpc_spin_should_continue(200_000, false));
+        assert!(!rpc_spin_should_continue(200_000, true));
+    }
 }
