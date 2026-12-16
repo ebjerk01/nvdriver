@@ -73,7 +73,11 @@ Before unloading, the test requires that `modinfo` reports the same
 build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
 current parameters under `/sys/module/MODULE/parameters` can be read and passed
 back to `modprobe` (a module with an unreadable or unquotable value is refused,
-unset values are omitted). This narrows the chance that `modprobe` loads a
+unset values are omitted). It also requires a use count of 0
+(`/sys/module/MODULE/refcnt`): a GPU still bound to the driver or an open device
+file keeps the count above 0, `rmmod` would refuse with "in use", and the test
+is refused as `module_in_use` instead. On nvidia_rs a bound GPU holds the count,
+so unbind it first (as `tools/dev_reload.sh` does). This narrows the chance that `modprobe` loads a
 different build under the same name. It does not prevent it, for example when
 a configured install command loads another build, and `srcversion` alone cannot
 tell two builds of the same source apart. The tool cannot read the build-id

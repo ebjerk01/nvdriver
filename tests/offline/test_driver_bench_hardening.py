@@ -30,12 +30,14 @@ def sample(value=20):
 
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None):
+              ids=None, params=None, refcnt=None):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=1, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "nvidia_rs" / "holders").mkdir(parents=True)
+            if refcnt is not None:
+                (root / "nvidia_rs" / "refcnt").write_text(refcnt + "\n")
             with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
                   patch.object(bench.shutil, "which", return_value=True),
                   patch.object(bench, "loaded_module", side_effect=loaded),
@@ -102,6 +104,15 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, _, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC", "ABC"],
                                       params=[["a=1"], ["a=2"]])
         self.assertEqual((problem["code"], problem["driver_state"]), ("module_params_changed", "loaded"))
+
+    def test_cycle_refuses_a_module_in_use_before_rmmod(self):
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
+        run.assert_not_called()
+        self.assertEqual((trials, problem["code"], problem["refcnt"]), ([], "module_in_use", "1"))
+        self.assertIn("unbind the GPU first", bench.describe(problem))
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"], refcnt="0")
+        self.assertIsNone(problem)
+        self.assertEqual(run.call_count, 2)
 
     def test_cycle_refuses_when_parameters_cannot_be_established(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], params=[None])

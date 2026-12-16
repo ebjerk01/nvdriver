@@ -618,6 +618,7 @@ def describe_reason(problem):
         "opt_in_required": "requires --module-cycle --yes as root",
         "tool_missing": f"{problem['operation']} is not installed",
         "module_has_holders": "other kernel modules depend on the active module",
+        "module_in_use": "the module's use count is not 0 (a bound GPU or an open device file), so rmmod would refuse it; unbind the GPU first, as tools/dev_reload.sh does",
         "root_required": "--module-cycle requires root",
         "confirmation_required": "--module-cycle requires --yes",
         "cold_tool_target": "cannot resolve the GPU before timing. Pass --pci-bdf for this cold capture",
@@ -954,6 +955,11 @@ def module_cycle(args, module):
             return [], blocked
         if any((MODULE_ROOT / module / "holders").iterdir()):
             return [], error("module_has_holders", "module cycle")
+        # rmmod needs a use count of 0. A device still bound to the driver or
+        # an open device file keeps it above 0, and rmmod then only says "in use".
+        refcnt = read_optional(MODULE_ROOT / module / "refcnt")
+        if refcnt not in (None, "0"):
+            return [], {**error("module_in_use", "module cycle"), "refcnt": refcnt}
     except (OSError, subprocess.TimeoutExpired):
         return [], error("health_check_failed", "module cycle")
     # modprobe loads by name. Unload only if that name resolves to the running build.
