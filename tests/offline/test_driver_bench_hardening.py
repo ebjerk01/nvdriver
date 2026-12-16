@@ -155,10 +155,16 @@ class LlmTrustTest(unittest.TestCase):
             cache = Path(tmp) / "cache"
             llm.private_dir(cache)
             self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
-            for mode in (0o770, 0o707, 0o777):
+            for mode in (0o770, 0o707, 0o777, 0o775):
                 cache.chmod(mode)
-                with self.subTest(mode=oct(mode)), self.assertRaisesRegex(llm.Skip, "others cannot write"):
+                with self.subTest(mode=oct(mode)), patch.object(llm.sys, "stderr", new=io.StringIO()) as err:
                     llm.private_dir(cache)
+                    self.assertEqual(cache.stat().st_mode & 0o777, mode & ~0o022)
+                    self.assertEqual(err.getvalue().count("Tightened"), 1)
+            cache.chmod(0o775)
+            with patch.object(Path, "chmod", side_effect=PermissionError("no")), \
+                    self.assertRaisesRegex(llm.Skip, "could not be tightened"):
+                llm.private_dir(cache)
             cache.chmod(0o755)
             llm.private_dir(cache)
             with patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
@@ -181,9 +187,16 @@ class LlmTrustTest(unittest.TestCase):
             with patch.object(llm, "fetch", return_value=(archive, {"sha256": "ab"})):
                 self.assertEqual(llm.cached_archive("cuda", cache, True, Mock(), cache)[0], dest)
                 program.chmod(0o775)
+                (dest / "bin").chmod(0o775)
+                with patch.object(llm.sys, "stderr", new=io.StringIO()) as err:
+                    llm.cached_archive("cuda", cache, True, Mock(), cache)
+                self.assertEqual((program.stat().st_mode & 0o777, (dest / "bin").stat().st_mode & 0o777),
+                                 (0o755, 0o755))
+                self.assertEqual(err.getvalue().count("Tightened"), 1)
+                (dest / "escape").symlink_to("/etc")
                 with self.assertRaisesRegex(RuntimeError, "not private"):
                     llm.cached_archive("cuda", cache, True, Mock(), cache)
-                program.chmod(0o755)
+                (dest / "escape").unlink()
                 # A tree owned by someone else is refused even in a private cache.
                 with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
                     with self.assertRaisesRegex(RuntimeError, "not private"):
@@ -201,15 +214,60 @@ class LlmTrustTest(unittest.TestCase):
             self.assertEqual(llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock()).origin,
                              "cuda-source")
             (dest / "bin" / "llama-bench").chmod(0o757)
-            with self.assertRaisesRegex(RuntimeError, "not private"):
+            llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
+            self.assertEqual((dest / "bin" / "llama-bench").stat().st_mode & 0o777, 0o755)
+            with patch.object(llm, "private_dir"), patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1), \
+                    self.assertRaisesRegex(RuntimeError, "not private"):
                 llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock())
+
+    def test_foreign_owned_entry_is_refused_not_tightened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "bin").mkdir(parents=True)
+            program = tree / "bin" / "llama-bench"
+            program.touch()
+            program.chmod(0o775)
+            real = os.lstat
+
+            def foreign(path, *args, **kwargs):
+                info = real(path, *args, **kwargs)
+                if str(path).endswith("llama-bench"):
+                    values = list(info)
+                    values[4] = os.geteuid() + 1
+                    return os.stat_result(values)
+                return info
+
+            with patch.object(Path, "lstat", lambda self, **kw: foreign(self)):
+                self.assertFalse(llm.trusted_tree(tree))
+            self.assertEqual(program.stat().st_mode & 0o777, 0o775)
+
+    def test_new_cache_and_trees_are_owner_only_whatever_the_umask(self):
+        old = os.umask(0o002)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cache = Path(tmp) / "a" / "cache"
+                llm.private_dir(cache)
+                self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+                tree = cache / "tree"
+                (tree / "sub").mkdir(parents=True)
+                (tree / "sub" / "tool").touch(mode=0o775)
+                (tree / "sub" / "data").write_text("x")
+                llm.secure_tree(tree)
+                for directory in (tree, tree / "sub"):
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((tree / "sub" / "tool").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((tree / "sub" / "data").stat().st_mode & 0o022, 0)
+                with llm.cache_lock(cache, "x"):
+                    self.assertEqual((cache / "x.lock").stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(old)
 
     def test_untrusted_cache_skips_before_a_worker_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
-            cache.chmod(0o777)
             args = bench.parse_args(["run", "--only", "llm", "--cache-dir", str(cache)])
-            with patch.object(bench, "bounded") as worker:
+            with patch.object(bench, "bounded") as worker, \
+                    patch.object(llm.os, "geteuid", return_value=os.geteuid() + 1):
                 events = bench.execute_worker(args, "llm_cuda", 1)
             worker.assert_not_called()
             self.assertEqual(events[0]["error"]["code"], "llm_skipped")

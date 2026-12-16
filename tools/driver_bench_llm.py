@@ -103,27 +103,67 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def tighten(path, info):
+    """Remove group and other write permission from a path this user owns."""
+    path.chmod(stat.S_IMODE(info.st_mode) & ~0o022)
+
+
 def private_dir(path):
-    """Create the cache and require that only this user can change it.
+    """Create the cache owner-only, or tighten an existing one the user owns.
 
     Cached archives are checked by hash, but extracted programs and libraries
-    are reused and executed, so they must not be writable by anyone else.
+    are reused and executed, so nobody else may be able to change them. A
+    directory that another user owns, or a symlink, is refused.
     """
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         raise Skip(f"{path} must be a real directory owned by this user that others cannot write. "
                    "Fix its owner and permissions or choose another --cache-dir")
+    if info.st_mode & 0o022:
+        try:
+            tighten(path, info)
+        except OSError as exc:
+            raise Skip(f"{path} is writable by others and could not be tightened ({exc}). "
+                       "Fix its permissions or choose another --cache-dir") from exc
+        print(f"Tightened {path} to owner-only write", file=sys.stderr, flush=True)
 
 
 def trusted_tree(path):
+    """Accept a tree this user owns, tightening group/other write in place."""
     owner = os.geteuid()
-    for root, directories, files in os.walk(path):
-        for entry in (Path(root), *(Path(root, name) for name in (*directories, *files))):
+    root = Path(path).resolve()
+    tightened = False
+    for current, directories, files in os.walk(path):
+        for entry in (Path(current), *(Path(current, name) for name in (*directories, *files))):
             info = entry.lstat()
-            if info.st_uid != owner or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+            if info.st_uid != owner:
                 return False
+            if stat.S_ISLNK(info.st_mode):
+                if not entry.resolve().is_relative_to(root):
+                    return False
+            elif info.st_mode & 0o022:
+                try:
+                    tighten(entry, info)
+                except OSError:
+                    return False
+                tightened = True
+    if tightened:
+        print(f"Tightened {path} to owner-only write", file=sys.stderr, flush=True)
     return True
+
+
+def secure_tree(path):
+    """Make a tree this tool just created owner-only: dirs 0700, no group/other write."""
+    for current, directories, files in os.walk(path):
+        for name in (*directories, *files):
+            entry = Path(current, name)
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                entry.chmod(0o700)
+            elif not stat.S_ISLNK(info.st_mode):
+                tighten(entry, info)
+    Path(path).chmod(0o700)
 
 
 def require_trusted(path):
@@ -136,6 +176,7 @@ def require_trusted(path):
 def cache_lock(cache, name):
     private_dir(cache)
     with (cache / f"{name}.lock").open("a") as lock:
+        os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -169,6 +210,7 @@ def resume_download(pin, part):
         download_progress(pin.name, offset, total)
         next_update = time.monotonic() + 2
         with part.open("ab" if offset else "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
             while chunk := response.read(MIB):
                 stream.write(chunk)
                 offset += len(chunk)
@@ -295,8 +337,9 @@ def cached_archive(key, cache, offline, report_artifact, staging_root):
         else:
             with tempfile.TemporaryDirectory(dir=staging_root) as staging:
                 tree = Path(staging) / "tree"
-                tree.mkdir()
+                tree.mkdir(mode=0o700)
                 extract(archive, tree)
+                secure_tree(tree)
                 tree.replace(dest)
     return dest, info
 
@@ -383,6 +426,7 @@ def build_cuda(device, options, command, report_artifact):
             if not runtime_in(build / "bin", TAG, "cuda-source"):
                 raise RuntimeError("fallback build did not produce the llama.cpp executables")
             (build / "source.json").write_text(json.dumps(info))
+            secure_tree(build)
             build.replace(dest)
     return runtime_in(dest / "bin", TAG, "cuda-source")
 
