@@ -193,6 +193,14 @@ impl GpuTable {
         }
     }
 
+    /// The built-in tree went away under its retained GPUs (a stock nvidia_uvm is loading):
+    /// every GPU is pending again and is published once the path is free.
+    pub fn unpublish_all(&mut self) {
+        for s in &mut self.slots {
+            s.published = false;
+        }
+    }
+
     /// The first retained GPU at or after slot `from` that has no entries.
     pub fn pending(&self, from: u8) -> Option<Pending> {
         let skip = usize::from(from);

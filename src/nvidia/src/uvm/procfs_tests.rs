@@ -335,6 +335,40 @@ fn a_reused_slot_gets_a_new_token() {
 /// and count but no entries: it is offered for publication, not removed or updated, and is
 /// not published until its entries exist.
 #[test]
+fn unpublish_all_makes_every_retained_gpu_pending_again() {
+    let mut table = GpuTable::new();
+    let (a, ta) = first(&mut table, &UUID);
+    let (b, tb) = first(&mut table, &UUID_B);
+    table.set_published(a);
+    table.set_published(b);
+    assert_eq!(table.pending(0), None);
+    table.unpublish_all();
+    let pending = |from| table.pending(from).map(|p| p.slot);
+    assert_eq!(pending(0), Some(a));
+    assert_eq!(pending(a + 1), Some(b));
+    // The count survives, and a later release is not a release of entries.
+    assert_eq!(
+        table.release(tb),
+        Some(Released::Last {
+            slot: b,
+            published: false
+        })
+    );
+    assert_eq!(
+        table.retain(&UUID, 7),
+        Some(Retained::Again {
+            slot: a,
+            count: 2,
+            token: ta,
+            published: false
+        })
+    );
+    // Entries made again after the stock module is gone.
+    table.set_published(a);
+    assert_eq!(table.pending(0), None);
+}
+
+#[test]
 fn unpublished_retains_are_pending_until_published() {
     let mut table = GpuTable::new();
     let Some(Retained::First { slot: a, token: ta }) = table.retain(&UUID, 7) else {

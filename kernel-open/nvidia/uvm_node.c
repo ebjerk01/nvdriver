@@ -73,6 +73,8 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
 /* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
 static bool nv_rs_uvm_proc_exists;
+/* A stock nvidia_uvm is loading or loaded: leave driver/nvidia-uvm to it. */
+static bool nv_rs_uvm_proc_yield;
 /* Bumped under nv_rs_uvm_lock whenever the built-in tree is created or removed, so a
  * registration can tell that its unlocked lookup raced with a tree change. */
 static unsigned int nv_rs_uvm_proc_gen;
@@ -1006,7 +1008,13 @@ static struct miscdevice nv_rs_uvm_device = {
  * built-in UVM retains a GPU, and never when the directory already exists: made at load, it
  * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load.
  * A GPU whose entries are skipped (a foreign tree owns the path) or fail is still registered;
- * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations. */
+ * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations.
+ *
+ * A stock nvidia-uvm.ko loaded later (stock NVIDIA kept for another GPU) fails uvm_procfs_init,
+ * and so its load, if the name is taken. A module notifier therefore removes the built-in tree
+ * while nvidia_uvm is coming up, before its init runs, and keeps the path free until it is gone
+ * or its load failed; the retained GPUs become pending and are published again by a later
+ * registration. */
 #define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::procfs::MAX_PARENT_GPUS */
 #define NV_RS_UVM_PROCFS_INFO_MAX 320 /* uvm::procfs::INFO_TEXT_MAX */
 #define NV_RS_UVM_PROCFS_DIR_MODE (S_IFDIR | S_IRUGO | S_IXUGO) /* NV_CREATE_PROC_DIR */
@@ -1068,8 +1076,8 @@ static void nv_rs_uvm_proc_root_remove(void)
 /* uvm_procfs_init */
 static int nv_rs_uvm_proc_root_create(void)
 {
-    if (nv_rs_uvm_proc_exists) {
-        pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm already exists; skipping built-in UVM procfs\n");
+    if (nv_rs_uvm_proc_exists || nv_rs_uvm_proc_yield) {
+        pr_info_once("nvidia_rs: /proc/driver/nvidia-uvm belongs to another driver; skipping built-in UVM procfs\n");
         return 0;
     }
     nv_rs_uvm_proc_root = proc_mkdir_mode("driver/nvidia-uvm", NV_RS_UVM_PROCFS_DIR_MODE, NULL);
@@ -1102,6 +1110,49 @@ void nv_rs_uvm_procfs_remove_gpu(u32 slot)
     if (nv_rs_uvm_proc_live && --nv_rs_uvm_proc_live == 0)
         nv_rs_uvm_proc_root_remove();
 }
+
+extern void nv_rs_uvm_procfs_unpublish_all(void);
+
+/* A module is coming up or going away. For nvidia_uvm (stock), step aside before its init runs
+ * and take the path back only after it is gone. The notifier runs in the loader's context, with
+ * no UVM lock held. */
+static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long event,
+                                       void *data)
+{
+    struct module *mod = data;
+    u32 slot;
+
+    if (strcmp(mod->name, "nvidia_uvm") != 0)
+        return NOTIFY_DONE;
+    if (event != MODULE_STATE_COMING && event != MODULE_STATE_GOING)
+        return NOTIFY_DONE;
+    mutex_lock(&nv_rs_uvm_lock);
+    if (event == MODULE_STATE_GOING) {
+        nv_rs_uvm_proc_yield = false;
+    } else if (!nv_rs_uvm_proc_yield) {
+        nv_rs_uvm_proc_yield = true;
+        if (nv_rs_uvm_proc_live) {
+            for (slot = 0; slot < NV_RS_UVM_PROCFS_SLOTS; slot++) {
+                struct nv_rs_uvm_procfs_gpu *gpu = &nv_rs_uvm_proc_gpu[slot];
+
+                proc_remove(gpu->instance_link);
+                proc_remove(gpu->id_link);
+                proc_remove(gpu->parent_dir);
+                memset(gpu, 0, sizeof(*gpu));
+            }
+            nv_rs_uvm_proc_live = 0;
+            nv_rs_uvm_proc_root_remove();
+            nv_rs_uvm_procfs_unpublish_all();
+            pr_info("nvidia_rs: nvidia_uvm is loading; built-in /proc/driver/nvidia-uvm removed\n");
+        }
+    }
+    mutex_unlock(&nv_rs_uvm_lock);
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block nv_rs_uvm_proc_module_nb = {
+    .notifier_call = nv_rs_uvm_proc_module_event,
+};
 
 /* First retain of a GPU (add_gpu), or a later try for one that has none: GPU-<uuid>/0 with its
  * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. Nonzero when the entries do not
@@ -1184,6 +1235,7 @@ module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
                  "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
+static bool nv_rs_uvm_proc_module_nb_registered;
 
 int nv_rs_uvm_node_init(void)
 {
@@ -1197,6 +1249,9 @@ int nv_rs_uvm_node_init(void)
     if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
         nv_rs_sysfs_nvidia_uvm_linked =
             sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
+    nv_rs_uvm_proc_module_nb_registered = register_module_notifier(&nv_rs_uvm_proc_module_nb) == 0;
+    if (!nv_rs_uvm_proc_module_nb_registered)
+        pr_warn("nvidia_rs: cannot watch for nvidia_uvm; a later stock nvidia_uvm load may fail while built-in UVM holds /proc/driver/nvidia-uvm\n");
     return 0;
 }
 
@@ -1226,6 +1281,10 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 
 void nv_rs_uvm_node_exit(void)
 {
+    if (nv_rs_uvm_proc_module_nb_registered) {
+        unregister_module_notifier(&nv_rs_uvm_proc_module_nb);
+        nv_rs_uvm_proc_module_nb_registered = false;
+    }
     if (nv_rs_sysfs_nvidia_uvm_linked) {
         sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_uvm");
         nv_rs_sysfs_nvidia_uvm_linked = false;

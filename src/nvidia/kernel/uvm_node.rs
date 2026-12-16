@@ -3240,6 +3240,16 @@ unsafe fn procfs_release(token: u64) {
     }
 }
 
+/// `uvm_node.c` removed the whole built-in tree so a stock nvidia_uvm can create its own:
+/// the retained GPUs stay retained and become pending.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_unpublish_all() {
+    unsafe { (*ptr::addr_of_mut!(PROCFS_GPUS)).unpublish_all() };
+}
+
 /// Formats `/proc/driver/nvidia-uvm/gpus/<id>/info` for `uvm_node.c`
 /// (`uvm::procfs::format_gpu_info`). Returns the bytes written to `out`.
 ///
