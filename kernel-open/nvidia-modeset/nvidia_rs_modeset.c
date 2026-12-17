@@ -7040,15 +7040,17 @@ static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
 	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
 }
 
-/* Kicks a queued Core UPDATE on a GOP head and waits for it; the supervisor is serviced
- * without programming only if the ring stalls. */
-static int evo987_gop_core_kick(struct nv_rs_kms_device *dev, u32 head, u32 sor)
+/* Kicks a queued Core UPDATE on a GOP head and waits for it. A flip raises no supervisor
+ * interrupt; it is serviced (without programming) only if the ring stalls. A geometry change
+ * (always_sv) raises SV1 (observed: 0x6100ac = 1 with GET == PUT, the head blanked and the
+ * ARM state unchanged until it is serviced), so the supervisor is always pumped after it. */
+static int evo987_gop_core_kick(struct nv_rs_kms_device *dev, u32 head, u32 sor, bool always_sv)
 {
 	void __iomem *core_ctrl = dev->disp_bar0;
 	int sv_rc;
 
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put) && !always_sv)
 		return 0;
 	sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 0U);
 	if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
@@ -7078,7 +7080,7 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
-	return evo987_gop_core_kick(dev, head, sor);
+	return evo987_gop_core_kick(dev, head, sor, false);
 }
 
 /* Core UPDATE on a GOP head that also changes the surface geometry: SIZE 0x468, STORAGE 0x46c,
@@ -7100,7 +7102,19 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, surf[4]);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4b8U, viewport_in);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
-	return evo987_gop_core_kick(dev, head, sor);
+	return evo987_gop_core_kick(dev, head, sor, true);
+}
+
+/* DRM frees a GOP head's framebuffer once the head stops using it, but the head keeps scanning
+ * it out: take a reference until the head is flipped to another one. */
+static void kms_gop_hold_scanout(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->gop_scanout_mem && !hs->gop_held_mem) {
+		mutex_lock(&nv_rs_kms_lock);
+		hs->gop_scanout_mem->refcount++;
+		mutex_unlock(&nv_rs_kms_lock);
+		hs->gop_held_mem = hs->gop_scanout_mem;
+	}
 }
 
 /* Pascal GOP takeover, a DP output the GOP lit (kms_gop_fixed_mode): no SOR_SET_CONTROL, no
@@ -7132,13 +7146,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
 				head, sv_rc);
 		} else if (hs->hw_active) {
-			/* DRM frees the framebuffer after this commit: keep it while scanned out. */
-			if (hs->gop_scanout_mem && !hs->gop_held_mem) {
-				mutex_lock(&nv_rs_kms_lock);
-				hs->gop_scanout_mem->refcount++;
-				mutex_unlock(&nv_rs_kms_lock);
-				hs->gop_held_mem = hs->gop_scanout_mem;
-			}
+			kms_gop_hold_scanout(hs);
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
 		hs->hw_active = false;
@@ -7152,13 +7160,31 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		return 0;
 	}
 	if (!kms_gop_fixed_mode(dev, commit->dpy_id, &gop_head, &sor, &tm) || gop_head != head ||
-	    !kms_timings_equal(&commit->mode, &tm))
+	    !kms_timings_equal(&commit->mode, &tm)) {
+		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u: mode %ux%u not the GOP output's\n",
+				    head, commit->mode.hdisplay, commit->mode.vdisplay);
 		return -EINVAL;
+	}
+	/* Primary plane off with the head kept on (a client's framebuffer removed, e.g. at
+	 * Xorg exit): the head cannot be blanked without a Core exception (see above), so it
+	 * stays on its last framebuffer, held like at disable. */
+	if (!commit->primary_mem && commit->primary_dma_addr == 0ULL && hs->hw_active) {
+		kms_gop_hold_scanout(hs);
+		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u plane off: left on its last surface\n",
+				    head);
+		return 0;
+	}
 	if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0 ||
 	    commit->fb_width < tm.hdisplay || commit->fb_height < tm.vdisplay ||
 	    (commit->fb_offset & 0xffULL) != 0ULL ||
-	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
+	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt)) {
+		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u: fb mem %d ctxdma 0x%x %ux%u offset 0x%llx format 0x%x not scannable\n",
+				    head, commit->primary_mem ? 1 : 0,
+				    commit->primary_mem ? commit->primary_mem->rm_ctxdma_handle : 0U,
+				    commit->fb_width, commit->fb_height,
+				    (unsigned long long)commit->fb_offset, commit->fb_format);
 		return -EINVAL;
+	}
 
 	if (!hs->gop_surface_saved) {
 		/* ARM OFFSET 0x460, SIZE 0x468, STORAGE 0x46c, PARAMS 0x470, CONTEXT_DMAS_ISO 0x474
