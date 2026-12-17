@@ -70,9 +70,14 @@ GPU guest. Switch between drivers using the installation workflow above.
 
 With `--module-cycle` the run contains only the module test, and you unbind
 the GPU from the driver before starting it. The tool never unbinds, rebinds or
-resets a GPU itself. For example, as root:
+resets a GPU itself. Run the same command once before unbinding. The use count
+(below) is the last check before the unload, and on nvidia_rs a bound GPU holds
+it, so with the GPU still bound the test is refused as `module_in_use` only when
+every other check passed, and otherwise names the check that failed. Unbind
+only after `module_in_use`. For example, as root:
 
 ```sh
+python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json   # expect module_in_use
 echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind   # your GPU's PCI address and driver
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
 ```
@@ -93,20 +98,26 @@ build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
 current parameters under `/sys/module/MODULE/parameters` can be read and passed
 back to `modprobe` (a module with an unreadable or unquotable value is refused,
 unset values are omitted, and an empty `pci_target`, which acquires no GPU, is
-passed back as `pci_target=`). It also requires a use count of 0
-(`/sys/module/MODULE/refcnt`): a GPU still bound to the driver or an open device
-file keeps the count above 0, `rmmod` would refuse with "in use", and the test
-is refused as `module_in_use` instead. On nvidia_rs a bound GPU holds the count,
-which is why the GPU must be unbound first. Finally, `modprobe -c` must show
-no `install` command for the module: modprobe would run it instead of loading
-the module, so with a bring-up block such as `install nvidia_rs /bin/false`
-(which still lets `insmod` load it by hand) neither the reload nor the printed
-recovery command could bring the driver back. The test is refused as
-`module_load_blocked` then, or as `module_loader_unverified` if the
-configuration cannot be read. Remove the rule first, or unload and load the
-module by hand. A `blacklist` entry only affects loads by alias and is not a
-block. Status-only parameters
-such as `sriov_reveal_armed` are not passed back. A failed reload is not
+passed back as `pci_target=`). Status-only parameters such as
+`sriov_reveal_armed` are not passed back.
+
+The test also asks `modprobe --show-depends MODULE`, a dry run that loads
+nothing, what the reload would do, so install patterns, soft dependencies and
+aliases resolve the way they will for the reload. It must list an `insmod` of
+the module. If it shows an install command that loads nothing instead, such as
+a bring-up block `install nvidia_rs /bin/false` or `install nvidia* /bin/false`
+(which still lets `insmod` load the module by hand), neither the reload nor the
+printed recovery command could bring the driver back, and the test is refused
+as `module_load_blocked`. Any other install command, or a dry run that fails, is
+refused as `module_loader_unverified`: the tool does not time a custom install
+command. In both cases unload and load the module by hand to measure it. A
+`blacklist` entry only affects loads by alias and does not change the result.
+
+Last, the test requires a use count of 0 (`/sys/module/MODULE/refcnt`): a GPU
+still bound to the driver or an open device file keeps the count above 0,
+`rmmod` would refuse with "in use", and the test is refused as `module_in_use`
+instead. On nvidia_rs a bound GPU holds the count, which is why the GPU must be
+unbound first. A failed reload is not
 retried: a plain `modprobe` would apply only the modprobe.d configuration and
 could bind GPUs outside the recorded `pci_target`, so the module is left as the
 failed reload left it and the recovery advice below names the parameters. This narrows the chance that `modprobe` loads a
@@ -269,7 +280,9 @@ GPU bring-up issue form, or include the result in a field report PR.
   Ask for each one separately and add its flag only if the user agrees.
 - Never combine `--module-cycle` with `--llm`. They need separate invocations.
   A `--module-cycle` run contains only the module test and needs the user to
-  unbind the GPU first; ask the user to do that, do not do it for them.
+  unbind the GPU first; ask the user to do that, do not do it for them. Run it
+  once with the GPU still bound first: ask for the unbind only if that run is
+  refused as `module_in_use`.
 - The benchmark runs without prompts, including when stdin has no TTY.
   LLM inference requires `--llm` or `--only llm`. A driver unload/reload
   requires `--module-cycle --yes` and root.

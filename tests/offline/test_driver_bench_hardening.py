@@ -29,9 +29,29 @@ def sample(value=20):
     return {"value": value, "bytes": None}
 
 
+INSMOD_NVIDIA_RS = "insmod /lib/modules/7.0.0/updates/dkms/nvidia_rs.ko.zst pci_target=*\n"
+
+
+def fake_modprobe(directory, show_depends):
+    """Put a modprobe on PATH that answers only `--show-depends nvidia_rs`.
+
+    It prints show_depends, or fails when that is None, and refuses any other
+    command line, so a test also catches a real load through this helper.
+    """
+    directory.mkdir()
+    reply = directory / "show-depends.txt"
+    answer = f'cat "{reply}"' if show_depends is not None else "exit 1"
+    if show_depends is not None:
+        reply.write_text(show_depends)
+    script = directory / "modprobe"
+    script.write_text('#!/bin/sh\n[ "$*" = "--show-depends nvidia_rs" ] || exit 2\n' + answer + "\n")
+    script.chmod(0o755)
+    return patch.dict(os.environ, PATH=f"{directory}{os.pathsep}{os.environ.get('PATH', '')}")
+
+
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None, refcnt=None, reps=1, config=""):
+              ids=None, params=None, refcnt=None, reps=1, show_depends=INSMOD_NVIDIA_RS):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,8 +64,7 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "loaded_module", side_effect=loaded),
                   patch.object(bench, "running_build", side_effect=running),
                   patch.object(bench, "installed_build", return_value=installed),
-                  patch.object(bench, "command_output",
-                               side_effect=lambda argv, timeout: config if argv == ["modprobe", "-c"] else None),
+                  fake_modprobe(root / "bin", show_depends),
                   patch.object(bench, "running_build_id", side_effect=ids or (lambda m: b"id")),
                   patch.object(bench, "live_parameters", side_effect=params or (lambda m: ["pci_target=0000:01:00.0"])),
                   patch.object(bench, "health_problem", return_value=None),
@@ -192,21 +211,54 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
 
     def test_cycle_refuses_before_rmmod_when_modprobe_is_blocked(self):
-        # A bring-up block (`install nvidia_rs /bin/false`) lets insmod load the
-        # module but makes the reload and the printed recovery modprobe fail.
-        config = "alias pci:v000010DEd* nvidia_rs\nblacklist nvidia_rs\ninstall nvidia-rs /bin/false\n"
-        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], config=config)
+        # `modprobe --show-depends` output from kmod 34 for each configuration.
+        # A bring-up block lets insmod load the module but makes the reload and
+        # the printed recovery modprobe fail, also when it names a pattern
+        # (`install nvidia* /bin/false`, matched with fnmatch).
+        for show_depends in ("install /bin/false \n", "install /bin/false pci_target=*\n",
+                             "install /bin/true\n", "install exit 1\n"):
+            with self.subTest(show_depends=show_depends):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"],
+                                                     show_depends=show_depends)
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"]), ([], "module_load_blocked"))
+                self.assertIn("install nvidia_rs /bin/false", bench.describe(problem))
+        # A custom install hook is not timed, and the operator is not told to
+        # remove it. A dry run that fails or omits the module refuses the same way.
+        for show_depends in ("install /usr/local/sbin/load-nvidia-rs \n",
+                             "install /sbin/modprobe --ignore-install nvidia_rs && /usr/bin/logger x\n",
+                             None, "", "insmod /lib/modules/7.0.0/kernel/drivers/video/nvidia.ko\n"):
+            with self.subTest(show_depends=show_depends):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"],
+                                                     show_depends=show_depends)
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"]), ([], "module_loader_unverified"))
+                self.assertIn("does not time a custom install command", bench.describe(problem))
+                self.assertNotIn("Remove", bench.describe(problem))
+        # An unrelated install rule or a blacklist entry leaves an insmod of the
+        # module, and kmod lets a same-module softdep take precedence over its
+        # install command (`softdep nvidia_rs pre: loop` + `install nvidia_rs
+        # /bin/false` prints the soft dependency and the insmod).
+        for show_depends in (INSMOD_NVIDIA_RS, "builtin loop\n" + INSMOD_NVIDIA_RS,
+                             "insmod /lib/modules/7.0.0/kernel/drivers/char/drm.ko \n"
+                             "insmod /lib/modules/7.0.0/updates/nvidia-rs.ko\n"):
+            with self.subTest(show_depends=show_depends):
+                _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
+                                                show_depends=show_depends)
+                self.assertIsNone(problem)
+                self.assertEqual(run.call_count, 2)
+
+    def test_cycle_reports_loader_refusals_before_the_use_count(self):
+        # The use count is the only check an unbind changes, so it comes last:
+        # a run with the GPU still bound names any other refusal first.
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1",
+                                             show_depends="install /bin/false\n")
         run.assert_not_called()
         self.assertEqual((trials, problem["code"]), ([], "module_load_blocked"))
-        self.assertIn("install nvidia_rs /bin/false", bench.describe(problem))
-        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], config=None)
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
         run.assert_not_called()
-        self.assertEqual((trials, problem["code"]), ([], "module_loader_unverified"))
-        # A blacklist or another module's install rule does not block a load by name.
-        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
-                                        config="blacklist nvidia_rs\ninstall nvidia /bin/false\n")
-        self.assertIsNone(problem)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(problem["code"], "module_in_use")
+        self.assertIn("Every other check before the unload passed", bench.describe(problem))
 
     def test_cycle_runs_once_whatever_the_repetitions(self):
         # The reload binds the GPU again, so a second unload would be refused.
@@ -346,7 +398,7 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "installed_build", return_value="A"),
                   patch.object(bench, "running_build_id", return_value=b"id"),
                   patch.object(bench, "live_parameters", return_value=[]),
-                  patch.object(bench, "install_rule", return_value=""),
+                  patch.object(bench, "module_loader", return_value="insmod"),
                   patch.object(bench, "health_problem", return_value=None),
                   patch.object(bench, "check_health", side_effect=lambda: next(calls)),
                   patch.object(bench, "command_sample", return_value=sample()),

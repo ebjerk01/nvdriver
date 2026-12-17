@@ -644,7 +644,7 @@ def describe_reason(problem):
         "opt_in_required": "requires --module-cycle --yes as root",
         "tool_missing": f"{problem['operation']} is not installed",
         "module_has_holders": "other kernel modules depend on the active module",
-        "module_in_use": "the module's use count is not 0 (a bound GPU or an open device file), so rmmod would refuse it; unbind the GPU first, as tools/dev_reload.sh does",
+        "module_in_use": "the module's use count is not 0 (a bound GPU or an open device file), so rmmod would refuse it. Every other check before the unload passed; unbind the GPU first, as tools/dev_reload.sh does, and run again",
         "root_required": "--module-cycle requires root",
         "confirmation_required": "--module-cycle requires --yes",
         "cold_tool_target": "cannot resolve the GPU before timing. Pass --pci-bdf for this cold capture",
@@ -655,8 +655,8 @@ def describe_reason(problem):
         "module_build_changed": "the reloaded module is a different build than the one unloaded",
         "module_params_unverified": "cannot read the module's current parameters, so it cannot be reloaded with the same ones",
         "module_params_changed": "the reloaded module has different parameters than the one unloaded",
-        "module_load_blocked": "the modprobe configuration has an install command for the module (for example a bring-up `install nvidia_rs /bin/false` block), so modprobe would run it instead of loading the module and neither the reload nor the recovery command could restore the driver. Remove the rule before --module-cycle, or unload and load the module by hand",
-        "module_loader_unverified": "cannot read the modprobe configuration (`modprobe -c`) to confirm that modprobe would load the module again after the unload",
+        "module_load_blocked": "`modprobe --show-depends` shows that modprobe would run an install command that loads nothing (for example a bring-up `install nvidia_rs /bin/false` block) instead of the module, so neither the reload nor the recovery command could restore the driver. The test needs a configuration in which modprobe inserts the module; otherwise unload and load it by hand",
+        "module_loader_unverified": "cannot confirm that modprobe would insert the module again after the unload: `modprobe --show-depends` failed or did not list the module, or the configuration runs a custom install command in its place. The tool does not time a custom install command; unload and load the module by hand to measure it",
         "missing_device_node": "no /dev/nvidiactl. Check the loaded driver and GPU device nodes",
         "bar1_unsupported": "BAR1 DMA-BUF mmap not supported by this CUDA/driver",
     }
@@ -987,24 +987,45 @@ def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
 
-def install_rule(module):
-    """The modprobe install command configured for module, "" if none, None if unknown.
+# Install commands that only exit, such as a bring-up block
+# `install nvidia_rs /bin/false`: modprobe then loads nothing.
+BLOCKING_INSTALL_COMMANDS = frozenset({"false", "true", "exit", ":"})
 
-    modprobe runs a configured install command instead of loading the module.
-    Bring-up setups block modprobe this way (`install nvidia_rs /bin/false`)
-    and load by hand with insmod, so the reload and the printed recovery
-    command would both fail. A blacklist entry only affects loads by alias,
-    not modprobe by name, so it does not block the reload.
+
+def module_loader(module):
+    """How modprobe would load module by name: "insmod", "blocked", "custom" or None if unknown.
+
+    `modprobe --show-depends` resolves the configuration the way the reload
+    would (install patterns such as `install nvidia* ...`, soft dependencies,
+    which kmod lets take precedence over an install command), without loading
+    anything and also for a loaded module. It prints `insmod PATH` for each
+    module it would insert and `install COMMAND` where a configured command
+    would run instead. A blacklist entry only affects loads by alias, not
+    modprobe by name, so it does not change the result.
     """
-    config = command_output(["modprobe", "-c"], 10)
-    if config is None:
+    output = command_output(["modprobe", "--show-depends", module], 10)
+    if not output:
         return None
     name = module.replace("-", "_")
-    for line in config.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) == 3 and fields[0] == "install" and fields[1].replace("-", "_") == name:
-            return fields[2]
-    return ""
+    commands = []
+    for line in output.splitlines():
+        action, _, rest = line.strip().partition(" ")
+        if action == "insmod" and (fields := rest.split()):
+            stem = re.sub(r"\.ko(\.\w+)?$", "", Path(fields[0]).name)
+            if stem.replace("-", "_") == name:
+                return "insmod"
+        elif action == "install":
+            commands.append(rest)
+    if not commands:
+        return None
+    for command in commands:
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            continue
+        if words and Path(words[0]).name in BLOCKING_INSTALL_COMMANDS:
+            return "blocked"
+    return "custom"
 
 
 def reload_failure(problem, module, parameters):
@@ -1040,11 +1061,6 @@ def module_cycle(args, module):
             return [], blocked
         if any((MODULE_ROOT / module / "holders").iterdir()):
             return [], error("module_has_holders", "module cycle")
-        # rmmod needs a use count of 0. A device still bound to the driver or
-        # an open device file keeps it above 0, and rmmod then only says "in use".
-        refcnt = read_optional(MODULE_ROOT / module / "refcnt")
-        if refcnt not in (None, "0"):
-            return [], {**error("module_in_use", "module cycle"), "refcnt": refcnt}
     except (OSError, subprocess.TimeoutExpired):
         return [], error("health_check_failed", "module cycle")
     # modprobe loads by name. Unload only if that name resolves to the running build.
@@ -1055,13 +1071,20 @@ def module_cycle(args, module):
     parameters = live_parameters(module)
     if parameters is None:
         return [], error("module_params_unverified", "module cycle")
-    # Unload only if modprobe would load the module again, not run a command
-    # in its place.
-    rule = install_rule(module)
-    if rule is None:
-        return [], error("module_loader_unverified", "module cycle")
-    if rule:
+    # Unload only if modprobe would insert the module again, not run a command
+    # in its place. A custom install command is not timed.
+    loader = module_loader(module)
+    if loader == "blocked":
         return [], error("module_load_blocked", "module cycle")
+    if loader != "insmod":
+        return [], error("module_loader_unverified", "module cycle")
+    # rmmod needs a use count of 0. A device still bound to the driver or an
+    # open device file keeps it above 0, and rmmod then only says "in use".
+    # This is the last check, so a run with the GPU still bound reports every
+    # other refusal before the user unbinds anything.
+    refcnt = read_optional(MODULE_ROOT / module / "refcnt")
+    if refcnt not in (None, "0"):
+        return [], {**error("module_in_use", "module cycle"), "refcnt": refcnt}
 
     trials = []
     interrupted = False
