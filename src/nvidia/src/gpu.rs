@@ -98,6 +98,7 @@ pub mod gp106_sec2_run;
 pub mod gp106_sec2_tlb;
 pub mod gp106_upload;
 pub mod gp106_wpr;
+pub mod gp10x_aux;
 pub mod gp10x_dp_drive;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
