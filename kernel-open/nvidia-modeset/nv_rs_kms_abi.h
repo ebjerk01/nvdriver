@@ -314,6 +314,10 @@ struct nv_rs_kms_ops {
 	 * GOP's head): 0 and the timings, or -ENOENT for an ordinary output. */
 	int (*get_fixed_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			      struct nv_rs_kms_mode_timings *out);
+	/* -EINVAL when a primary framebuffer cannot be scanned out on `head` because it is a
+	 * Pascal GOP head that keeps the GOP's size, storage and format; 0 otherwise. */
+	int (*check_gop_surface)(struct nv_rs_kms_device *dev, u32 head, u32 fb_width,
+				 u32 fb_height, u32 pitch, u32 fourcc, bool block_linear);
 };
 
 #define NV_RS_KMS_ABI_VERSION      2U

@@ -422,6 +422,14 @@ module_param(evo_vblank_poll, bool, 0644);
 MODULE_PARM_DESC(evo_vblank_poll,
 		 "Derive EVO head vblanks from the RG frame counter (default 1)");
 
+/* A Pascal DP output the GOP lit is shown connected (in the GOP's one mode) only when asked:
+ * its head scans out only a framebuffer laid out like the GOP's, which a desktop's shared
+ * front buffer is not. Otherwise it reads disconnected and keeps the GOP console. */
+static bool gop_dp_output;
+module_param(gop_dp_output, bool, 0644);
+MODULE_PARM_DESC(gop_dp_output,
+		 "Report a DP output the Pascal GOP lit as connected (default 0)");
+
 static bool gop_restore_on_disable;
 module_param(gop_restore_on_disable, bool, 0644);
 MODULE_PARM_DESC(gop_restore_on_disable,
@@ -3371,6 +3379,43 @@ static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return kms_gop_fixed_mode(dev, dpy_id, NULL, NULL, out) ? 0 : -ENOENT;
 }
 
+static bool evo_fourcc_to_hw_fmt(u32 fourcc, u32 *out_fmt);
+
+/* atomic_check for a primary plane on a Pascal GOP head: kms_hw_commit_gop_head() keeps the
+ * GOP's SIZE, STORAGE and PARAMS, so a framebuffer whose pitch layout, pitch or format differs
+ * (or that is smaller than the GOP's scanout) cannot be shown there. Rejecting it at check
+ * time lets the client see the failure instead of a commit that fails later. 0 for any other
+ * head. */
+static int kms_check_gop_surface(struct nv_rs_kms_device *dev, u32 head, u32 fb_width,
+				 u32 fb_height, u32 pitch, u32 fourcc, bool block_linear)
+{
+	struct nv_rs_kms_head_state *hs;
+	u32 gop_heads, size, storage, params, hw_fmt = 0U;
+
+	if (!dev || !dev->disp_bar0 || dev->caps.core_channel_class != 0x987dU ||
+	    head >= NV_RS_KMS_MAX_HEADS || head >= dev->num_heads)
+		return 0;
+	gop_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
+	if (!(gop_heads & (1U << head)))
+		return 0;
+	hs = &dev->heads[head];
+	if (hs->gop_surface_saved) {
+		size = hs->gop_surface[1];
+		storage = hs->gop_surface[2];
+		params = hs->gop_surface[3];
+	} else {
+		size = readl(dev->disp_bar0 + head * 0x300U + 0x468U);
+		storage = readl(dev->disp_bar0 + head * 0x300U + 0x46cU);
+		params = readl(dev->disp_bar0 + head * 0x300U + 0x470U);
+	}
+	if (block_linear || !(storage & 0x01000000U) ||
+	    (0x01000000U | (((pitch >> 8) & 0x1fffU) << 8)) != storage ||
+	    !evo_fourcc_to_hw_fmt(fourcc, &hw_fmt) || hw_fmt != params ||
+	    fb_width < (size & 0x7fffU) || fb_height < ((size >> 16) & 0x7fffU))
+		return -EINVAL;
+	return 0;
+}
+
 static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count)
@@ -3500,8 +3545,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		c->possible_heads = head_mask;
 		/* A DP output the GOP lit is driven only on the GOP's head (kms_gop_fixed_mode). */
-		if (nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id)
+		if (nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id) {
 			c->possible_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
+			/* Only on request (gop_dp_output=1): a desktop client lays it out next
+			 * to the other outputs with one front buffer it cannot scan out. */
+			if (!READ_ONCE(gop_dp_output))
+				connected_mask &= ~dpy_id;
+		}
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
@@ -8650,6 +8700,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
 	out_ops->get_fixed_mode          = kms_get_fixed_mode;
+	out_ops->check_gop_surface       = kms_check_gop_surface;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;

@@ -3426,6 +3426,18 @@ static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
 			if (pitch < 256U || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU)
 				return -EINVAL;
 		}
+		/* A Pascal GOP head scans out only a framebuffer laid out like the GOP's. */
+		if (nv_dev->kms_dev && nv_kms.check_gop_surface && new_state->crtc) {
+			int rc = nv_kms.check_gop_surface(nv_dev->kms_dev,
+							  drm_crtc_index(new_state->crtc),
+							  new_state->fb->width,
+							  new_state->fb->height, pitch,
+							  new_state->fb->format->format,
+							  is_bl);
+
+			if (rc)
+				return rc;
+		}
 	}
 	return 0;
 }
