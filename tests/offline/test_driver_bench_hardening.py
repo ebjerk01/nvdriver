@@ -31,7 +31,7 @@ def sample(value=20):
 
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None, refcnt=None, reps=1):
+              ids=None, params=None, refcnt=None, reps=1, config=""):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,6 +44,8 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "loaded_module", side_effect=loaded),
                   patch.object(bench, "running_build", side_effect=running),
                   patch.object(bench, "installed_build", return_value=installed),
+                  patch.object(bench, "command_output",
+                               side_effect=lambda argv, timeout: config if argv == ["modprobe", "-c"] else None),
                   patch.object(bench, "running_build_id", side_effect=ids or (lambda m: b"id")),
                   patch.object(bench, "live_parameters", side_effect=params or (lambda m: ["pci_target=0000:01:00.0"])),
                   patch.object(bench, "health_problem", return_value=None),
@@ -189,6 +191,23 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(run.call_count, 2)
 
+    def test_cycle_refuses_before_rmmod_when_modprobe_is_blocked(self):
+        # A bring-up block (`install nvidia_rs /bin/false`) lets insmod load the
+        # module but makes the reload and the printed recovery modprobe fail.
+        config = "alias pci:v000010DEd* nvidia_rs\nblacklist nvidia_rs\ninstall nvidia-rs /bin/false\n"
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], config=config)
+        run.assert_not_called()
+        self.assertEqual((trials, problem["code"]), ([], "module_load_blocked"))
+        self.assertIn("install nvidia_rs /bin/false", bench.describe(problem))
+        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], config=None)
+        run.assert_not_called()
+        self.assertEqual((trials, problem["code"]), ([], "module_loader_unverified"))
+        # A blacklist or another module's install rule does not block a load by name.
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
+                                        config="blacklist nvidia_rs\ninstall nvidia /bin/false\n")
+        self.assertIsNone(problem)
+        self.assertEqual(run.call_count, 2)
+
     def test_cycle_runs_once_whatever_the_repetitions(self):
         # The reload binds the GPU again, so a second unload would be refused.
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
@@ -327,6 +346,7 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "installed_build", return_value="A"),
                   patch.object(bench, "running_build_id", return_value=b"id"),
                   patch.object(bench, "live_parameters", return_value=[]),
+                  patch.object(bench, "install_rule", return_value=""),
                   patch.object(bench, "health_problem", return_value=None),
                   patch.object(bench, "check_health", side_effect=lambda: next(calls)),
                   patch.object(bench, "command_sample", return_value=sample()),

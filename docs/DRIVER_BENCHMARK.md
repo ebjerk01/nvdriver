@@ -97,13 +97,21 @@ passed back as `pci_target=`). It also requires a use count of 0
 (`/sys/module/MODULE/refcnt`): a GPU still bound to the driver or an open device
 file keeps the count above 0, `rmmod` would refuse with "in use", and the test
 is refused as `module_in_use` instead. On nvidia_rs a bound GPU holds the count,
-which is why the GPU must be unbound first. Status-only parameters
+which is why the GPU must be unbound first. Finally, `modprobe -c` must show
+no `install` command for the module: modprobe would run it instead of loading
+the module, so with a bring-up block such as `install nvidia_rs /bin/false`
+(which still lets `insmod` load it by hand) neither the reload nor the printed
+recovery command could bring the driver back. The test is refused as
+`module_load_blocked` then, or as `module_loader_unverified` if the
+configuration cannot be read. Remove the rule first, or unload and load the
+module by hand. A `blacklist` entry only affects loads by alias and is not a
+block. Status-only parameters
 such as `sriov_reveal_armed` are not passed back. A failed reload is not
 retried: a plain `modprobe` would apply only the modprobe.d configuration and
 could bind GPUs outside the recorded `pci_target`, so the module is left as the
 failed reload left it and the recovery advice below names the parameters. This narrows the chance that `modprobe` loads a
-different build under the same name. It does not prevent it, for example when
-a configured install command loads another build, and `srcversion` alone cannot
+different build under the same name. It does not prevent it:
+`srcversion` alone cannot
 tell two builds of the same source apart. The tool cannot read the build-id
 of the installed file, so the build-id is compared only between the unloaded
 and the reloaded module.

@@ -655,6 +655,8 @@ def describe_reason(problem):
         "module_build_changed": "the reloaded module is a different build than the one unloaded",
         "module_params_unverified": "cannot read the module's current parameters, so it cannot be reloaded with the same ones",
         "module_params_changed": "the reloaded module has different parameters than the one unloaded",
+        "module_load_blocked": "the modprobe configuration has an install command for the module (for example a bring-up `install nvidia_rs /bin/false` block), so modprobe would run it instead of loading the module and neither the reload nor the recovery command could restore the driver. Remove the rule before --module-cycle, or unload and load the module by hand",
+        "module_loader_unverified": "cannot read the modprobe configuration (`modprobe -c`) to confirm that modprobe would load the module again after the unload",
         "missing_device_node": "no /dev/nvidiactl. Check the loaded driver and GPU device nodes",
         "bar1_unsupported": "BAR1 DMA-BUF mmap not supported by this CUDA/driver",
     }
@@ -985,6 +987,26 @@ def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
 
+def install_rule(module):
+    """The modprobe install command configured for module, "" if none, None if unknown.
+
+    modprobe runs a configured install command instead of loading the module.
+    Bring-up setups block modprobe this way (`install nvidia_rs /bin/false`)
+    and load by hand with insmod, so the reload and the printed recovery
+    command would both fail. A blacklist entry only affects loads by alias,
+    not modprobe by name, so it does not block the reload.
+    """
+    config = command_output(["modprobe", "-c"], 10)
+    if config is None:
+        return None
+    name = module.replace("-", "_")
+    for line in config.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0] == "install" and fields[1].replace("-", "_") == name:
+            return fields[2]
+    return ""
+
+
 def reload_failure(problem, module, parameters):
     # Record what is actually loaded so the user knows whether to recover by
     # hand, and with which parameters.
@@ -1033,6 +1055,13 @@ def module_cycle(args, module):
     parameters = live_parameters(module)
     if parameters is None:
         return [], error("module_params_unverified", "module cycle")
+    # Unload only if modprobe would load the module again, not run a command
+    # in its place.
+    rule = install_rule(module)
+    if rule is None:
+        return [], error("module_loader_unverified", "module cycle")
+    if rule:
+        return [], error("module_load_blocked", "module cycle")
 
     trials = []
     interrupted = False

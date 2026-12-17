@@ -581,6 +581,7 @@ class DriverBenchTest(unittest.TestCase):
                       patch.object(bench, "installed_build", return_value="ABC"),
                       patch.object(bench, "running_build_id", return_value=b"id"),
                       patch.object(bench, "live_parameters", return_value=[]),
+                      patch.object(bench, "install_rule", return_value=""),
                       patch.object(bench, "health_problem", return_value=None),
                       patch.object(bench, "check_health", side_effect=[None, post_unload]),
                       patch.object(bench.time, "monotonic", side_effect=[0, 40 - remaining]),
