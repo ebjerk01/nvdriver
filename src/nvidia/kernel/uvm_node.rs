@@ -3192,9 +3192,9 @@ unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &
     true
 }
 
-/// Publishes every retained GPU that has no entries yet. `uvm_node.c` has just looked for a
-/// foreign tree when none of ours is live, so this is where a GPU skipped under one becomes
-/// visible once the path is free.
+/// Publishes every retained GPU that has no entries yet, from parent slot `from` on.
+/// `uvm_node.c` has just looked for a foreign tree when none of ours is live, so this is where
+/// a GPU skipped under one becomes visible once the path is free.
 ///
 /// The device is looked up again by UUID (`gpu_id_of`) under the locks this runs under, not
 /// taken from the registration: the GPU may have been removed since and another GPU may have
@@ -3206,9 +3206,9 @@ unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &
 /// Called with `nv_rs_uvm_lock` held.
 unsafe fn procfs_publish_pending(
     slots: &mut GpuSlots,
+    mut from: usize,
     gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
 ) {
-    let mut from = 0;
     while let Some(gpu) = slots.pending(from) {
         from = gpu.slot + 1;
         let Some(gpu_id) = gpu_id_of(&gpu.uuid) else {
@@ -3226,14 +3226,15 @@ fn gpu_id_of_uuid(uuid: &[u8; 16]) -> Option<u32> {
 }
 
 /// `uvm_node.c` has removed the entries that kept GPUs registered meanwhile from being
-/// published: publishes every pending GPU, as the next retain would.
+/// published: publishes the pending GPUs from parent slot `from` (the first one it put off)
+/// on, as the next retain would.
 ///
 /// # Safety
 /// Called with the RM node lock and `nv_rs_uvm_lock` held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_procfs_publish_pending() {
+pub unsafe extern "C" fn nv_rs_uvm_procfs_publish_pending(from: u32) {
     let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
-    unsafe { procfs_publish_pending(slots, gpu_id_of_uuid) };
+    unsafe { procfs_publish_pending(slots, from as usize, gpu_id_of_uuid) };
 }
 
 /// `uvm_gpu_retain_by_uuid` on the parent slots ([`PARENT_GPU_SLOTS`]): a GPU already present
@@ -3252,7 +3253,7 @@ unsafe fn retain_parent_slot(
     gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
 ) -> Option<usize> {
     let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
-    unsafe { procfs_publish_pending(slots, gpu_id_of) };
+    unsafe { procfs_publish_pending(slots, 0, gpu_id_of) };
     let slot = slots.retain(uuid)?;
     match slots.retains(slot) {
         1 => {
@@ -5973,6 +5974,33 @@ mod tests {
             for uuid in [&a, &a, &b] {
                 release_parent_slot(uuid);
             }
+        }
+    }
+
+    /// The publication after a procfs removal starts at the first GPU `uvm_node.c` put off:
+    /// a pending GPU before it (one whose publication failed in the run that queued the
+    /// removal) is left to the next retain.
+    #[test]
+    fn deferred_publication_resumes_at_the_first_gpu_put_off() {
+        let (a, b) = ([0x71; 16], [0x72; 16]);
+        unsafe {
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let slot_a = retain_parent_slot(0, &a, present).unwrap();
+            let slot_b = retain_parent_slot(1, &b, present).unwrap();
+            nv_rs_test_skip_uvm_procfs_add(false);
+            let published = |slot| (*ptr::addr_of!(PARENT_GPU_SLOTS)).is_published(slot);
+            let (add0, remove0) = procfs_calls();
+            procfs_publish_pending(&mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS), slot_b, present);
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            assert!(!published(slot_a) && published(slot_b));
+            // The next retain publishes A.
+            assert_eq!(retain_parent_slot(1, &b, present), Some(slot_b));
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            assert!(published(slot_a));
+            for uuid in [&a, &b, &b] {
+                release_parent_slot(uuid);
+            }
+            assert_eq!(procfs_calls(), (add0 + 2, remove0 + 2));
         }
     }
 
