@@ -227,7 +227,9 @@ class ModuleCycleTest(unittest.TestCase):
         # remove it. A dry run that fails or omits the module refuses the same way.
         for show_depends in ("install /usr/local/sbin/load-nvidia-rs \n",
                              "install /sbin/modprobe --ignore-install nvidia_rs && /usr/bin/logger x\n",
-                             None, "", "insmod /lib/modules/7.0.0/kernel/drivers/video/nvidia.ko\n"):
+                             None, "", "insmod /lib/modules/7.0.0/kernel/drivers/video/nvidia.ko\n",
+                             # A soft dependency's install command runs during the reload too.
+                             "install /bin/sleep 60 \n" + INSMOD_NVIDIA_RS):
             with self.subTest(show_depends=show_depends):
                 trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"],
                                                      show_depends=show_depends)

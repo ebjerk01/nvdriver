@@ -995,6 +995,8 @@ BLOCKING_INSTALL_COMMANDS = frozenset({"false", "true", "exit", ":"})
 def module_loader(module):
     """How modprobe would load module by name: "insmod", "blocked", "custom" or None if unknown.
 
+    "insmod" means the plan inserts the module and runs no install command.
+
     `modprobe --show-depends` resolves the configuration the way the reload
     would (install patterns such as `install nvidia* ...`, soft dependencies,
     which kmod lets take precedence over an install command), without loading
@@ -1008,16 +1010,18 @@ def module_loader(module):
         return None
     name = module.replace("-", "_")
     commands = []
+    inserted = False
     for line in output.splitlines():
         action, _, rest = line.strip().partition(" ")
         if action == "insmod" and (fields := rest.split()):
             stem = re.sub(r"\.ko(\.\w+)?$", "", Path(fields[0]).name)
-            if stem.replace("-", "_") == name:
-                return "insmod"
+            inserted = inserted or stem.replace("-", "_") == name
         elif action == "install":
             commands.append(rest)
+    # An install command anywhere in the plan, for example on a soft
+    # dependency, also runs during the reload, so it refuses the cycle too.
     if not commands:
-        return None
+        return "insmod" if inserted else None
     for command in commands:
         try:
             words = shlex.split(command)

@@ -73,11 +73,18 @@ the GPU from the driver before starting it. The tool never unbinds, rebinds or
 resets a GPU itself. Run the same command once before unbinding. The use count
 (below) is the last check before the unload, and on nvidia_rs a bound GPU holds
 it, so with the GPU still bound the test is refused as `module_in_use` only when
-every other check passed, and otherwise names the check that failed. Unbind
-only after `module_in_use`. For example, as root:
+every other check passed, and otherwise names the check that failed. For
+example, as root, first with the GPU still bound:
 
 ```sh
-python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json   # expect module_in_use
+python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
+```
+
+Continue only if that run was refused as `module_in_use`. Otherwise fix what it
+names, or leave the GPU bound and skip the module test. Then unbind and run
+again:
+
+```sh
 echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind   # your GPU's PCI address and driver
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
 ```
@@ -108,9 +115,9 @@ the module. If it shows an install command that loads nothing instead, such as
 a bring-up block `install nvidia_rs /bin/false` or `install nvidia* /bin/false`
 (which still lets `insmod` load the module by hand), neither the reload nor the
 printed recovery command could bring the driver back, and the test is refused
-as `module_load_blocked`. Any other install command, or a dry run that fails, is
-refused as `module_loader_unverified`: the tool does not time a custom install
-command. In both cases unload and load the module by hand to measure it. A
+as `module_load_blocked`. Any other install command in the plan, also one for a
+soft dependency, or a dry run that fails, is refused as
+`module_loader_unverified`: the tool does not time a custom install command. In both cases unload and load the module by hand to measure it. A
 `blacklist` entry only affects loads by alias and does not change the result.
 
 Last, the test requires a use count of 0 (`/sys/module/MODULE/refcnt`): a GPU
