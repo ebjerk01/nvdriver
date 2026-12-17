@@ -101,6 +101,8 @@ pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gp10x_aux;
 pub mod gp10x_dp_drive;
+pub mod gp10x_sor_bringup;
+pub mod gp10x_sor_dp_link;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
 pub mod gr_golden;

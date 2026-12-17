@@ -33,6 +33,7 @@ use nv_rs_core::gpu::evo_v0205::{
     REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
 };
 use nv_rs_core::gpu::evo_v0205::{gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs};
+use nv_rs_core::gpu::gp10x_sor_bringup::{sor_power_up, G_POWER_POLL};
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
@@ -942,35 +943,19 @@ pub(crate) fn pascal_gop_dpys() -> u32 {
 /// GOP takeover: powers up `sor` before the modeset that attaches it. The cold path does this for
 /// every SOR in `init_pascal_sw_caps`; the takeover skips that block, and a SOR the GOP left off
 /// (`0x61c004` = `0x1000_0000`) stays dark (observed on GTX 1060 as boot display: HDMI dark
-/// without it, lit with it). Stock's SOR pad power-up (static analysis), `soff = sor * 0x800`:
-/// `0x61c040 = 0x8000`, `0x61c060 = 0x28000`, RMW `0x61c030 = (cur & 0xbfff_000f) | 0x8800`,
-/// RMW `0x61c004 = (cur & !0x1_0000) | 0x8000_0001`, then poll `0x61c004` bit 31 clear (stock
-/// budget `0x5bb`; here 100 ms). A SOR the GOP drives is never touched (`PASCAL_GOP_SORS`).
-/// Returns `false` when the trigger bit did not clear in time.
+/// without it, lit with it). Stock's SOR pad power-up (static analysis, `_nv057056rm`) is
+/// `gp10x_sor_bringup::sor_power_up` (stock budget `0x5bb`; here 100 ms). A SOR the GOP drives
+/// is never touched (`PASCAL_GOP_SORS`). Returns `false` when the trigger bit did not clear in
+/// time or the bus was lost.
 unsafe fn pascal_sor_power_up(pci: *mut c_void, sor: u32) -> bool {
-    unsafe {
-        if !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed)
-            || sor >= 4
-            || PASCAL_GOP_SORS.load(Ordering::Relaxed) & (1 << sor) != 0
-        {
-            return true;
-        }
-        let sb = sor * 0x800;
-        wr32(pci, 0x61c040 + sb, 0x8000);
-        wr32(pci, 0x61c060 + sb, 0x28000);
-        wr32(pci, 0x61c030 + sb, (rd32(pci, 0x61c030 + sb) & 0xbfff_000f) | 0x8800);
-        wr32(pci, 0x61c004 + sb, (rd32(pci, 0x61c004 + sb) & !0x1_0000) | 0x8000_0001);
-        let mut t = 0u32;
-        while t < 20_000 {
-            let v = rd32(pci, 0x61c004 + sb);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                return v != u32::MAX;
-            }
-            delay_us(5);
-            t += 1;
-        }
-        false
+    if !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed)
+        || sor >= 4
+        || PASCAL_GOP_SORS.load(Ordering::Relaxed) & (1 << sor) != 0
+    {
+        return true;
     }
+    let mut io = EvoPciBar0 { pci };
+    sor_power_up(&mut io, sor, G_POWER_POLL, delay_us).is_ok()
 }
 
 /// Stock (static analysis, `_nv024675rm`): the pending INTR_DISPATCH (`0x610088`) and INTR_SV
