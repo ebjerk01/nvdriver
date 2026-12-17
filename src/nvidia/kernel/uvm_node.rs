@@ -10,9 +10,10 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
+use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
-use nv_rs_core::uvm::procfs::{self, EntryNames, GpuInfo, GpuTable, Released, Retained};
+use nv_rs_core::uvm::procfs::{self, EntryNames, GpuInfo};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -21,7 +22,7 @@ use nv_rs_core::uvm::va_space::{
     GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, UnmapOutcome,
     Vma, FILE_CHANNELS, FILE_RANGES,
 };
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -107,7 +108,10 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_uvm_procfs_set_retained(slot: u32, count: u64);
     fn nv_rs_uvm_procfs_remove_gpu(slot: u32);
-    fn nv_rs_uvm_procfs_untracked();
+    fn nv_rs_uvm_tools_lock();
+    fn nv_rs_uvm_tools_unlock();
+    fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
+    fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -3027,6 +3031,9 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// Global UVM parent indices and which of their GPUs have `/proc/driver/nvidia-uvm` entries,
+/// protected by `nv_rs_uvm_lock`. Changed by [`retain_parent_slot`] and [`release_parent_slot`].
+static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
 /// window using 64-entry DMA-batched `write64_batch` calls. Returns the exact number of 4 KiB
@@ -3154,9 +3161,6 @@ fn external_object_bounds(
     Ok(backing)
 }
 
-/// GPUs the built-in UVM retains, for `/proc/driver/nvidia-uvm` (`uvm::procfs`). Changed only
-/// by `KernelUvmBackend::{retain_gpu, release_gpu}`, which run under `nv_rs_uvm_lock`.
-static mut PROCFS_GPUS: GpuTable = GpuTable::new();
 /// Names handed to `nv_rs_uvm_procfs_add_gpu`, written in place under `nv_rs_uvm_lock`.
 static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 
@@ -3167,17 +3171,19 @@ static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_publish(table: &mut GpuTable, slot: u8, gpu_id: u32, uuid: &[u8; 16]) -> bool {
+unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &[u8; 16]) -> bool {
     let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
-    names.write(slot, uuid);
-    let id_value = procfs::gpu_id_value(slot);
+    // `slot` < `gpu_slots::PARENT_SLOTS` (32).
+    let index = slot as u8;
+    names.write(index, uuid);
+    let id_value = procfs::gpu_id_value(index);
     let rc = unsafe {
-        nv_rs_uvm_procfs_add_gpu(u32::from(slot), id_value, gpu_id, uuid.as_ptr(), names)
+        nv_rs_uvm_procfs_add_gpu(slot as u32, id_value, gpu_id, uuid.as_ptr(), names)
     };
     if rc != 0 {
         return false;
     }
-    table.set_published(slot);
+    slots.set_published(slot);
     true
 }
 
@@ -3194,80 +3200,69 @@ unsafe fn procfs_publish(table: &mut GpuTable, slot: u8, gpu_id: u32, uuid: &[u8
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
 unsafe fn procfs_publish_pending(
-    table: &mut GpuTable,
+    slots: &mut GpuSlots,
     gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
 ) {
     let mut from = 0;
-    while let Some(gpu) = table.pending(from) {
-        from = gpu.slot.saturating_add(1);
+    while let Some(gpu) = slots.pending(from) {
+        from = gpu.slot + 1;
         let Some(gpu_id) = gpu_id_of(&gpu.uuid) else {
             continue;
         };
-        if unsafe { procfs_publish(table, gpu.slot, gpu_id, &gpu.uuid) } && gpu.count > 1 {
-            unsafe { nv_rs_uvm_procfs_set_retained(u32::from(gpu.slot), gpu.count) };
+        if unsafe { procfs_publish(slots, gpu.slot, gpu_id, &gpu.uuid) } && gpu.count > 1 {
+            unsafe { nv_rs_uvm_procfs_set_retained(gpu.slot as u32, gpu.count) };
         }
     }
 }
 
-/// The procfs half of `uvm_gpu_retain_by_uuid`: the first retain of a GPU creates its
-/// `gpus/` entries, later ones raise `retained_count`. Diagnostics never fail a registration:
-/// a GPU whose entries cannot be made is retained without them, and so is a new GPU when
-/// every slot is taken. Stock fails that retain with `NV_ERR_INSUFFICIENT_RESOURCES`, but
-/// here a slot can stay held by a removed GPU that a VA space still retains, while RM API
-/// admits its replacement; the slot table only limits which GPUs get entries
-/// (`uvm_node.c` logs it once). Returns the token the release must present, 0 for an
-/// untracked retain, whose release does nothing. `gpu_id` is the device the caller just found
-/// for `uuid`; `gpu_id_of` finds the device of a pending GPU's UUID now.
+/// `uvm_gpu_retain_by_uuid` on the parent slots ([`PARENT_GPU_SLOTS`]): a GPU already present
+/// gains a retain, a new one takes the lowest free slot. `None` when every slot is taken (the
+/// caller fails the retain with `NV_ERR_INSUFFICIENT_RESOURCES`). The first retain of a GPU
+/// creates its `/proc/driver/nvidia-uvm` entries, later ones raise `retained_count`.
+/// Diagnostics never fail a registration: a GPU whose entries cannot be made is retained
+/// without them. `gpu_id` is the device the caller just found for `uuid`; `gpu_id_of` finds
+/// the device of a pending GPU's UUID now.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_retain(
+unsafe fn retain_parent_slot(
     gpu_id: u32,
     uuid: &[u8; 16],
     gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
-) -> u64 {
-    let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    unsafe { procfs_publish_pending(table, gpu_id_of) };
-    match table.retain(uuid) {
-        None => {
-            unsafe { nv_rs_uvm_procfs_untracked() };
-            0
+) -> Option<usize> {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    unsafe { procfs_publish_pending(slots, gpu_id_of) };
+    let slot = slots.retain(uuid)?;
+    match slots.retains(slot) {
+        1 => {
+            unsafe { procfs_publish(slots, slot, gpu_id, uuid) };
         }
-        Some(Retained::Again {
-            slot,
-            count,
-            token,
-            published,
-        }) => {
-            if published {
-                unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) };
-            }
-            token
-        }
-        Some(Retained::First { slot, token }) => {
-            unsafe { procfs_publish(table, slot, gpu_id, uuid) };
-            token
-        }
+        count if slots.is_published(slot) => unsafe {
+            nv_rs_uvm_procfs_set_retained(slot as u32, count)
+        },
+        _ => {}
     }
+    Some(slot)
 }
 
-/// The procfs half of `uvm_gpu_release_locked`: the last release removes the GPU's entries.
+/// `uvm_gpu_release_locked` on the parent slots: the last release frees the slot and removes
+/// the GPU's entries.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
-unsafe fn procfs_release(token: u64) {
-    let table = unsafe { &mut *ptr::addr_of_mut!(PROCFS_GPUS) };
-    match table.release(token) {
-        Some(Released::Last {
-            slot,
-            published: true,
-        }) => unsafe { nv_rs_uvm_procfs_remove_gpu(u32::from(slot)) },
-        Some(Released::Still {
-            slot,
-            count,
-            published: true,
-        }) => unsafe { nv_rs_uvm_procfs_set_retained(u32::from(slot), count) },
-        _ => {}
+unsafe fn release_parent_slot(uuid: &[u8; 16]) {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    let Some(slot) = slots.slot(uuid) else {
+        return;
+    };
+    let published = slots.is_published(slot);
+    slots.release(uuid);
+    if !published {
+        return;
+    }
+    match slots.retains(slot) {
+        0 => unsafe { nv_rs_uvm_procfs_remove_gpu(slot as u32) },
+        count => unsafe { nv_rs_uvm_procfs_set_retained(slot as u32, count) },
     }
 }
 
@@ -3278,7 +3273,7 @@ unsafe fn procfs_release(token: u64) {
 /// Called with `nv_rs_uvm_lock` held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_procfs_unpublish_all() {
-    unsafe { (*ptr::addr_of_mut!(PROCFS_GPUS)).unpublish_all() };
+    unsafe { (*ptr::addr_of_mut!(PARENT_GPU_SLOTS)).unpublish_all() };
 }
 
 /// Formats `/proc/driver/nvidia-uvm/gpus/<id>/info` for `uvm_node.c`
@@ -3501,16 +3496,21 @@ impl Backend for KernelUvmBackend {
         // the device `uvm_node.c` resolves from its `gpu_id` stay the same GPU.
         let gpu_id_of =
             |uuid: &[u8; 16]| unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id);
-        let registration = unsafe { procfs_retain(gpu_id, uuid, gpu_id_of) };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
-        let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
-        properties.registration = registration;
-        Ok(Ok(properties))
+        if unsafe { retain_parent_slot(gpu_id, uuid, gpu_id_of) }.is_none() {
+            return Ok(Err(status::INSUFFICIENT_RESOURCES));
+        }
+        Ok(Ok(GpuProperties::for_arch_impl(
+            minor,
+            *uuid,
+            arch,
+            implementation,
+        )))
     }
 
-    fn release_gpu(&mut self, _gpu: u8, registration: u64) -> Result<(), Unavailable> {
-        unsafe { procfs_release(registration) };
+    fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
+        unsafe { release_parent_slot(uuid) };
         Ok(())
     }
 
@@ -5374,6 +5374,119 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     }
 }
 
+/// [`tools::ToolsIo`] of the kernel: the C adapter copies to and from user memory; the VA space and
+/// the managed backing (`MANAGED_RANGES`) are read under `nv_rs_uvm_lock`, which the caller of
+/// [`nv_rs_uvm_file_tools_copy`] does not hold.
+struct KernelToolsIo {
+    file: *mut UvmFile,
+}
+
+impl tools::ToolsIo for KernelToolsIo {
+    fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
+        unsafe { nv_rs_uvm_copy_to_user(user, bytes.as_ptr().cast(), bytes.len()) == 0 }
+    }
+
+    fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
+        unsafe { nv_rs_uvm_copy_from_user(bytes.as_mut_ptr().cast(), user, bytes.len()) == 0 }
+    }
+
+    fn uuid_table(&mut self, command: u32, table: &mut [u8]) {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            let slots = &*ptr::addr_of!(PARENT_GPU_SLOTS);
+            (*self.file).fill_processor_uuid_table(command, table, |uuid| slots.slot(uuid));
+            nv_rs_uvm_tools_unlock();
+        }
+    }
+
+    fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            let result = managed_tools_access(self.file, target, bytes, is_write);
+            nv_rs_uvm_tools_unlock();
+            nv_rs_uvm_cond_resched();
+            result
+        }
+    }
+}
+
+/// With `nv_rs_uvm_lock` held: copy `bytes` to (`is_write`) or from the CPU page backing `target`
+/// in a managed range of `file` (`MANAGED_RANGES`: every managed page is a CPU page from `mmap` on).
+/// `bytes` ends inside that page.
+fn managed_tools_access(
+    file: *mut UvmFile,
+    target: u64,
+    bytes: &mut [u8],
+    is_write: bool,
+) -> NvStatus {
+    if !unsafe { &*file }.tools_page_is_managed(target) {
+        return status::INVALID_ADDRESS;
+    }
+    let owner = file as usize;
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let Some(range) = ranges.iter().find(|r| {
+        r.active
+            && r.owner == owner
+            && target >= r.base
+            && (target - r.base) / PAGE_4K < u64::from(r.pages)
+    }) else {
+        return status::INVALID_ADDRESS;
+    };
+    let offset = (target % PAGE_4K) as usize;
+    if offset + bytes.len() > PAGE_4K as usize || range.cpu_pages.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let page = unsafe { ptr::read(range.cpu_pages.add(((target - range.base) / PAGE_4K) as usize)) };
+    if page.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let backing =
+        unsafe { slice::from_raw_parts_mut(page.cast::<u8>().add(offset), bytes.len()) };
+    if is_write {
+        nv_rs_core::le::idx::copy(backing, bytes);
+    } else {
+        nv_rs_core::le::idx::copy(bytes, backing);
+    }
+    status::OK
+}
+
+/// Completes `UVM_TOOLS_READ/WRITE_PROCESS_MEMORY` and `UVM_TOOLS_GET_PROCESSOR_UUID_TABLE(_V2)`
+/// after [`nv_rs_uvm_file_ioctl`] has run them (`uvm::tools::finish`), with a staging buffer of
+/// [`tools::STAGE_BYTES`]; does nothing for any other command. Returns 0, or -EINVAL for a bad
+/// argument.
+///
+/// # Safety
+/// `file` was initialized and stays open; `block` holds `length` bytes. The caller holds neither
+/// the RM node lock nor `nv_rs_uvm_lock`: this takes `nv_rs_uvm_lock` itself, between user copies.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_tools_copy(
+    file: *mut UvmFile,
+    command: u32,
+    block: *mut u8,
+    length: usize,
+) -> i32 {
+    if !tools::copies_user_memory(command) {
+        return 0;
+    }
+    if !valid(file) || block.is_null() {
+        return EINVAL;
+    }
+    unsafe {
+        let block = slice::from_raw_parts_mut(block, length);
+        let stage = nv_rs_uvm_kvzalloc(tools::STAGE_BYTES).cast::<u8>();
+        let staging = if stage.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts_mut(stage, tools::STAGE_BYTES))
+        };
+        tools::finish(&mut KernelToolsIo { file }, command, block, staging);
+        if !stage.is_null() {
+            nv_rs_uvm_kvfree(stage.cast());
+        }
+    }
+    0
+}
+
 /// nvidia_rs dma-buf export by GPU virtual address: the RM memory object of `[va, va + len)` in this UVM file's
 /// VA space. 0 and the outputs written, or -ENOENT when no external mapping covers the range.
 ///
@@ -5740,7 +5853,6 @@ mod tests {
         fn nv_rs_test_fail_next_uvm_procfs_add();
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
-        fn nv_rs_test_uvm_procfs_untracked_calls() -> u32;
         fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
     }
 
@@ -5763,15 +5875,15 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_fail_next_uvm_procfs_add();
-            let token = procfs_retain(0, &uuid, present);
-            assert_ne!(token, 0);
+            let slot = retain_parent_slot(0, &uuid, present);
+            assert!(slot.is_some());
             assert_eq!(procfs_calls(), (add0 + 1, remove0));
             // The next retain publishes it (add_gpu again), then raises its count.
-            assert_eq!(procfs_retain(0, &uuid, present), token);
+            assert_eq!(retain_parent_slot(0, &uuid, present), slot);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
-            procfs_release(token);
+            release_parent_slot(&uuid);
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
-            procfs_release(token);
+            release_parent_slot(&uuid);
             assert_eq!(procfs_calls(), (add0 + 2, remove0 + 1));
         }
     }
@@ -5782,18 +5894,18 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_skip_uvm_procfs_add(true);
-            let a = procfs_retain(0, &uuid_a, present);
-            let b = procfs_retain(1, &uuid_b, present);
+            assert!(retain_parent_slot(0, &uuid_a, present).is_some());
+            assert!(retain_parent_slot(1, &uuid_b, present).is_some());
             // Each retain retries the one before it; nothing is live, so nothing is removed.
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
-            procfs_release(b);
+            release_parent_slot(&uuid_b);
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             nv_rs_test_skip_uvm_procfs_add(false);
             // The path is free again: A is published first, then the new GPU.
-            let c = procfs_retain(2, &uuid_c, present);
+            assert!(retain_parent_slot(2, &uuid_c, present).is_some());
             assert_eq!(procfs_calls(), (add0 + 5, remove0));
-            procfs_release(a);
-            procfs_release(c);
+            release_parent_slot(&uuid_a);
+            release_parent_slot(&uuid_c);
             assert_eq!(procfs_calls(), (add0 + 5, remove0 + 2));
         }
     }
@@ -5807,49 +5919,47 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             nv_rs_test_skip_uvm_procfs_add(true);
-            let a = procfs_retain(3, &old, present);
+            let a = retain_parent_slot(3, &old, present);
+            assert!(a.is_some());
             assert_eq!(procfs_calls(), (add0 + 1, remove0));
             nv_rs_test_skip_uvm_procfs_add(false);
             // `old` is gone and `new` took gpu_id 3: only `new` is published.
-            let b = procfs_retain(3, &new, |uuid| (*uuid == new).then_some(3));
+            assert!(retain_parent_slot(3, &new, |uuid| (*uuid == new).then_some(3)).is_some());
             assert_eq!(procfs_calls(), (add0 + 2, remove0));
             assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 3);
             // `old` is back at gpu_id 9: published for that device, then retained again.
             let back = |uuid: &[u8; 16]| Some(if *uuid == old { 9 } else { 3 });
-            assert_eq!(procfs_retain(9, &old, back), a);
+            assert_eq!(retain_parent_slot(9, &old, back), a);
             assert_eq!(procfs_calls(), (add0 + 3, remove0));
             assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 9);
-            for token in [a, a, b] {
-                procfs_release(token);
+            for uuid in [&old, &old, &new] {
+                release_parent_slot(uuid);
             }
             assert_eq!(procfs_calls(), (add0 + 3, remove0 + 2));
         }
     }
 
-    /// A full slot table limits which GPUs get entries, never which GPUs register: a new GPU
-    /// is retained without entries or a token, and its release touches no tracked GPU.
+    /// A full parent slot table fails the retain of a new GPU (`retain_gpu` returns
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`) without touching procfs; a retained GPU still gains
+    /// retains, and releasing the refused UUID touches no tracked GPU.
     #[test]
-    fn full_procfs_table_does_not_fail_the_registration() {
+    fn full_parent_slot_table_refuses_a_new_gpu() {
+        const FULL: usize = nv_rs_core::uvm::gpu_slots::PARENT_SLOTS;
         unsafe {
             let (add0, remove0) = procfs_calls();
-            let untracked0 = nv_rs_test_uvm_procfs_untracked_calls();
-            let mut tokens = [0u64; procfs::MAX_PARENT_GPUS];
-            for (i, token) in tokens.iter_mut().enumerate() {
-                *token = procfs_retain(i as u32, &[0x80 + i as u8; 16], present);
-                assert_ne!(*token, 0);
+            for i in 0..FULL {
+                assert_eq!(retain_parent_slot(i as u32, &[0x80 + i as u8; 16], present), Some(i));
             }
-            let full = procfs::MAX_PARENT_GPUS as u32;
+            let full = FULL as u32;
             assert_eq!(procfs_calls(), (add0 + full, remove0));
-            assert_eq!(procfs_retain(full, &[0x7f; 16], present), 0);
+            assert_eq!(retain_parent_slot(full, &[0x7f; 16], present), None);
             assert_eq!(procfs_calls(), (add0 + full, remove0));
-            assert_eq!(nv_rs_test_uvm_procfs_untracked_calls(), untracked0 + 1);
-            // A tracked GPU still gains retains, and the untracked release is a no-op.
-            assert_eq!(procfs_retain(0, &[0x80; 16], present), tokens[0]);
-            procfs_release(0);
-            procfs_release(tokens[0]);
+            assert_eq!(retain_parent_slot(0, &[0x80; 16], present), Some(0));
+            release_parent_slot(&[0x7f; 16]);
+            release_parent_slot(&[0x80; 16]);
             assert_eq!(procfs_calls(), (add0 + full, remove0));
-            for token in tokens {
-                procfs_release(token);
+            for i in 0..FULL {
+                release_parent_slot(&[0x80 + i as u8; 16]);
             }
             assert_eq!(procfs_calls(), (add0 + full, remove0 + full));
         }

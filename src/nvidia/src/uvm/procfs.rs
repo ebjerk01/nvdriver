@@ -11,12 +11,12 @@
 //!
 //! Stock creates a GPU's entries when the first VA space retains it
 //! (`uvm_gpu_retain_by_uuid` -> `add_gpu`) and removes them when the last retain is
-//! released (`uvm_gpu_release_locked` -> `remove_gpu`). [`GpuTable`] mirrors that lifetime,
-//! except that creating the entries may fail or be skipped (a foreign tree owns the path):
-//! the GPU stays retained without entries and the table offers it for publication later.
-//! A new GPU that finds every slot taken is registered without entries and untracked.
-//! Stock 580's `uvm_gpu.c:find_unused_gpu_id` picks the lowest free parent slot, independent
-//! of the device minor. [`gpu_id_value`] follows `uvm_processors.h` for the resulting ID.
+//! released (`uvm_gpu_release_locked` -> `remove_gpu`). The parent slots and retain counts are
+//! [`super::gpu_slots::GpuSlots`] (`find_unused_gpu_id` picks the lowest free parent slot,
+//! independent of the device minor), which also records whether a retained GPU's entries
+//! exist: creating them may fail or be skipped (a foreign tree owns the path), and the GPU
+//! then stays retained without entries and is offered for publication later.
+//! [`gpu_id_value`] follows `uvm_processors.h` for the resulting ID.
 //! `kernel-open/nvidia/uvm_node.c` creates the entries and prints `info` through
 //! [`format_gpu_info`].
 //!
@@ -27,195 +27,12 @@ use crate::gpu::gsp_boot::format_libos_record;
 use crate::le::idx;
 use crate::rmapi::gpu::write_uuid_text;
 
-/// `UVM_PARENT_ID_MAX_GPUS` (`NV_MAX_DEVICES`).
-pub const MAX_PARENT_GPUS: usize = 32;
 /// `UVM_PARENT_ID_MAX_SUB_PROCESSORS` (`uvm_types.h`).
 const MAX_SUB_PROCESSORS: u32 = 8;
 /// `UVM_ID_GPU0_VALUE`: id value 0 is the CPU.
 const GPU0_ID_VALUE: u32 = 1;
 /// The sub-processor index of a GPU without MIG partitions.
 const SUB_PROCESSOR_INDEX: u32 = 0;
-
-/// One registered GPU: its UUID, the token of this registration, how many VA spaces retain it
-/// (0: free slot) and whether its entries exist. A retained GPU whose entries do not exist (a
-/// foreign tree owns the path, or creating them failed) is pending: it holds its slot and
-/// count but no procfs state. No device is kept: one found at registration may be gone, and
-/// another GPU may have its location, by the time a pending GPU is published.
-#[derive(Clone, Copy)]
-struct Slot {
-    uuid: [u8; 16],
-    token: u64,
-    retained: u64,
-    published: bool,
-}
-
-const FREE: Slot = Slot {
-    uuid: [0; 16],
-    token: 0,
-    retained: 0,
-    published: false,
-};
-
-/// Result of [`GpuTable::retain`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Retained {
-    /// First retain: create the entries of parent slot `slot`. Release with `token`.
-    First { slot: u8, token: u64 },
-    /// Another retain; `count` is the new `retained_count`. `published`: the GPU has
-    /// entries to update.
-    Again {
-        slot: u8,
-        count: u64,
-        token: u64,
-        published: bool,
-    },
-}
-
-/// Result of [`GpuTable::release`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Released {
-    /// Last release: remove the entries of `slot` if `published`.
-    Last { slot: u8, published: bool },
-    /// Still retained; `count` is the new `retained_count`. `published`: the GPU has
-    /// entries to update.
-    Still {
-        slot: u8,
-        count: u64,
-        published: bool,
-    },
-}
-
-/// A retained GPU without entries ([`GpuTable::pending`]). The caller finds its device by
-/// `uuid` when it publishes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pending {
-    pub slot: u8,
-    pub uuid: [u8; 16],
-    /// Its `retained_count`.
-    pub count: u64,
-}
-
-/// The parent GPU slots of the built-in UVM (`g_uvm_global.parent_gpus`) with their
-/// retain counts (`uvm_gpu_t::retained_count`).
-pub struct GpuTable {
-    slots: [Slot; MAX_PARENT_GPUS],
-    /// Token of the next first retain; 0 is never issued.
-    next_token: u64,
-}
-
-impl Default for GpuTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GpuTable {
-    pub const fn new() -> Self {
-        Self {
-            slots: [FREE; MAX_PARENT_GPUS],
-            next_token: 1,
-        }
-    }
-
-    /// The slot of the registration `uuid` holds. A minor says nothing about identity: a
-    /// replacement GPU on a reused minor has another UUID, and a returning GPU on a new
-    /// minor has the same one.
-    fn find(&self, uuid: &[u8; 16]) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|s| s.retained != 0 && s.uuid == *uuid)
-    }
-
-    fn find_token(&self, token: u64) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|s| s.retained != 0 && s.token == token)
-    }
-
-    /// `gpu_retain_by_uuid_locked`: a GPU already present gains a retain; a new one takes the
-    /// lowest free parent slot (`find_unused_gpu_id`) and a new token, which its releases
-    /// must present. `None` when all slots are taken. Stock fails the retain there with
-    /// `NV_ERR_INSUFFICIENT_RESOURCES`; here a slot can stay held by a removed GPU that a VA
-    /// space still retains, so the caller registers the GPU without entries instead. A new
-    /// GPU starts pending: [`Self::set_published`] once its entries exist.
-    pub fn retain(&mut self, uuid: &[u8; 16]) -> Option<Retained> {
-        if let Some(index) = self.find(uuid) {
-            let slot = &mut self.slots[index];
-            slot.retained = slot.retained.saturating_add(1);
-            return Some(Retained::Again {
-                slot: index as u8,
-                count: slot.retained,
-                token: slot.token,
-                published: slot.published,
-            });
-        }
-        let index = self.slots.iter().position(|s| s.retained == 0)?;
-        let token = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        self.slots[index] = Slot {
-            uuid: *uuid,
-            token,
-            retained: 1,
-            published: false,
-        };
-        Some(Retained::First {
-            slot: index as u8,
-            token,
-        })
-    }
-
-    /// `uvm_gpu_release_locked` of the registration `token` came from. `None` for a token
-    /// this table does not hold.
-    pub fn release(&mut self, token: u64) -> Option<Released> {
-        let index = self.find_token(token)?;
-        let slot = &mut self.slots[index];
-        let published = slot.published;
-        slot.retained -= 1;
-        Some(if slot.retained == 0 {
-            *slot = FREE;
-            Released::Last {
-                slot: index as u8,
-                published,
-            }
-        } else {
-            Released::Still {
-                slot: index as u8,
-                count: slot.retained,
-                published,
-            }
-        })
-    }
-
-    /// The entries of `slot` exist now.
-    pub fn set_published(&mut self, slot: u8) {
-        if let Some(s) = self.slots.get_mut(usize::from(slot)) {
-            s.published = s.retained != 0;
-        }
-    }
-
-    /// The built-in tree went away under its retained GPUs (a stock nvidia_uvm is loading):
-    /// every GPU is pending again and is published once the path is free.
-    pub fn unpublish_all(&mut self) {
-        for s in &mut self.slots {
-            s.published = false;
-        }
-    }
-
-    /// The first retained GPU at or after slot `from` that has no entries.
-    pub fn pending(&self, from: u8) -> Option<Pending> {
-        let skip = usize::from(from);
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .find(|(_, s)| s.retained != 0 && !s.published)
-            .map(|(index, s)| Pending {
-                slot: index as u8,
-                uuid: s.uuid,
-                count: s.retained,
-            })
-    }
-}
 
 /// `uvm_id_value` of the GPU in parent slot `slot`
 /// (`uvm_gpu_id_from_sub_processor_index(slot, 0)` in stock 580's `uvm_processors.h`):

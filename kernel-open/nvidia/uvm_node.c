@@ -56,6 +56,7 @@ extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, siz
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
                                 bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
                                 bool rm_lock_held);
+extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
@@ -188,6 +189,10 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
+void nv_rs_uvm_tools_lock(void);
+void nv_rs_uvm_tools_unlock(void);
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len);
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -566,6 +571,31 @@ void nv_rs_uvm_cond_resched(void)
     cond_resched();
 }
 
+/* The UVM tools commands that copy to or from user memory (nv_rs_uvm_file_tools_copy) run with no
+ * lock held and take nv_rs_uvm_lock only around each look at the VA space, as stock uvm_tools.c
+ * drops the VA space lock around its user copies: a user page fault under nv_rs_uvm_lock would
+ * invert the order nv_rs_uvm_mmap takes (mmap_lock, then nv_rs_uvm_lock). */
+void nv_rs_uvm_tools_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_tools_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* Bytes not copied, as copy_to_user / copy_from_user. */
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len)
+{
+    return copy_to_user(u64_to_user_ptr(user), src, len);
+}
+
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len)
+{
+    return copy_from_user(dst, u64_to_user_ptr(user), len);
+}
+
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
 {
     struct page *p;
@@ -838,7 +868,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     bool proc_checked = false, proc_exists = false;
     unsigned int proc_gen = 0;
     bool need_rm_lock;
-    size_t size = 0;
+    bool log_runtime, have_status = false;
+    size_t size = 0, status_off = 0;
     u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc = 0;
@@ -904,10 +935,22 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         proc_exists = nv_rs_uvm_proc_tree_exists();
         proc_checked = true;
     }
-    if (nv_rs_runtime_engines()) {
-        size_t status_off = 0;
+    /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
+    log_runtime = nv_rs_runtime_engines();
+    if (log_runtime)
+        have_status = nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 &&
+                      status_off + sizeof(u32) <= size;
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (need_rm_lock)
+        nv_rs_rmapi_node_unlock();
+    if (target_file)
+        fput(target_file);
+    /* the tools commands that move data through user memory finish here, outside both locks */
+    if (rc == 0)
+        rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
+    if (log_runtime) {
         u32 rm_st = 0;
-        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (have_status)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         /* Skip benign NV_WARN_* status codes (0x10000..=0x1ffff, e.g.
          * NV_WARN_NOTHING_TO_DO 0x10006 from UVM_MM_INITIALIZE when HMM is off)
@@ -931,11 +974,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
-    mutex_unlock(&nv_rs_uvm_lock);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_unlock();
-    if (target_file)
-        fput(target_file);
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
     if (buf != stack_buf)
@@ -1029,7 +1067,7 @@ static struct miscdevice nv_rs_uvm_device = {
  * would make a later stock nvidia-uvm.ko (bridge mode) fail uvm_procfs_init and not load.
  * A GPU whose entries are skipped (a foreign tree owns the path) or fail is still registered;
  * Rust offers it to nv_rs_uvm_procfs_add_gpu again on later registrations. A GPU that finds
- * all NV_RS_UVM_PROCFS_SLOTS taken is registered too, without entries (logged once).
+ * all NV_RS_UVM_PROCFS_SLOTS parent slots taken is not registered (NV_ERR_INSUFFICIENT_RESOURCES).
  *
  * A stock nvidia-uvm.ko loaded later (stock NVIDIA kept for another GPU) fails uvm_procfs_init,
  * and so its load, if the name is taken. A module notifier therefore removes the built-in tree
@@ -1037,7 +1075,7 @@ static struct miscdevice nv_rs_uvm_device = {
  * or its load failed; the retained GPUs become pending and are published again by a later
  * registration. A load that was already past that point when the notifier was registered is
  * found in /sys/module before the tree is made (nv_rs_uvm_stock_uvm_present). */
-#define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::procfs::MAX_PARENT_GPUS */
+#define NV_RS_UVM_PROCFS_SLOTS 32 /* uvm::gpu_slots::PARENT_SLOTS */
 #define NV_RS_UVM_PROCFS_INFO_MAX 320 /* uvm::procfs::INFO_TEXT_MAX */
 #define NV_RS_UVM_PROCFS_DIR_MODE (S_IFDIR | S_IRUGO | S_IXUGO) /* NV_CREATE_PROC_DIR */
 
@@ -1067,7 +1105,6 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
                              const struct nv_rs_uvm_procfs_names *names);
 void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count);
 void nv_rs_uvm_procfs_remove_gpu(u32 slot);
-void nv_rs_uvm_procfs_untracked(void);
 
 static struct proc_dir_entry *nv_rs_uvm_proc_root;
 static struct proc_dir_entry *nv_rs_uvm_proc_gpus;
@@ -1264,15 +1301,6 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
 }
 
 /* retained_count of the GPU in `slot` after another retain or a release that is not the last. */
-/* A new GPU found every slot taken, possibly by removed GPUs a VA space still retains. The
- * slots bound the diagnostics, not GPU admission: the GPU is registered without entries.
- * Called with nv_rs_uvm_lock held. */
-void nv_rs_uvm_procfs_untracked(void)
-{
-    pr_warn_once("nvidia_rs: all %d /proc/driver/nvidia-uvm GPU slots are in use; GPU registration continues without its entries\n",
-                 NV_RS_UVM_PROCFS_SLOTS);
-}
-
 void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count)
 {
     if (slot < NV_RS_UVM_PROCFS_SLOTS)
