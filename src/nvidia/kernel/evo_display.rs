@@ -34,6 +34,7 @@ use nv_rs_core::gpu::evo_v0205::{
 };
 use nv_rs_core::gpu::evo_v0205::{gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs};
 use nv_rs_core::gpu::registers::RegisterIo;
+use nv_rs_core::gpu::tmds_link_script::{read_prom_tmds_link_drive, tmds_link_key, TmdsLinkDrive};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -2591,6 +2592,7 @@ unsafe fn pascal_sv2_tmds(
     pad_macro: u32,
     sublink_b: bool,
     pclk_khz: u32,
+    link: Option<TmdsLinkDrive>,
 ) -> Result<(), i32> {
     unsafe {
         let hb = head * 0x800;
@@ -2611,19 +2613,30 @@ unsafe fn pascal_sv2_tmds(
         // stock leaves the other sublink's registers alone (P400 traces: DFP-1/A, DFP-3/B on
         // SOR0, DFP-5/B on SOR1). Stock (static analysis, `_nv057143rm`) writes the per-lane
         // drive bytes at `0x61c118 + (sor * 0x10 + sublink) * 0x80` and `+0x8`, a fixed TMDS
-        // drive, not the DP swing table. <= 165 MHz: the P400 stock values (BAR0 trace,
-        // 119-148.5 MHz). Above: the GTX 1060 stock values at 241.5 MHz (stock driver readback,
-        // SOR0 sublink B: drive `0x3f3f3f3f`, `0x3f`, preemphasis `0x05050505`,
-        // `0x61c144`/`0x61c1c4` top byte `0x34`). [G] The 165 MHz split: the only stock data
-        // points lie on either side of it.
-        let (lanes, lane4, pre, slew) = if pclk_khz > 165_000 {
-            (0x3f3f_3f3f, 0x3f, 0x0505_0505, 0x3400_0000)
-        } else {
-            (0x2020_2020, 0x20, 0, 0x4400_0000)
+        // drive, not the DP swing table. The values per pixel-clock band come from the link's
+        // VBIOS display script (`tmds_link_script`): drive, pre-emphasis, the `0x61c144` band
+        // byte, `0x61c00c` and `0x61c018`. GTX 1060 stock readbacks match that script in all
+        // bands. Without a usable script: the P400 stock values (BAR0 trace, 119-148.5 MHz)
+        // up to 165 MHz, the GTX 1060 stock values at 241.5 MHz above.
+        let (lanes, lane4, pre, slew, link_pll, link_ctl) = match link {
+            Some(l) => (
+                l.drive,
+                l.drive_lane4,
+                l.preemphasis,
+                u32::from(l.pad_band) << 24,
+                l.link_pll.unwrap_or(0x0505_0000),
+                l.link_ctl,
+            ),
+            None if pclk_khz > 165_000 => {
+                (0x3f3f_3f3f, Some(0x3f), 0x0505_0505, 0x3400_0000, 0x0505_0000, 0x0024_5af8)
+            }
+            None => (0x2020_2020, Some(0x20), 0, 0x4400_0000, 0x0505_0000, 0x0024_5af8),
         };
         let drv = if sublink_b { 0x61c198 } else { 0x61c118 } + sb;
         wr32(pci, drv, lanes);
-        wr32(pci, drv + 4, lane4);
+        if let Some(v) = lane4 {
+            wr32(pci, drv + 4, v);
+        }
         wr32(pci, drv + 8, pre);
         wr32(pci, 0x61c144 + sb, (rd32(pci, 0x61c144 + sb) & 0x00ff_ffff) | slew);
         wr32(pci, 0x61c1c4 + sb, (rd32(pci, 0x61c1c4 + sb) & 0x00ff_ffff) | slew);
@@ -2632,16 +2645,13 @@ unsafe fn pascal_sv2_tmds(
             return Err(-5);
         }
         wr32(pci, 0x61c138 + sb, (pad & !0xf) | 0x2);
-        wr32(pci, 0x61c00c + sb, 0x0505_0000);
+        wr32(pci, 0x61c00c + sb, link_pll);
         wr32(pci, 0x61c010 + sb, 0x0000_0d00);
         wr32(pci, 0x61c1b8 + sb, 0x4800_0500);
         wr32(pci, 0x61c014 + sb, 0x0002_0000);
-        // TODO: bits 6:3 and 9 of 0x61c018 are per-lane board data (stock, static analysis:
-        // `_nv057210rm` builds them from per-lane booleans the HAL fills from the board's DCB
-        // pad-link data): P400 stock `0x00245af8`, GTX 1060 stock `0x00245888`, both TMDS.
-        // Derive them from the DCB once the field is mapped. Observed on GTX 1060: the P400
-        // value does not affect colour.
-        wr32(pci, 0x61c018 + sb, 0x0024_5af8);
+        // Pixel-clock band value (GTX 1060 stock readback: `0x00245af8` up to 165 MHz,
+        // `0x00245888` above, as its VBIOS script writes).
+        wr32(pci, 0x61c018 + sb, link_ctl);
         delay_us(50);
         wr32(pci, 0x61c138 + sb, (pad & !0x2f0f) | 0x0400);
         // SOR clock: keep the low link/PLL bits, set bits 17:16.
@@ -2721,6 +2731,7 @@ unsafe fn service_supervisor_pascal(
     sublink_b: bool,
     enable_mode: u32,
     pclk_khz: u32,
+    link: Option<TmdsLinkDrive>,
 ) -> i32 {
     unsafe {
         let program = enable_mode == 1 && pclk_khz != 0;
@@ -2751,7 +2762,7 @@ unsafe fn service_supervisor_pascal(
                 seen |= 2;
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
                 if program {
-                    if let Err(e) = pascal_sv2_tmds(pci, head, sor, pad_macro, sublink_b, pclk_khz) {
+                    if let Err(e) = pascal_sv2_tmds(pci, head, sor, pad_macro, sublink_b, pclk_khz, link) {
                         sv2_err = e;
                     }
                 }
@@ -2908,7 +2919,32 @@ pub(crate) unsafe fn service_supervisor(
                 // Trigger bit 31 still set after the poll: note `0x4556_0064 + sor` = `0x61c004`.
                 display_note(pci, 0x4556_0064 + sor, rd32(pci, 0x61c004 + sor * 0x800));
             }
-            let rc = service_supervisor_pascal(pci, head, sor, pad_macro, sublink_b, enable_mode, pclk_khz);
+            // Band settings of this link's VBIOS display script, read before the supervisor
+            // runs. Bringup note `0x4556_0020`: link key, band byte, drive and pre-emphasis
+            // bytes (`0x00ffffff` low bits: no usable script); `0x4556_0021`: link control.
+            let link = if enable_mode == 1 && pclk_khz != 0 {
+                let key = tmds_link_key(1u8 << pad_macro.min(7), sublink_b);
+                let link = read_prom_tmds_link_drive(
+                    |addr| {
+                        let mut val = 0u32;
+                        let _ = nv_rs_pci_read32(pci, addr, &mut val);
+                        val
+                    },
+                    key,
+                    pclk_khz,
+                );
+                let note = link.map_or(0x00ff_ffff, |l| {
+                    (u32::from(l.pad_band) << 16) | ((l.drive & 0xff) << 8) | (l.preemphasis & 0xff)
+                });
+                display_note(pci, 0x4556_0020, (u32::from(key) << 24) | note);
+                if let Some(l) = link {
+                    display_note(pci, 0x4556_0021, l.link_ctl);
+                }
+                link
+            } else {
+                None
+            };
+            let rc = service_supervisor_pascal(pci, head, sor, pad_macro, sublink_b, enable_mode, pclk_khz, link);
             if rc == 0 {
                 if enable_mode == 1 {
                     slot.topo.set_head_active(
