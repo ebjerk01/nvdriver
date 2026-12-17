@@ -72,21 +72,36 @@ With `--module-cycle` the run contains only the module test, and you unbind
 the GPU from the driver before starting it. The tool never unbinds, rebinds or
 resets a GPU itself. Run the same command once before unbinding. The use count
 (below) is the last check before the unload, and on nvidia_rs a bound GPU holds
-it, so with the GPU still bound the test is refused as `module_in_use` only when
-every other check passed, and otherwise names the check that failed. For
-example, as root, first with the GPU still bound:
+it once it has been opened (run `nvidia-smi` first; right after a bind the count
+can still be 0, and the run then performs the cycle). With the GPU still bound
+the test is refused as `module_in_use` only when every other check passed, and
+otherwise names the check that failed. For example, as root, first with the GPU
+still bound:
 
 ```sh
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
 ```
 
 Continue only if that run was refused as `module_in_use`. Otherwise fix what it
-names, or leave the GPU bound and skip the module test. Then unbind and run
-again:
+names, or leave the GPU bound and skip the module test. The count also covers
+other GPUs bound to the driver (listed as PCI addresses under
+`/sys/bus/pci/drivers/nvidia_rs/`) and open device files (`fuser -v
+/dev/nvidia*`; a `kernel mount` entry there is a bind-mounted node, not a user).
+Unbind every GPU the driver holds and stop those processes, then run again:
 
 ```sh
 echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind   # your GPU's PCI address and driver
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
+```
+
+If this second run is refused, nothing was unloaded and the GPU stays unbound.
+Bind it back, then let the device nodes follow (`nvdriver-devnodes.service` if
+you installed it, otherwise `tools/bind_dev_nodes.sh --bind`) and check it:
+
+```sh
+echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/bind
+systemctl restart nvdriver-devnodes.service
+nvidia-smi
 ```
 
 The reload probes the GPU again, so the driver normally binds it back; check
