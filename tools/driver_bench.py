@@ -615,7 +615,7 @@ def recovery_advice(module, parameters):
     if not parameters:
         return f"load it as root with `modprobe {module}` (it had no parameters set before the cycle), {check}"
     return (f"load it as root with the parameters it had before the cycle: "
-            f"`{' '.join(['modprobe', module, *parameters])}`, {check}. A bare `modprobe {module}` "
+            f"`{shlex.join(['modprobe', module, *parameters])}`, {check}. A bare `modprobe {module}` "
             "or a reboot applies only the modprobe.d configuration, which may not restore them")
 
 
@@ -721,6 +721,10 @@ def run(args):
     tool, distro = software_metadata()
     identity.update(distro, nvidia_persistenced=persistenced_running(),
                     gpu_state=getattr(args, "gpu_state", "unknown"))
+    if args.pci_bdf:
+        # Runs without CUDA identification (the module test) still record
+        # which GPU they belong to. identify() replaces it with CUDA's answer.
+        identity["pci_bdf"] = args.pci_bdf
     results, issues, tests, inference = {}, [], {}, {}
     stop = None
     probed = False
@@ -796,7 +800,7 @@ def run(args):
     def finish():
         report = make_report(args, identity, results, issues, stop, tests, inference)
         report["tool"] = tool
-        report["interrupted"] = bool(stop and stop["code"] == "interrupted")
+        report["interrupted"] = was_interrupted(stop)
         return report
 
     identity["persistence_mode"] = "unknown"
@@ -848,7 +852,7 @@ def run(args):
                         attempts = llm_results(case, replay[1], metadata)
                         if failure:
                             metadata["error"] = failure
-                    if failure and (failure["code"] in STOP_CODES
+                    if failure and (failure["code"] in STOP_CODES or was_interrupted(failure)
                                     or failure["operation"] == "module_load_us"):
                         stop = failure
             except subprocess.TimeoutExpired:
@@ -858,7 +862,7 @@ def run(args):
             progress = record(case, attempts, failure, reason, started)
             pending = False
             print(progress, flush=True)
-            if stop and stop["code"] == "interrupted":
+            if was_interrupted(stop):
                 break
 
         operation = "identity"
@@ -952,8 +956,9 @@ def live_parameters(module):
 
     modprobe loads by name, so a bare reload would drop options such as
     pci_target and could bind devices beyond this trial's scope. Unset values
-    are omitted. Anything that cannot be read or passed back safely refuses
-    the cycle.
+    are omitted, except an empty pci_target: it acquires no GPU, and leaving
+    it out would load with the default "*" (kernel-open/nvidia/pci_driver.c).
+    Anything that cannot be read or passed back safely refuses the cycle.
     """
     directory = MODULE_ROOT / module / "parameters"
     if not directory.is_dir():
@@ -964,11 +969,11 @@ def live_parameters(module):
             if entry.name in STATUS_ONLY_PARAMETERS:
                 continue
             value = entry.read_text().strip()
-            if value in ("", "(null)"):
+            if value == "(null)" or (value == "" and entry.name != "pci_target"):
                 continue
             # "*" is nvidia_rs's default pci_target (all GPUs). modprobe gets
             # each argument as is, without a shell.
-            if not re.fullmatch(r"[\w.,:@/+=*-]+", value):
+            if not re.fullmatch(r"[\w.,:@/+=*-]*", value):
                 return None
             arguments.append(f"{entry.name}={value}")
     except (OSError, UnicodeDecodeError):
@@ -989,6 +994,11 @@ def reload_failure(problem, module, parameters):
               f"To recover, {recovery_advice(module, parameters)}.",
               file=sys.stderr, flush=True)
     return {**problem, "driver_state": state, "module": module, "parameters": parameters}
+
+
+def was_interrupted(problem):
+    # A failed module reload keeps its own error and marks a Ctrl-C beside it.
+    return bool(problem and (problem["code"] == "interrupted" or problem.get("interrupted") is True))
 
 
 def module_cycle(args, module):
@@ -1031,6 +1041,10 @@ def module_cycle(args, module):
         nonlocal interrupted
         interrupted = True
 
+    def failed(problem):
+        failure = reload_failure(problem, module, parameters)
+        return trials, {**failure, "interrupted": True} if interrupted else failure
+
     # An interrupt during rmmod must leave time to reload a removed module.
     # A timed-out command or failed health check still ends the cycle.
     handler = signal.signal(signal.SIGINT, defer_interrupt)
@@ -1051,22 +1065,20 @@ def module_cycle(args, module):
             trials.append(row)
             if "error" in unload:
                 # A timed-out rmmod may still have removed the module.
-                return trials, reload_failure(unload["error"], module, parameters)
+                return failed(unload["error"])
             # Once removed, allow a minimum recovery window for the reload.
             if problem := check_health():
-                return trials, reload_failure(
-                    {**error("module_unloaded", MODULE_METRICS[1]), "cause": problem}, module, parameters)
+                return failed({**error("module_unloaded", MODULE_METRICS[1]), "cause": problem})
             try:
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
                 budget = 0
             reload = command_sample(["modprobe", "--first-time", module, *parameters], MODULE_METRICS[1],
                                     max(budget, MODULE_RELOAD_TIMEOUT))
-            if "error" in reload and parameters and loaded_module() != module:
-                # A parameter the module refuses at load must not leave the GPU
-                # without its driver: load once more with the configured options
-                # only. The cycle still ends with the original reload error.
-                command_sample(["modprobe", module], MODULE_METRICS[1], MODULE_RELOAD_TIMEOUT)
+            # A failed reload is not retried: a bare modprobe applies only the
+            # modprobe.d options and could bind GPUs outside the recorded
+            # pci_target, and a timed-out load may still be in progress.
+            # reload_failure prints the recovery command with the parameters.
             # A zero exit status does not prove insertion, for example with a
             # configured install command. Check the module and its build.
             if "error" not in reload:
@@ -1078,7 +1090,7 @@ def module_cycle(args, module):
                     reload = {"error": error("module_params_changed", MODULE_METRICS[1])}
             row[MODULE_METRICS[1]] = reload
             if "error" in reload:
-                return trials, reload_failure(reload["error"], module, parameters)
+                return failed(reload["error"])
         return trials, error("interrupted", "module") if interrupted else None
     finally:
         signal.signal(signal.SIGINT, handler)

@@ -190,12 +190,17 @@ def reusable_tree(path):
 
 
 def open_owned(path, flags):
-    """Open a regular file this user owns without following a final symlink."""
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    """Open a regular file this user owns without following a final symlink.
+
+    O_NONBLOCK keeps a planted FIFO from blocking the open before the type
+    check; it is cleared again once the descriptor is known to be a file.
+    """
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
         os.close(fd)
         raise PermissionError(f"{path} is not a regular file owned by this user")
+    os.set_blocking(fd, True)
     return fd
 
 

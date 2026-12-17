@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -105,20 +106,79 @@ class ModuleCycleTest(unittest.TestCase):
                                       params=[["a=1"], ["a=2"]])
         self.assertEqual((problem["code"], problem["driver_state"]), ("module_params_changed", "loaded"))
 
-    def test_refused_parameters_fall_back_to_a_plain_reload(self):
+    def test_failed_reload_is_not_retried_with_a_bare_modprobe(self):
+        # A bare modprobe applies only modprobe.d and could bind GPUs outside
+        # the recorded pci_target. The module is left for the operator.
         def command(argv, name, timeout):
             if argv[:2] == ["modprobe", "--first-time"]:
                 return {"error": bench.error(1, name, "exit")}
             return sample()
 
-        trials, problem, run, _ = self.cycle(loaded=["nvidia_rs", None, "nvidia_rs"], running=["ABC"],
-                                             command=command)
+        trials, problem, run, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"],
+                                                  command=command)
         self.assertEqual([c.args[0] for c in run.call_args_list],
                          [["rmmod", "nvidia_rs"],
-                          ["modprobe", "--first-time", "nvidia_rs", "pci_target=0000:01:00.0"],
-                          ["modprobe", "nvidia_rs"]])
-        self.assertEqual((problem["code"], problem["driver_state"]), (1, "loaded"))
+                          ["modprobe", "--first-time", "nvidia_rs", "pci_target=0000:01:00.0"]])
+        self.assertEqual((problem["code"], problem["driver_state"]), (1, "unconfirmed"))
         self.assertIn("error", trials[0]["module_load_us"])
+        self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", stderr)
+
+    def test_empty_pci_target_is_passed_back_not_dropped(self):
+        # An empty pci_target acquires no GPU. Dropping it would reload with "*".
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
+            params = Path(tmp) / "m" / "parameters"
+            params.mkdir(parents=True)
+            (params / "pci_target").write_text("\n")
+            (params / "blank").write_text("\n")
+            self.assertEqual(bench.live_parameters("m"), ["pci_target="])
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
+                                        params=lambda m: ["pci_target="])
+        self.assertIsNone(problem)
+        self.assertEqual(run.call_args_list[1].args[0], ["modprobe", "--first-time", "nvidia_rs", "pci_target="])
+        self.assertIn("`modprobe nvidia_rs pci_target=`", bench.recovery_advice("nvidia_rs", ["pci_target="]))
+
+    def test_recovery_command_is_quoted_for_a_shell(self):
+        advice = bench.recovery_advice("nvidia_rs", ["pci_target=*"])
+        self.assertIn("`modprobe nvidia_rs 'pci_target=*'`", advice)
+
+    def module_run(self, failure=None, pci_bdf=None):
+        driver = {"module": "nvidia_rs", "nvrm_version": "580", "module_version": None, "kernel": "7",
+                  "device_name": None, "cuda_driver_api": None}
+        load = {"error": {k: failure[k] for k in ("source", "code", "operation")}} if failure else sample()
+        trials = [{"module_unload_us": sample(), "module_load_us": load}]
+        args = argparse.Namespace(pci_bdf=pci_bdf, device=0, expect_module="nvidia_rs", repetitions=1,
+                                  timeout=30, module_cycle=True, yes=True, skip=[], only=[])
+        with (patch.object(bench, "driver_identity", return_value=driver),
+              patch.object(bench, "check_health", return_value=None),
+              patch.object(bench, "pci_ids", return_value={}),
+              patch.object(bench, "module_cycle", return_value=(trials, failure)),
+              patch.object(bench, "execute_worker", return_value=[]),
+              redirect_stdout(io.StringIO())):
+            report = bench.run(args)
+        bench.validate(report)
+        return report
+
+    def test_ctrl_c_during_a_failed_reload_still_reports_the_interrupt(self):
+        def command(argv, name, timeout):
+            if argv[0] == "modprobe":
+                bench.signal.getsignal(bench.signal.SIGINT)(bench.signal.SIGINT, None)
+                return {"error": bench.error(1, name, "exit")}
+            return sample()
+
+        _, problem, _, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command)
+        # The reload error and recovery state stay, with the interrupt beside them.
+        self.assertEqual((problem["code"], problem["driver_state"], problem.get("interrupted")),
+                         (1, "unconfirmed", True))
+        self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", stderr)
+        report = self.module_run(problem)
+        self.assertEqual((report["interrupted"], report["stop"]["code"]), (True, 1))
+        self.assertFalse(self.module_run({**problem, "interrupted": False})["interrupted"])
+
+    def test_module_capture_records_the_supplied_pci_address(self):
+        first, second = (self.module_run(pci_bdf=bdf) for bdf in ("0000:01:00.0", "0000:02:00.0"))
+        self.assertEqual(first["driver"]["pci_bdf"], "0000:01:00.0")
+        self.assertTrue(bench.pci_addresses_differ(first, second))
+        self.assertNotIn("pci_bdf", self.module_run()["driver"])
 
     def test_cycle_refuses_a_module_in_use_before_rmmod(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
@@ -226,8 +286,7 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, run, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command)
         self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
                          ("timeout", "unconfirmed", "nvidia_rs"))
-        # The plain fallback reload was tried and also failed.
-        self.assertEqual(run.call_args_list[-1].args[0], ["modprobe", "nvidia_rs"])
+        self.assertEqual(run.call_count, 2)
         self.assertIn("load it as root with the parameters it had before the cycle", stderr)
 
     def test_recovery_advice_reloads_with_the_parameters_seen_before_the_cycle(self):
@@ -448,6 +507,28 @@ class LlmTrustTest(unittest.TestCase):
             with patch.object(Path, "lstat", lambda self, **kw: foreign(self)):
                 self.assertEqual(llm.tree_state(tree), "foreign")
             self.assertEqual(program.stat().st_mode & 0o777, 0o775)
+
+    def test_cached_fifo_is_refused_without_blocking_on_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "m.gguf"
+            os.mkfifo(fifo, 0o600)
+            outcome = []
+
+            def read():
+                try:
+                    llm.read_owned(fifo)
+                except llm.Skip as exc:
+                    outcome.append(exc)
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(2)
+            if reader.is_alive():
+                # Release the blocked open so the test run can finish.
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                reader.join(2)
+                self.fail("opening a cached FIFO blocked before its type was checked")
+            self.assertRegex(str(outcome[0]), "not a regular file owned by this user")
 
     def test_lock_file_is_never_a_followed_symlink_or_foreign_file(self):
         with tempfile.TemporaryDirectory() as tmp:
