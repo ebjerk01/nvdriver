@@ -6972,7 +6972,9 @@ static u32 evo_head_storage(const struct nv_rs_kms_head_commit *commit)
 }
 
 /* Verifies the board-wired EVO output resource is a TMDS SOR and selects single vs dual link.
- * Rejects unimplemented protocols (DisplayPort, analog DAC/CRT) with -EOPNOTSUPP. */
+ * Rejects unimplemented protocols (DisplayPort, analog DAC/CRT) with -EOPNOTSUPP, and single
+ * link TMDS above 340 MHz (-EINVAL): faster links need TMDS scrambling and the sink's SCDC
+ * setup, which this path does not do. */
 static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index)
 {
@@ -7000,6 +7002,8 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return 0;
 	case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
 	case NVDISP_SOR_PROTO_SINGLE_TMDS_B:
+		if (pclk_khz > 340000U)
+			return -EINVAL;
 		*out_proto = or_proto;
 		return 0;
 	default:
