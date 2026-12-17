@@ -3127,16 +3127,6 @@ fn pascal_gop_dp_link(topo: &PreGspDisplayTopology) -> Option<(usize, u32, u32, 
     Some((idx, sors.trailing_zeros(), sublink, port))
 }
 
-/// The DCB output's DP-table hashes (`[G]`; the GOP's DP output on a GP106 finds its record
-/// by them, `[R]`): type `location << 4 | type`, mask `heads << 8 | link << 6 | or`.
-fn dp_output_hashes(entry: &nv_rs_core::gpu::rom_dcb::Dcb4xDeviceEntry) -> (u16, u16) {
-    let t = (u16::from(entry.location) << 4) | u16::from(entry.dev_type);
-    let m = (u16::from(entry.head_mask) << 8)
-        | (u16::from(entry.sor_link_mask & 0x3) << 6)
-        | u16::from(entry.or_mask & 0x3f);
-    (t, m)
-}
-
 /// Drive LUTs of the GOP's DP output from the board VBIOS DP info table, read through the BAR0
 /// PROM window like the DCB (`read_prom_dcb_board_info_into`). `report` gets
 /// `[table version | outputs << 8 | matched record << 16 | group << 24, luts valid lo, hi]`.
@@ -3173,23 +3163,17 @@ unsafe fn pascal_dp_drive_luts(
         return false;
     };
     report[0] = u32::from(table.version) | (u32::from(table.output_count) << 8) | 0xffff_0000;
-    let mut n = 0usize;
-    while n < usize::from(table.output_count) {
-        if let Ok(Some(o)) = table.output(rom, n) {
-            if o.matches(type_hash, mask_hash) {
-                report[0] = (report[0] & 0xffff) | ((n as u32) << 16) | (u32::from(o.group) << 24);
-                if table.drive_luts_into(rom, &o, luts).is_err() {
-                    luts.valid = 0;
-                    return false;
-                }
-                report[1] = luts.valid as u32;
-                report[2] = (luts.valid >> 32) as u32;
-                return true;
-            }
-        }
-        n += 1;
+    let Some((n, o)) = table.find_output(rom, type_hash, mask_hash) else {
+        return false;
+    };
+    report[0] = (report[0] & 0xffff) | ((n as u32) << 16) | (u32::from(o.group) << 24);
+    if table.drive_luts_into(rom, &o, luts).is_err() {
+        luts.valid = 0;
+        return false;
     }
-    false
+    report[1] = luts.valid as u32;
+    report[2] = (luts.valid >> 32) as u32;
+    true
 }
 
 /// The DP test's drive LUTs; used only under the modeset lock (`nv_rs_modeset_evo_dp_link_test`).
@@ -3377,7 +3361,8 @@ pub(crate) unsafe fn pascal_dp_link_test(
         };
         let pci = slot.pci;
         out[1] = sor | (sublink << 4) | (port << 8) | ((idx as u32) << 16);
-        let (th, mh) = dp_output_hashes(&entry);
+        // The GOP's DP output on a GP106 finds its record by these hashes (`[R]`).
+        let (th, mh) = nv_rs_core::gpu::gp10x_dp_drive::output_hashes(&entry);
         out[2] = u32::from(th) | (u32::from(mh) << 16);
         let mut tab = [0u32; 3];
         let luts = &mut *ptr::addr_of_mut!(DP_TEST_LUTS);

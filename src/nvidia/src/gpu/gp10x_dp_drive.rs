@@ -7,18 +7,22 @@
 //! in), and fills them at display init from the board VBIOS DP table. The values are board
 //! data, not driver literals, so they are parsed from the card's ROM at runtime.
 //!
-//! `[G]` The DP table layout, as this parser reads it (checked against a GP106 board's ROM
-//! through the drive levels below, `[R]`): BIT token `'d'` version 1 holds a 16-bit pointer
-//! to the DP info table; the table header is `{version, header length, output entry length,
-//! output count}` then, for versions `0x40..=0x42`, byte 4 = output record header length,
-//! byte 5 = drive-settings group count, byte 6 = drive-settings entry length, byte 7 = entries
-//! per group. Output entries are 16-bit pointers to output records (`type` u16, `mask` u16,
-//! `flags` u8, ..., group u8 at `+0x11`).
-//! The drive-settings block follows the output entries; each group lists the ten DP-legal
-//! `(VS, PE)` pairs (`VS + PE <= 3`) in VS-major order, and an entry is
-//! `{postcursor, drive current, pre-emphasis, TX power-up}` (versions `0x40`/`0x41`, groups of
-//! forty: ten per postcursor level) or `{drive current, pre-emphasis, TX power-up}` (`0x42`,
-//! no postcursor).
+//! `[S]` The DP table layout (580.178.04: BIT walk `_nv037435rm` -> token handler
+//! `_nv021852rm`, version gate `_nv021843rm`, LUT filler `_nv049179rm`): BIT token `'d'`
+//! version 1 holds a 16-bit pointer to the DP info table (`"1w"`; stock also takes a version 2
+//! token, `"5d"`, which this parser rejects). The table header is `{version, header length,
+//! output entry length, output count}`, then byte 4 = output record length, byte 5 =
+//! drive-settings group count, byte 6 = drive-settings entry length, byte 7 = entries per
+//! group, byte 8 = flags. Stock only fills the LUTs for versions `0x40..=0x42`. Output entries
+//! are 16-bit pointers to output records (`"1d1b6w2b"`: `type` u16 and `mask` u16 as one
+//! dword, `flags` u8 at `+4`, ..., group u8 at `+0x11`).
+//! The drive-settings block follows the output entries; entry `n` of group `g` is at
+//! `block + (g * entries per group + n) * entry length`. Each postcursor level lists the ten
+//! DP-legal `(VS, PE)` pairs (`VS + PE <= 3`) in VS-major order (runs of 4, 3, 2 and 1), and an
+//! entry is `{postcursor, drive current, pre-emphasis, TX power-up}` (`"4b"`, versions
+//! `0x40`/`0x41`, four postcursor levels) or `{drive current, pre-emphasis, TX power-up}`
+//! (`"3b"`, `0x42`, one level). On a GP106 board's ROM dump the stock rules, applied offline,
+//! pick the same records, groups and LUT values as this parser for all three DP outputs.
 //!
 //! The LUTs here are named by the table field they hold. On GP10x stock's programmer (SOR HAL
 //! `_nv057145rm` / `_nv057143rm` / `_nv057174rm`) writes `+0x1118` to `0x61c118`, `+0x1018` to
@@ -29,6 +33,7 @@
 //! Every ROM access is bounds-checked; a short or inconsistent table is an error, never a panic.
 
 use crate::gpu::rom_bit;
+use crate::gpu::rom_dcb::Dcb4xDeviceEntry;
 use crate::le::idx;
 
 /// BIT token id of the DP info table pointer (`'d'`).
@@ -40,10 +45,26 @@ pub const PAIRS_PER_LEVEL: usize = 10;
 /// Start of each voltage-swing run within a level (`VS` 0..=3 have 4, 3, 2, 1 pre-emphasis
 /// levels).
 const VS_RUN_START: [usize; 4] = [0, 4, 7, 9];
+/// `[S]` Bytes stock reads for every output record (`"1d1b6w2b"`, `_nv049179rm`) whatever the
+/// table's record length says.
+const OUTPUT_RECORD_LEN: usize = 0x13;
 
 /// `[S]` The LUT index stock uses for `(VS, PE, PC)` (`_nv026587rm`): `PE + VS * 4 + PC * 0x10`.
 pub const fn lut_index(vs: u8, pe: u8, pc: u8) -> usize {
     (pe as usize & 3) + (vs as usize & 3) * 4 + (pc as usize & 3) * 0x10
+}
+
+/// `[S]` The DP-table hashes of a DCB output, as `_nv021843rm` builds them from the DCB entry:
+/// type `caps[15:8] << 8 | location << 4 | type` and mask `heads << 8 | link << 6 | or`, where
+/// `caps[15:8]` and the link bits (`caps[5:4]`) are set only for DCB types 2, 3, 6 and 8.
+pub const fn output_hashes(entry: &Dcb4xDeviceEntry) -> (u16, u16) {
+    let mut t = ((entry.location as u16) << 4) | entry.dev_type as u16;
+    let mut m = ((entry.head_mask as u16) << 8) | (entry.or_mask as u16 & 0x3f);
+    if matches!(entry.dev_type, 2 | 3 | 6 | 8) {
+        t |= (entry.raw_caps & 0xff00) as u16;
+        m |= ((entry.sor_link_mask & 0x3) as u16) << 6;
+    }
+    (t, m)
 }
 
 /// Why a DP table could not be read.
@@ -79,8 +100,8 @@ pub struct DpInfoTable {
     pub header_len: u8,
     pub output_entry_len: u8,
     pub output_count: u8,
-    /// Length of an output record's header; the group byte at `+0x11` exists when it is
-    /// `>= 0x12` (versions `0x40`/`0x41`).
+    /// Length of an output record. Stock reads the group byte at `+0x11` whatever this is
+    /// (`_nv049179rm`).
     pub output_header_len: u8,
     pub group_count: u8,
     pub cfg_entry_len: u8,
@@ -97,15 +118,30 @@ pub struct DpOutput {
     /// The record's mask hash (`+0x02`): output resource and link bits.
     pub mask_hash: u16,
     pub flags: u8,
-    /// Drive-settings group of this output (`+0x11`), 0 when the record has none.
+    /// Drive-settings group of this output (`+0x11`).
     pub group: u8,
+    /// Version of the table the record came from (the match rule depends on it).
+    pub version: u8,
 }
 
 impl DpOutput {
-    /// A record serves an output whose type hash is equal and whose mask hash bits are
-    /// all present in the record's mask.
+    /// `[S]` stock's record test (`_nv049179rm`), with the output's hashes as one dword
+    /// `type_hash | mask_hash << 16` (`_nv021843rm` builds it from the DCB entry): bits
+    /// 3:0, 5:4 and 15:8 equal, OR bits 19:16 overlapping, and link bits 23:22 overlapping
+    /// (versions above `0x40`) or equal (`0x40`) unless the location bits 5:4 are non-zero.
+    /// Bits 7:6 and 31:24 (heads) are not compared.
     pub const fn matches(&self, type_hash: u16, mask_hash: u16) -> bool {
-        self.type_hash == type_hash && self.mask_hash & mask_hash == mask_hash
+        let d = (type_hash as u32) | ((mask_hash as u32) << 16);
+        let r = (self.type_hash as u32) | ((self.mask_hash as u32) << 16);
+        let x = d ^ r;
+        if (x & 0xff3f) != 0 || (((d & r) >> 16) & 0xf) == 0 {
+            return false;
+        }
+        if self.version > 0x40 {
+            ((((d & r) >> 22) | (d >> 4)) & 3) != 0
+        } else {
+            ((d >> 4) & 3) != 0 || (x & 0xc0_0000) == 0
+        }
     }
 }
 
@@ -182,7 +218,9 @@ impl DpInfoTable {
         self.version < 0x42
     }
 
-    /// Output record `i`; `Ok(None)` for an unused (null) entry.
+    /// Output record `i`; `Ok(None)` for an unused (null) entry, `Err` when the record's 19
+    /// bytes do not fit in the ROM (stock's reader then zeroes it, and a zero record matches
+    /// nothing).
     pub fn output(&self, rom: &[u8], i: usize) -> Result<Option<DpOutput>, DpTableError> {
         if i >= usize::from(self.output_count) {
             return Err(DpTableError::Bounds);
@@ -194,33 +232,40 @@ impl DpInfoTable {
         if ptr == 0 {
             return Ok(None);
         }
-        let has_group = self.version == 0x42 || self.output_header_len >= 0x12;
+        if ptr + OUTPUT_RECORD_LEN > rom.len() {
+            return Err(DpTableError::Bounds);
+        }
         Ok(Some(DpOutput {
             offset: ptr,
             type_hash: rd16(rom, ptr)?,
             mask_hash: rd16(rom, ptr + 2)?,
             flags: rd8(rom, ptr + 4)?,
-            group: if has_group { rd8(rom, ptr + 0x11)? } else { 0 },
+            group: rd8(rom, ptr + 0x11)?,
+            version: self.version,
         }))
     }
 
-    /// The first output record matching `(type_hash, mask_hash)` (see [`DpOutput::matches`]).
+    /// The last output record matching `(type_hash, mask_hash)` (see [`DpOutput::matches`]),
+    /// with its index: stock fills the LUTs from every matching record in table order, so the
+    /// last one wins (`_nv049179rm`). A record that cannot be read is skipped, as stock's
+    /// zeroed record would be.
     pub fn find_output(
         &self,
         rom: &[u8],
         type_hash: u16,
         mask_hash: u16,
-    ) -> Result<Option<DpOutput>, DpTableError> {
+    ) -> Option<(usize, DpOutput)> {
+        let mut found = None;
         let mut i = 0usize;
         while i < usize::from(self.output_count) {
-            if let Some(o) = self.output(rom, i)? {
+            if let Ok(Some(o)) = self.output(rom, i) {
                 if o.matches(type_hash, mask_hash) {
-                    return Ok(Some(o));
+                    found = Some((i, o));
                 }
             }
             i += 1;
         }
-        Ok(None)
+        found
     }
 
     /// Fills the four LUTs for `out` from its drive-settings group.
@@ -243,7 +288,10 @@ impl DpInfoTable {
         luts.valid = 0;
         let levels = if self.has_postcursor() { 4 } else { 1 };
         let group_span = PAIRS_PER_LEVEL * levels;
-        let base_entry = usize::from(out.group) * group_span;
+        // `[S]` `_nv049179rm`: groups are `entries per group` (header byte 7) apart. Stock
+        // bounds the reads only by the ROM image; this also keeps them inside the table's
+        // `group count * entries per group` block.
+        let base_entry = usize::from(out.group) * usize::from(self.entries_per_group);
         if base_entry + group_span > self.cfg_count() {
             return Err(DpTableError::Bounds);
         }
