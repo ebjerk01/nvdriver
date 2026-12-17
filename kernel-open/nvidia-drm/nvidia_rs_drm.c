@@ -3411,13 +3411,23 @@ static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
 			return -EINVAL;
 		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
 			return -EINVAL;
-		if (new_state->src_x != 0U || new_state->src_y != 0U)
-			return -EINVAL;
 
 		is_bl = (mod == 0ULL) ? false :
 			(((mod >> 56) == 0x03ULL) ?
 			 ((mod & 0x10ULL) != 0ULL) :
 			 (nv_fb->nv_gem->kms_mem->block_linear != 0));
+		/* A source origin (a CRTC placed inside a shared desktop framebuffer) is folded
+		 * into the surface OFFSET by the EVO commit: the surface SIZE cannot exceed the
+		 * raster, so VIEWPORT_POINT_IN over a larger surface is not usable. That needs a
+		 * pitch-linear surface and a 256-byte-aligned start. */
+		if (new_state->src_x != 0U || new_state->src_y != 0U) {
+			u64 start = (u64)new_state->fb->offsets[0] +
+				    (u64)(new_state->src_y >> 16) * pitch +
+				    (u64)(new_state->src_x >> 16) * new_state->fb->format->cpp[0];
+
+			if (is_bl || (start & 0xffULL) != 0ULL || start > 0xffffffffULL)
+				return -EINVAL;
+		}
 
 		if (is_bl) {
 			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)
@@ -3430,8 +3440,10 @@ static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
 		if (nv_dev->kms_dev && nv_kms.check_gop_surface && new_state->crtc) {
 			int rc = nv_kms.check_gop_surface(nv_dev->kms_dev,
 							  drm_crtc_index(new_state->crtc),
-							  new_state->fb->width,
-							  new_state->fb->height, pitch,
+							  new_state->fb->width -
+							  (new_state->src_x >> 16),
+							  new_state->fb->height -
+							  (new_state->src_y >> 16), pitch,
 							  new_state->fb->format->format,
 							  is_bl);
 

@@ -7250,8 +7250,43 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	return 0;
 }
 
+static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
+				     const struct nv_rs_kms_head_commit *commit);
+
+/* EVO heads with a source origin (a CRTC at +x+y of a shared desktop framebuffer): the
+ * surface SIZE may not exceed the raster (base and Core surfaces: INVALID_STATE, observed),
+ * so the origin cannot be a VIEWPORT_POINT_IN into the whole framebuffer. It is folded into
+ * the surface OFFSET instead (pitch-linear, 256-byte-aligned start, checked at atomic_check),
+ * and the head sees the framebuffer from that origin on. */
 static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_head_commit *commit)
+{
+	struct nv_rs_kms_head_commit c;
+	u32 cpp = commit->fb_format == 0x36314752U ? 2U : 4U; /* DRM_FORMAT_RGB565 */
+	u64 start;
+
+	if (!commit->enable || (commit->src_x == 0U && commit->src_y == 0U))
+		return kms_hw_commit_head_evo_at(dev, commit);
+	start = (u64)commit->fb_offset + (u64)commit->src_y * commit->fb_pitch +
+		(u64)commit->src_x * cpp;
+	if (evo_commit_is_block_linear(commit) || commit->src_x >= commit->fb_width ||
+	    commit->src_y >= commit->fb_height || (start & 0xffULL) != 0ULL ||
+	    start > 0xffffffffULL) {
+		pr_info_ratelimited("nvidia_rs_modeset: head %u: source origin %u,%u not scannable (pitch %u)\n",
+				    commit->head, commit->src_x, commit->src_y, commit->fb_pitch);
+		return -EINVAL;
+	}
+	c = *commit;
+	c.fb_offset = (u32)start;
+	c.fb_width -= commit->src_x;
+	c.fb_height -= commit->src_y;
+	c.src_x = 0U;
+	c.src_y = 0U;
+	return kms_hw_commit_head_evo_at(dev, &c);
+}
+
+static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
+				     const struct nv_rs_kms_head_commit *commit)
 {
 	u32 head = commit->head;
 	u32 hbase = head * 0x300U;
