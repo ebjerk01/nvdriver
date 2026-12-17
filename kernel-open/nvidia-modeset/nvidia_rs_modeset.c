@@ -901,11 +901,11 @@ struct nv_rs_kms_head_state {
 	u32  gop_surface[5];
 	u32  gop_viewport_in;	/* the GOP's VIEWPORT_SIZE_IN (0x4b8), saved with gop_surface */
 	bool gop_surface_saved;
-	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
-	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
-	 * until the head is flipped to another one. */
-	struct nv_rs_kms_memory *gop_scanout_mem;
-	struct nv_rs_kms_memory *gop_held_mem;
+	/* EVO head: the framebuffer it scans out (no reference while DRM shows it on the
+	 * primary plane), and the one a plane-off, a disable or a failed commit left it on,
+	 * held by a reference until the head is flipped to another one or turned off. */
+	struct nv_rs_kms_memory *scanout_mem;
+	struct nv_rs_kms_memory *held_mem;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -2809,6 +2809,16 @@ static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
 	}
 }
 
+/* Teardown frees every buffer of the device wholesale: forget the heads' scanout buffers and
+ * holds first. The caller holds nv_rs_kms_lock. */
+static void kms_forget_scanout_mems(struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+		dev->heads[i].scanout_mem = dev->heads[i].held_mem = NULL;
+}
+
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
@@ -2998,7 +3008,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				 * would turn the GOP's SOR off. */
 				if (kms_is_evo(dev) && dev->hw_channels_ready && dev->disp_bar0 &&
 				    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << i)) &&
-				    ghs->gop_surface_saved && (ghs->hw_active || ghs->gop_held_mem)) {
+				    ghs->gop_surface_saved && (ghs->hw_active || ghs->held_mem)) {
 					int grc = READ_ONCE(gop_restore_on_disable) ?
 						  kms_gop_restore_console(dev, (u32)i, ghs) : -EINVAL;
 
@@ -3107,8 +3117,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			/* Release framebuffer backing only after EVO scanout detach / channel
 			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
 			mutex_lock(&nv_rs_kms_lock);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			kms_forget_scanout_mems(dev);
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -3176,8 +3185,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				dev->disp_bar0 = NULL;
 			}
 			mutex_lock(&nv_rs_kms_lock);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			kms_forget_scanout_mems(dev);
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -7193,15 +7201,28 @@ static int kms_gop_restore_console(struct nv_rs_kms_device *dev, u32 head,
 	return evo987_gop_core_geometry(dev, head, hs->hw_sor, surf, hs->gop_viewport_in);
 }
 
-/* DRM frees a GOP head's framebuffer once the head stops using it, but the head keeps scanning
- * it out: take a reference until the head is flipped to another one. */
-static void kms_gop_hold_scanout(struct nv_rs_kms_head_state *hs)
+/* DRM frees an EVO head's framebuffer once the primary plane stops using it, but the head keeps
+ * scanning it out: take a reference until the head is flipped to another one or turned off. */
+static void kms_hold_scanout(struct nv_rs_kms_head_state *hs)
 {
-	if (hs->gop_scanout_mem && !hs->gop_held_mem) {
+	if (hs->scanout_mem && !hs->held_mem) {
 		mutex_lock(&nv_rs_kms_lock);
-		hs->gop_scanout_mem->refcount++;
+		hs->scanout_mem->refcount++;
 		mutex_unlock(&nv_rs_kms_lock);
-		hs->gop_held_mem = hs->gop_scanout_mem;
+		hs->held_mem = hs->scanout_mem;
+	}
+}
+
+/* The head scans out `mem` now (NULL: nothing of ours): drop the hold on the previous one. */
+static void kms_set_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
+			    struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_memory *old = hs->held_mem;
+
+	hs->scanout_mem = mem;
+	if (old) {
+		hs->held_mem = NULL;
+		kms_free_memory(dev, old);
 	}
 }
 
@@ -7238,15 +7259,9 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U);
 		}
 		if (sv_rc == 0) {
-			hs->gop_scanout_mem = NULL;
-			if (hs->gop_held_mem) {
-				struct nv_rs_kms_memory *old = hs->gop_held_mem;
-
-				hs->gop_held_mem = NULL;
-				kms_free_memory(dev, old);
-			}
+			kms_set_scanout(dev, hs, NULL);
 		} else if (hs->hw_active) {
-			kms_gop_hold_scanout(hs);
+			kms_hold_scanout(hs);
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
 		hs->hw_active = false;
@@ -7269,7 +7284,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	 * Xorg exit): the head cannot be blanked without a Core exception (see above), so it
 	 * stays on its last framebuffer, held like at disable. */
 	if (!commit->primary_mem && commit->primary_dma_addr == 0ULL && hs->hw_active) {
-		kms_gop_hold_scanout(hs);
+		kms_hold_scanout(hs);
 		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u plane off: left on its last surface\n",
 				    head);
 		return 0;
@@ -7333,13 +7348,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
 	if (sv_rc != 0)
 		return sv_rc;
-	hs->gop_scanout_mem = commit->primary_mem;
-	if (hs->gop_held_mem) {
-		struct nv_rs_kms_memory *old = hs->gop_held_mem;
-
-		hs->gop_held_mem = NULL;
-		kms_free_memory(dev, old);
-	}
+	kms_set_scanout(dev, hs, commit->primary_mem);
 	hs->hw_active = true;
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
@@ -7407,10 +7416,12 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 	if (!commit->enable) {
 		if (hs->hw_active || hs->hw_detach_pending) {
 			if (!kms_hw_detach_head_core(dev, head)) {
+				kms_hold_scanout(hs);
 				hs->hw_detach_pending = true;
 				return -EBUSY;
 			}
 		}
+		kms_set_scanout(dev, hs, NULL);
 		hs->hw_active = false;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
@@ -7420,6 +7431,16 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 		hs->hw_evo_storage = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return 0;
+	}
+	/* The head keeps scanning out its framebuffer until another one is confirmed on screen,
+	 * and a primary plane turned off with the head kept on (a client's framebuffer removed,
+	 * e.g. at Xorg exit) leaves it there: hold it, as for a GOP head, so DRM freeing it
+	 * cannot hand that VRAM to another buffer while it is still on screen. */
+	if (hs->hw_active && commit->primary_mem != hs->scanout_mem) {
+		kms_hold_scanout(hs);
+		if (!commit->primary_mem && hs->held_mem)
+			pr_info_ratelimited("nvidia_rs_modeset: head %u plane off: left on its last surface (ctxdma 0x%x)\n",
+					    head, hs->held_mem->rm_ctxdma_handle);
 	}
 
 	needs_modeset = !hs->hw_active ||
@@ -7643,6 +7664,8 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 			 * may not be on screen, so report the commit as failed. */
 			base_rc = -ETIMEDOUT;
 		}
+		if (will_flip && base_rc == 0)
+			kms_set_scanout(dev, hs, commit->primary_mem);
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
@@ -7675,6 +7698,7 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 
 			if (brc != 0)
 				return brc;
+			kms_set_scanout(dev, hs, commit->primary_mem);
 			hs->hw_fb_format = commit->fb_format;
 			hs->hw_evo_wh = wh;
 			hs->hw_evo_storage = storage;
@@ -7720,6 +7744,7 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
 			}
 		}
+		kms_set_scanout(dev, hs, commit->primary_mem);
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = wh;
 		hs->hw_evo_storage = storage;
