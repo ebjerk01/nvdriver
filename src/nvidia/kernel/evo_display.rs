@@ -3101,3 +3101,497 @@ pub(crate) unsafe fn try_handle_nv0073_ctrl(
             .handle_nv0073_ctrl(cmd, params, Some(&mut io), &mut delay)
     }
 }
+
+// ---- DP link test on the GOP's DP output (Pascal GOP takeover) ----
+
+/// Words of the `pascal_dp_link_test` report: 64 fixed words, then the training trace.
+pub(crate) const DP_TEST_WORDS: usize = 160;
+/// First word of the mode 1 training trace ([`InPlaceDpLink`]).
+const DP_TEST_TRACE_AT: usize = 64;
+/// Words per trace entry.
+const DP_TEST_TRACE_ENTRY: usize = 4;
+/// VBIOS bytes read for the DP info table: its BIT token and record pointers are 16-bit.
+const DP_TEST_ROM_BYTES: usize = 0x1_0000;
+
+/// The GOP's DP output: `(output index, SOR, sublink, AUX port)`.
+fn pascal_gop_dp_link(topo: &PreGspDisplayTopology) -> Option<(usize, u32, u32, u32)> {
+    let dpys = PASCAL_GOP_DPYS.load(Ordering::Relaxed);
+    let sors = PASCAL_GOP_SORS.load(Ordering::Relaxed);
+    if dpys.count_ones() != 1 || sors.count_ones() != 1 {
+        return None;
+    }
+    let idx = dpys.trailing_zeros() as usize;
+    let out = topo.board.outputs.get(idx)?;
+    let port = u32::from(topo.board.aux_port_for_output(idx)?);
+    let sublink = u32::from(out.entry.sor_link_mask & 0x2 != 0);
+    Some((idx, sors.trailing_zeros(), sublink, port))
+}
+
+/// The DCB output's DP-table hashes (`[G]`; the GOP's DP output on a GP106 finds its record
+/// by them, `[R]`): type `location << 4 | type`, mask `heads << 8 | link << 6 | or`.
+fn dp_output_hashes(entry: &nv_rs_core::gpu::rom_dcb::Dcb4xDeviceEntry) -> (u16, u16) {
+    let t = (u16::from(entry.location) << 4) | u16::from(entry.dev_type);
+    let m = (u16::from(entry.head_mask) << 8)
+        | (u16::from(entry.sor_link_mask & 0x3) << 6)
+        | u16::from(entry.or_mask & 0x3f);
+    (t, m)
+}
+
+/// Drive LUTs of the GOP's DP output from the board VBIOS DP info table, read through the BAR0
+/// PROM window like the DCB (`read_prom_dcb_board_info_into`). `report` gets
+/// `[table version | outputs << 8 | matched record << 16 | group << 24, luts valid lo, hi]`.
+/// Fills `luts` in place (no 1 KiB by-value move, which would emit `memcpy`); `false` leaves
+/// `luts.valid` 0.
+unsafe fn pascal_dp_drive_luts(
+    pci: *mut c_void,
+    type_hash: u16,
+    mask_hash: u16,
+    luts: &mut nv_rs_core::gpu::gp10x_dp_drive::DpDriveLuts,
+    report: &mut [u32; 3],
+) -> bool {
+    use nv_rs_core::gpu::gp10x_dp_drive::DpInfoTable;
+    luts.valid = 0;
+    let Some(mut rom) = crate::devinit_bringup::HeapBuf::alloc(DP_TEST_ROM_BYTES) else {
+        return false;
+    };
+    let buf = rom.as_mut_slice();
+    let mut i = 0usize;
+    while i + 4 <= buf.len() {
+        let w = unsafe { rd32(pci, 0x30_0000 + i as u32) };
+        let mut k = 0usize;
+        while k < 4 {
+            buf[i + k] = (w >> (8 * k)) as u8;
+            k += 1;
+        }
+        i += 4;
+    }
+    let rom = rom.as_slice();
+    let Some(bit) = nv_rs_core::gpu::rom_bit::locate_validated(rom) else {
+        return false;
+    };
+    let Ok(Some(table)) = DpInfoTable::find(rom, bit as u32) else {
+        return false;
+    };
+    report[0] = u32::from(table.version) | (u32::from(table.output_count) << 8) | 0xffff_0000;
+    let mut n = 0usize;
+    while n < usize::from(table.output_count) {
+        if let Ok(Some(o)) = table.output(rom, n) {
+            if o.matches(type_hash, mask_hash) {
+                report[0] = (report[0] & 0xffff) | ((n as u32) << 16) | (u32::from(o.group) << 24);
+                if table.drive_luts_into(rom, &o, luts).is_err() {
+                    luts.valid = 0;
+                    return false;
+                }
+                report[1] = luts.valid as u32;
+                report[2] = (luts.valid >> 32) as u32;
+                return true;
+            }
+        }
+        n += 1;
+    }
+    false
+}
+
+/// The DP test's drive LUTs; used only under the modeset lock (`nv_rs_modeset_evo_dp_link_test`).
+static mut DP_TEST_LUTS: nv_rs_core::gpu::gp10x_dp_drive::DpDriveLuts =
+    nv_rs_core::gpu::gp10x_dp_drive::DpDriveLuts::EMPTY;
+
+/// The GOP's live DP link retrained in place: the SOR stays attached, its power, PLL and link
+/// enable stay as they are, and training writes only what stock's `_nv000913rm` writes (the
+/// lane mask, the rate code when it changes, pattern and drive bytes; see
+/// `gp10x_sor_dp_link`). `link_off` leaves the link on.
+///
+/// Every lane status read (`0x202..=0x207`) adds a trace entry of [`DP_TEST_TRACE_ENTRY`] words
+/// while `trace` has room: the drive last programmed (`swing | pe << 2` per lane byte), the
+/// pattern register as read back, then the six status bytes.
+struct InPlaceDpLink<'a, 'b, R: RegisterIo, D: FnMut(u32)> {
+    link: nv_rs_core::gpu::gp10x_sor_dp_link::Gp10xDpLink<'a, R, D>,
+    pci: *mut c_void,
+    /// The pattern register of the link.
+    pat: u32,
+    drive: u32,
+    trace: &'b mut [u32],
+    entries: usize,
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> InPlaceDpLink<'_, '_, R, D> {
+    fn record_status(&mut self, status: &[u8]) {
+        let at = self.entries * DP_TEST_TRACE_ENTRY;
+        let Some(e) = self.trace.get_mut(at..at + DP_TEST_TRACE_ENTRY) else {
+            return;
+        };
+        e[0] = self.drive;
+        // SAFETY: `pci` is the live BAR0 mapping the link itself uses.
+        e[1] = unsafe { rd32(self.pci, self.pat) };
+        e[2] = 0;
+        e[3] = 0;
+        pack_bytes(status, &mut e[2..4]);
+        self.entries += 1;
+    }
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> nv_rs_core::gpu::dp_link_train::DpcdAux
+    for InPlaceDpLink<'_, '_, R, D>
+{
+    fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NvStatus> {
+        self.link.dpcd_read(addr, buf)?;
+        if addr == nv_rs_core::gpu::dp_link_train::dpcd::LANE0_1_STATUS {
+            self.record_status(buf);
+        }
+        Ok(())
+    }
+    fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), NvStatus> {
+        self.link.dpcd_write(addr, data)
+    }
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> nv_rs_core::gpu::dp_link_train::DpSorLink
+    for InPlaceDpLink<'_, '_, R, D>
+{
+    fn set_link_config(
+        &mut self,
+        cfg: &nv_rs_core::gpu::dp_link_train::LinkConfig,
+    ) -> Result<(), NvStatus> {
+        self.link.set_link_config(cfg)
+    }
+    fn set_training_pattern(
+        &mut self,
+        pattern: nv_rs_core::gpu::dp_link_train::TrainingPattern,
+    ) -> Result<(), NvStatus> {
+        self.link.set_training_pattern(pattern)
+    }
+    fn set_drive(
+        &mut self,
+        lanes: u8,
+        drive: &[nv_rs_core::gpu::dp_link_train::LaneDrive; 4],
+    ) -> Result<(), NvStatus> {
+        self.link.set_drive(lanes, drive)?;
+        self.drive = 0;
+        let mut l = 0usize;
+        while l < usize::from(lanes) && l < 4 {
+            self.drive |=
+                (u32::from(drive[l].swing) | (u32::from(drive[l].pre_emphasis) << 2)) << (8 * l);
+            l += 1;
+        }
+        Ok(())
+    }
+    fn link_off(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn delay_us(&mut self, us: u32) {
+        self.link.delay_us(us)
+    }
+}
+
+/// Packs `bytes` little-endian into `words`.
+fn pack_bytes(bytes: &[u8], words: &mut [u32]) {
+    let mut i = 0usize;
+    while i < bytes.len() && i / 4 < words.len() {
+        words[i / 4] |= u32::from(bytes[i]) << (8 * (i % 4));
+        i += 1;
+    }
+}
+
+/// DP link test on the GOP's DP output; the report goes to `out`.
+/// - `mode` 0: read only. DPCD `0x000..=0x00f`, `0x100..=0x107`, `0x200..=0x207` over the
+///   output's AUX port, the SOR's link registers, the VBIOS drive table match.
+/// - `mode` 1: link training in place (`dp_link_train::train_link` on the SOR attached and
+///   lit). `arg`: bits 7:0 the DPCD rate code, 11:8 lanes, bit 16 down-spread, bit 17 pad
+///   calibration after drive changes. `pclk_khz` the head's pixel clock for the bandwidth
+///   check, 24 bpp.
+/// - `mode` 3: pattern probe with the sink told. For TPS1 and then TPS2: DPCD
+///   `TRAINING_PATTERN_SET` first, then the pattern bytes of the `arg` lanes (rate in `arg`
+///   as mode 1), hold `pclk_khz` us (100 us to 50 ms), read DPCD `0x202..=0x209`. Then DPCD
+///   `0x102` = 0, normal video, 1 ms, `0x202..=0x209` again. Shows whether the pattern
+///   register reaches the wire: TPS1 should leave CR_DONE set with symbol lock and inter-lane
+///   alignment clear, TPS2 bring them back.
+///
+/// Report words: 0 `0xd9e0_0000 | mode`; 1 `sor | sublink << 4 | aux << 8 | output << 16`;
+/// 2 `type_hash | mask_hash << 16`; 3..5 the drive-table match; 6..7 LUT `(0,0,0)` drive
+/// current / pre-emphasis; 8..11 DPCD `0x000..=0x00f`; 12..13 `0x100..=0x107`; 14..15
+/// `0x200..=0x207`; 16..37 registers before (order in `regs`); 40 result (0 ok, 1 hw, 2 caps,
+/// 3 mode, 4 exhausted, 5 no LUTs, 6 AUX pad, 7 not trainable, 8 bad argument); 41 the hw
+/// status; 42 `rate | lanes << 8 | attempts << 16`; 43 the final drive (`swing | pe << 2` per
+/// lane byte); 44..45 DPCD `0x200..=0x207` after; 46..49 LINKCTL, pattern, drive, pre-emphasis
+/// after; 50 after a failed retrain, 1 when the drive and pattern registers were put back.
+/// Mode 3: 51 the pattern register during TPS1, 52..53 DPCD `0x202..=0x209` during TPS1,
+/// 54..55 during TPS2, 56..57 after, 58 the pattern register after. 59..61 the drive table at
+/// (VS, PE) (0,0), (2,0), (2,1), post-cursor 0: `drive | pre-emphasis << 8 | power-up << 16`,
+/// bit 31 set when the entry exists. 62 the number of mode 1 trace entries; 64.. the trace,
+/// [`DP_TEST_TRACE_ENTRY`] words per lane status read (see [`InPlaceDpLink`]).
+///
+/// A failed retrain has the pattern off on both ends (`train_link`), and the drive and
+/// pattern registers are put back to what they read before; whether the sink then locks
+/// again without a new training is up to the sink.
+pub(crate) unsafe fn pascal_dp_link_test(
+    gpu_id: u32,
+    mode: u32,
+    arg: u32,
+    pclk_khz: u32,
+    out: &mut [u32; DP_TEST_WORDS],
+) -> i32 {
+    use nv_rs_core::gpu::dp_link_train::{
+        train_link, DpSorLink, DpcdAux, LinkConfig, LinkRate, SourceCaps, TrainError,
+        TrainingPattern,
+    };
+    use nv_rs_core::gpu::gp10x_aux::AuxPad;
+    use nv_rs_core::gpu::gp10x_sor_bringup::{
+        linkctl_reg, running_link_bw, soff, sublink_off, LANE_MASK_MIRROR, LINK_RATE,
+        LINK_RATE_STRIDE, SOR_LANE_CFG, SOR_TX_CTL, SOR_TX_STATUS,
+    };
+    use nv_rs_core::gpu::gp10x_sor_dp_link::{
+        Gp10xDpLink, DP_TRAIN_BLOCK, DP_UPDATE, GP10X_SOURCE, LANE_DRIVE, LANE_DRIVE_HI,
+        LANE_ENABLE, LANE_PREEMPH, LANE_PREEMPH_HI, PAD_CAL, PATTERN, PATTERN_SUBLINK_STRIDE, SEQ,
+    };
+    /// One drive-table entry for the report (words 59..61).
+    fn lut_word(luts: &nv_rs_core::gpu::gp10x_dp_drive::DpDriveLuts, vs: u8, pe: u8) -> u32 {
+        match luts.lookup(vs, pe, 0) {
+            Some(v) => {
+                (v.drive_current & 0xff)
+                    | ((v.preemphasis & 0xff) << 8)
+                    | ((v.tx_pu & 0xff) << 16)
+                    | (1 << 31)
+            }
+            None => 0,
+        }
+    }
+    unsafe {
+        let mut w = 0usize;
+        while w < DP_TEST_WORDS {
+            // Volatile so the loop does not become a `memset` call.
+            ptr::write_volatile(&mut out[w], 0);
+            w += 1;
+        }
+        out[0] = 0xd9e0_0000 | (mode & 0xff);
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return -19;
+        };
+        if !slot.rt.active || slot.pci.is_null() || !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) {
+            return -19;
+        }
+        let Some((idx, sor, sublink, port)) = pascal_gop_dp_link(&slot.topo) else {
+            return -19;
+        };
+        let Some(entry) = slot.topo.board.outputs.get(idx).map(|o| o.entry) else {
+            return -19;
+        };
+        let pci = slot.pci;
+        out[1] = sor | (sublink << 4) | (port << 8) | ((idx as u32) << 16);
+        let (th, mh) = dp_output_hashes(&entry);
+        out[2] = u32::from(th) | (u32::from(mh) << 16);
+        let mut tab = [0u32; 3];
+        let luts = &mut *ptr::addr_of_mut!(DP_TEST_LUTS);
+        let have_luts = pascal_dp_drive_luts(pci, th, mh, luts, &mut tab);
+        let luts = &*luts;
+        out[3] = tab[0];
+        out[4] = tab[1];
+        out[5] = tab[2];
+        if let Some(v) = luts.lookup(0, 0, 0) {
+            out[6] = v.drive_current;
+            out[7] = v.preemphasis;
+        }
+        out[59] = lut_word(luts, 0, 0);
+        out[60] = lut_word(luts, 2, 0);
+        out[61] = lut_word(luts, 2, 1);
+        let s = soff(sor);
+        let so = sublink_off(sor, sublink);
+        let pat = PATTERN + s + sublink * PATTERN_SUBLINK_STRIDE;
+        let regs: [u32; 22] = [
+            linkctl_reg(sor, sublink),
+            LANE_MASK_MIRROR + so,
+            LANE_ENABLE + s,
+            LANE_DRIVE + so,
+            LANE_DRIVE_HI + so,
+            LANE_PREEMPH + so,
+            LANE_PREEMPH_HI + so,
+            PAD_CAL + s,
+            pat,
+            SEQ + s,
+            0x0061_c014 + s,
+            0x0061_c00c + s,
+            SOR_TX_CTL + s,
+            SOR_TX_STATUS + so,
+            SOR_LANE_CFG + s,
+            DP_UPDATE + s,
+            DP_TRAIN_BLOCK + s,
+            REG_PDISP_CLK_REM_SOR0 + s,
+            LINK_RATE,
+            LINK_RATE + LINK_RATE_STRIDE,
+            LINK_RATE + 2 * LINK_RATE_STRIDE,
+            LINK_RATE + 3 * LINK_RATE_STRIDE,
+        ];
+        let mut r = 0usize;
+        while r < regs.len() {
+            out[16 + r] = rd32(pci, regs[r]);
+            r += 1;
+        }
+        let mut pad_io = EvoPciBar0 { pci };
+        let Ok(pad) = AuxPad::power_up(&mut pad_io, port) else {
+            out[40] = 6;
+            return -5;
+        };
+        let mut io = EvoPciBar0 { pci };
+        let rc = match Gp10xDpLink::new(&mut io, sor, sublink, port, luts, delay_us) {
+            Err(e) => {
+                out[40] = 1;
+                out[41] = e.0;
+                -5
+            }
+            Ok(mut link) => {
+                let mut caps = [0u8; 16];
+                let mut set = [0u8; 8];
+                let mut st = [0u8; 8];
+                let a = link.dpcd_read(0x000, &mut caps);
+                let b = link.dpcd_read(0x100, &mut set);
+                let c = link.dpcd_read(0x200, &mut st);
+                pack_bytes(&caps, &mut out[8..12]);
+                pack_bytes(&set, &mut out[12..14]);
+                pack_bytes(&st, &mut out[14..16]);
+                let rate = match arg & 0xff {
+                    0x06 => Some(LinkRate::Rbr),
+                    0x0a => Some(LinkRate::Hbr),
+                    0x14 => Some(LinkRate::Hbr2),
+                    _ => None,
+                };
+                let lanes = ((arg >> 8) & 0xf) as u8;
+                if let Some(e) = a.err().or(b.err()).or(c.err()) {
+                    out[40] = 1;
+                    out[41] = e.0;
+                    -5
+                } else if mode == 3 && rate.is_none_or(|r| running_link_bw(out[33]) != r.bw_code())
+                {
+                    // The probe never changes the rate: out[33] is regs[17], the SOR clock.
+                    out[40] = 8;
+                    -22
+                } else if mode == 3 {
+                    let cfg = LinkConfig {
+                        rate: rate.unwrap_or(LinkRate::Hbr2),
+                        lanes,
+                        enhanced_framing: true,
+                        downspread: false,
+                    };
+                    let hold_us = pclk_khz.clamp(100, 50_000);
+                    let mut rc = 0;
+                    if let Err(e) = link.set_link_config(&cfg) {
+                        out[40] = 1;
+                        out[41] = e.0;
+                        rc = -5;
+                    } else {
+                        let mut w = 52usize;
+                        for p in [TrainingPattern::Tps1, TrainingPattern::Tps2] {
+                            let mut st = [0u8; 8];
+                            let r = link
+                                .dpcd_write(0x102, &[p.dpcd_value()])
+                                .and_then(|()| link.set_training_pattern(p))
+                                .and_then(|()| {
+                                    if p == TrainingPattern::Tps1 {
+                                        out[51] = rd32(pci, pat);
+                                    }
+                                    delay_us(hold_us);
+                                    link.dpcd_read(0x202, &mut st)
+                                });
+                            pack_bytes(&st, &mut out[w..w + 2]);
+                            w += 2;
+                            if let Err(e) = r {
+                                out[40] = 1;
+                                out[41] = e.0;
+                                rc = -5;
+                                break;
+                            }
+                        }
+                    }
+                    // Back to normal video whatever happened: the sink first, as stock.
+                    let off = link.dpcd_write(0x102, &[0]);
+                    wr32(pci, pat, out[24]);
+                    delay_us(1000);
+                    let mut back = [0u8; 8];
+                    let r = link.dpcd_read(0x202, &mut back);
+                    pack_bytes(&back, &mut out[56..58]);
+                    out[58] = rd32(pci, pat);
+                    if off.is_err() || r.is_err() {
+                        -5
+                    } else {
+                        rc
+                    }
+                } else if mode != 1 {
+                    0
+                } else if !have_luts {
+                    out[40] = 5;
+                    -22
+                } else if rate.is_none() {
+                    out[40] = 8;
+                    -22
+                } else if !matches!(link.link_trainable(), Ok(true)) {
+                    out[40] = 7;
+                    -5
+                } else {
+                    link.pad_cal_on_drive = arg & 0x2_0000 != 0;
+                    let src = SourceCaps {
+                        max_rate: rate.unwrap_or(LinkRate::Rbr),
+                        max_lanes: lanes,
+                        downspread: arg & 0x1_0000 != 0,
+                        ..GP10X_SOURCE
+                    };
+                    let (_, trace) = out.split_at_mut(DP_TEST_TRACE_AT);
+                    let mut hw = InPlaceDpLink {
+                        link,
+                        pci,
+                        pat,
+                        drive: 0,
+                        trace,
+                        entries: 0,
+                    };
+                    let res = train_link(&mut hw, &src, pclk_khz, 24);
+                    let mut after = [0u8; 8];
+                    let _ = hw.dpcd_read(0x200, &mut after);
+                    let entries = hw.entries;
+                    out[62] = entries as u32;
+                    pack_bytes(&after, &mut out[44..46]);
+                    match res {
+                        Ok(t) => {
+                            out[42] = u32::from(t.config.rate.bw_code())
+                                | (u32::from(t.config.lanes) << 8)
+                                | (u32::from(t.attempts) << 16);
+                            let mut l = 0usize;
+                            while l < 4 {
+                                out[43] |= (u32::from(t.drive[l].swing)
+                                    | (u32::from(t.drive[l].pre_emphasis) << 2))
+                                    << (8 * l);
+                                l += 1;
+                            }
+                            0
+                        }
+                        Err(e) => {
+                            // regs[3..7] / out[19..23]: drive, drive hi, pre-emphasis, pre-emphasis
+                            // hi; regs[1] / out[17]: the power-up field's register; regs[8] /
+                            // out[24]: the pattern.
+                            let mut k = 0usize;
+                            while k < 4 {
+                                wr32(pci, regs[3 + k], out[19 + k]);
+                                k += 1;
+                            }
+                            wr32(pci, regs[1], out[17]);
+                            wr32(pci, pat, out[24]);
+                            out[50] = 1;
+                            let (code, hw_st) = match e {
+                                TrainError::Hw(st) => (1, st.0),
+                                TrainError::BadCaps => (2, 0),
+                                TrainError::ModeTooLarge => (3, 0),
+                                TrainError::Exhausted => (4, 0),
+                            };
+                            out[40] = code;
+                            out[41] = hw_st;
+                            -5
+                        }
+                    }
+                }
+            }
+        };
+        out[46] = rd32(pci, linkctl_reg(sor, sublink));
+        out[47] = rd32(pci, pat);
+        out[48] = rd32(pci, LANE_DRIVE + so);
+        out[49] = rd32(pci, LANE_PREEMPH + so);
+        pad.restore(&mut pad_io, true);
+        rc
+    }
+}

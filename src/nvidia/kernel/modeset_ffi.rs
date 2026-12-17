@@ -1683,6 +1683,40 @@ pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u3
     }
 }
 
+/// Pascal GOP takeover: DP link test on the GOP's DP output (`pascal_dp_link_test`): `mode`
+/// 0 reads DPCD and the link registers, 1 retrains the link in place, 3 probes the training
+/// patterns. `out` receives `words` (at least `DP_TEST_WORDS`) report words. Returns 0, a
+/// negative errno, or -22 for a short buffer.
+///
+/// # Safety
+/// `out` must be valid for `words` `u32` writes.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_dp_link_test(
+    gpu_id: u32,
+    mode: u32,
+    arg: u32,
+    pclk_khz: u32,
+    out: *mut u32,
+    words: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        const N: usize = crate::evo_display::DP_TEST_WORDS;
+        if out.is_null() || (words as usize) < N {
+            return -22;
+        }
+        let _guard = LockGuard::acquire();
+        let report = &mut *(out as *mut [u32; N]);
+        crate::evo_display::pascal_dp_link_test(gpu_id, mode, arg, pclk_khz, report)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, mode, arg, pclk_khz, out, words);
+        -19
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

@@ -122,6 +122,8 @@ extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
 extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
 extern u32 nv_rs_modeset_evo_gop_handback(u32 gpu_id, u32 enable);
+extern int nv_rs_modeset_evo_dp_link_test(u32 gpu_id, u32 mode, u32 arg, u32 pclk_khz,
+					  u32 *out, u32 words);
 extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
@@ -7145,6 +7147,63 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
 	return evo987_gop_core_kick(dev, head, sor, true);
 }
+
+/* DP link test on the Pascal GOP's DP output (nv_rs_modeset_evo_dp_link_test), run by
+ * writing "MODE ARG PCLK_KHZ" to the write-only dp_link_test parameter: mode 0 reads DPCD and
+ * the SOR link registers, mode 1 retrains the running link in place (SOR attached, power and
+ * PLL untouched; the training writes stock's _nv000913rm makes); mode 3 sends TPS1 and then
+ * TPS2 with the sink told (DPCD 0x102) and reads the sink's lane status, then puts normal video
+ * back. It runs under the open lock and the device's commit lock, so no commit or flip touches
+ * the head meanwhile. The report goes to the kernel log. A test hook, off unless written. */
+#define NV_RS_DP_TEST_WORDS 160U
+
+static int kms_dp_link_test_set(const char *val, const struct kernel_param *kp)
+{
+	struct nv_rs_kms_device *dev = NULL, *d;
+	u32 mode = 0U, arg = 0U, pclk = 0U, i;
+	u32 *rep;
+	int rc;
+
+	if (sscanf(val, "%u %x %u", &mode, &arg, &pclk) < 1 || mode > 3U || mode == 2U)
+		return -EINVAL;
+	rep = kcalloc(NV_RS_DP_TEST_WORDS, sizeof(*rep), GFP_KERNEL);
+	if (!rep)
+		return -ENOMEM;
+	mutex_lock(&nv_rs_kms_open_lock);
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(d, &nv_rs_kms_devices, link) {
+		if (kms_is_evo(d) && d->h_client != 0U && d->hw_channels_ready) {
+			dev = d;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	if (!dev) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		kfree(rep);
+		return -ENODEV;
+	}
+	mutex_lock(&dev->commit_lock);
+	rc = nv_rs_modeset_evo_dp_link_test(dev->gpu_id, mode, arg, pclk, rep,
+					    NV_RS_DP_TEST_WORDS);
+	pr_info("nvidia_rs_modeset: dp_link_test mode %u arg 0x%x pclk %u rc=%d 61009c=0x%x\n",
+		mode, arg, pclk, rc, dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U);
+	mutex_unlock(&dev->commit_lock);
+	mutex_unlock(&nv_rs_kms_open_lock);
+	for (i = 0; i < NV_RS_DP_TEST_WORDS; i += 8U)
+		pr_info("nvidia_rs_modeset: dp_link_test [%02u] %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			i, rep[i], rep[i + 1], rep[i + 2], rep[i + 3], rep[i + 4], rep[i + 5],
+			rep[i + 6], rep[i + 7]);
+	kfree(rep);
+	return rc < 0 ? rc : 0;
+}
+
+static const struct kernel_param_ops kms_dp_link_test_ops = {
+	.set = kms_dp_link_test_set,
+};
+module_param_cb(dp_link_test, &kms_dp_link_test_ops, NULL, 0200);
+MODULE_PARM_DESC(dp_link_test,
+		 "Test hook: \"MODE ARG PCLK_KHZ\" runs a DP link test on the GOP's DP output");
 
 /* Boot console restore on a GOP head, as NVKMS's console restore does it (stock, static
  * analysis; [G] on the exact method order): RM keeps the pre-OS console surface the GOP armed (VRAM 0 up
