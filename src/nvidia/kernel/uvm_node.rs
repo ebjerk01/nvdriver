@@ -3170,7 +3170,8 @@ static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 /// file shows from the moment it exists. False when they were not created: a foreign tree
 /// owns the path, removed entries are still being removed, or an entry could not be made
 /// (`uvm_node.c` logs it). The GPU stays retained without entries, and
-/// [`procfs_publish_pending`] tries again.
+/// [`procfs_publish_pending`] tries again: at the next retain, or, after a removal, from
+/// [`nv_rs_uvm_procfs_publish_pending`].
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
@@ -3215,6 +3216,24 @@ unsafe fn procfs_publish_pending(
         };
         unsafe { procfs_publish(slots, gpu.slot, gpu_id, &gpu.uuid) };
     }
+}
+
+/// The `gpu_id` of the device that has `uuid` now. Under the RM node lock, which RM API GPU
+/// add and remove hold: the UUID's device and the device `uvm_node.c` resolves from its
+/// `gpu_id` stay the same GPU.
+fn gpu_id_of_uuid(uuid: &[u8; 16]) -> Option<u32> {
+    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id)
+}
+
+/// `uvm_node.c` has removed the entries that kept GPUs registered meanwhile from being
+/// published: publishes every pending GPU, as the next retain would.
+///
+/// # Safety
+/// Called with the RM node lock and `nv_rs_uvm_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_publish_pending() {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    unsafe { procfs_publish_pending(slots, gpu_id_of_uuid) };
 }
 
 /// `uvm_gpu_retain_by_uuid` on the parent slots ([`PARENT_GPU_SLOTS`]): a GPU already present
@@ -3494,13 +3513,9 @@ impl Backend for KernelUvmBackend {
         let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
-        // Under the RM node lock, which RM API GPU add and remove hold: the UUID's device and
-        // the device `uvm_node.c` resolves from its `gpu_id` stay the same GPU.
-        let gpu_id_of =
-            |uuid: &[u8; 16]| unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id);
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
-        if unsafe { retain_parent_slot(gpu_id, uuid, gpu_id_of) }.is_none() {
+        if unsafe { retain_parent_slot(gpu_id, uuid, gpu_id_of_uuid) }.is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
         Ok(Ok(GpuProperties::for_arch_impl(

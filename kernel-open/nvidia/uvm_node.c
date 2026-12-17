@@ -72,7 +72,8 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
-/* The current registration's unlocked lookup result, used under nv_rs_uvm_lock. */
+/* The last unlocked lookup's result (a registration's, or nv_rs_uvm_proc_reap's before it
+ * publishes), used under nv_rs_uvm_lock. */
 static bool nv_rs_uvm_proc_exists;
 /* A stock nvidia_uvm is loading or loaded: leave driver/nvidia-uvm to it. */
 static bool nv_rs_uvm_proc_yield;
@@ -86,11 +87,13 @@ static unsigned int nv_rs_uvm_proc_gen;
  * wants (userfaultfd, FUSE). So no proc_remove runs under nv_rs_uvm_lock or the RM node lock:
  * nv_rs_uvm_proc_reap_work removes them with no driver lock held. Until it is done a dying
  * slot keeps its data for the old info file and its names stay taken, so nothing publishes
- * while a removal is pending (nv_rs_uvm_procfs_add_gpu), and a GPU registration waits for the
- * work first, outside its locks (nv_rs_uvm_ioctl). */
+ * while a removal is pending (nv_rs_uvm_procfs_add_gpu). A GPU registered meanwhile is retained
+ * without entries, and the work publishes it once the removal is done
+ * (nv_rs_uvm_proc_publish_deferred): no registration waits for a reader. */
 static u32 nv_rs_uvm_proc_dying;
 static struct proc_dir_entry *nv_rs_uvm_proc_dying_root;
-static DECLARE_WAIT_QUEUE_HEAD(nv_rs_uvm_proc_reap_wq);
+/* nv_rs_uvm_procfs_add_gpu put off a GPU because a removal was pending. */
+static bool nv_rs_uvm_proc_deferred;
 
 static bool nv_rs_uvm_proc_reap_pending(void)
 {
@@ -928,20 +931,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
             if (need_rm_lock)
                 nv_rs_rmapi_node_unlock();
-            rc = -ERESTARTSYS;
-            goto out_unlocked;
-        }
-        if (cmd == NV_RS_UVM_REGISTER_GPU && nv_rs_uvm_proc_reap_pending()) {
-            /* Removed procfs entries are still being removed: wait for that outside the locks,
-             * so that this registration finds their slots and names free. */
-            mutex_unlock(&nv_rs_uvm_lock);
-            if (need_rm_lock)
-                nv_rs_rmapi_node_unlock();
-            if (wait_event_killable(nv_rs_uvm_proc_reap_wq, !nv_rs_uvm_proc_reap_pending())) {
-                rc = -EINTR;
-                goto out_unlocked;
-            }
-            continue;
+            if (target_file)
+                fput(target_file);
+            if (buf != stack_buf)
+                kvfree(buf);
+            return -ERESTARTSYS;
         }
         if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
             (proc_checked && proc_gen == nv_rs_uvm_proc_gen)) {
@@ -1002,13 +996,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
-    if (buf != stack_buf)
-        kvfree(buf);
-    return rc;
-
-out_unlocked:
-    if (target_file)
-        fput(target_file);
     if (buf != stack_buf)
         kvfree(buf);
     return rc;
@@ -1145,12 +1132,46 @@ static struct nv_rs_uvm_procfs_gpu nv_rs_uvm_proc_gpu[NV_RS_UVM_PROCFS_SLOTS];
 
 static void nv_rs_uvm_proc_reap(struct work_struct *work);
 static DECLARE_WORK(nv_rs_uvm_proc_reap_work, nv_rs_uvm_proc_reap);
+extern void nv_rs_uvm_procfs_publish_pending(void);
 
-/* Removes the entries that were dying when it started, then frees their slots. Only this work
- * touches a dying slot, so its entry pointers are read without the lock. */
+/* GPUs were put off by a removal that is done, and the path is not left to a stock nvidia_uvm.
+ * Called with nv_rs_uvm_lock held. */
+static bool nv_rs_uvm_proc_publish_due(void)
+{
+    return nv_rs_uvm_proc_deferred && !nv_rs_uvm_proc_reap_pending() && !nv_rs_uvm_proc_yield;
+}
+
+/* The GPUs registered while entries were being removed, published by nv_rs_uvm_proc_reap
+ * once nothing is: what their registration would have done, under the same locks and after
+ * the same lookup for a foreign tree (ours is gone when none is live). `gen` is the tree
+ * generation after the removal; if the tree changed since and none is live, the lookup may
+ * be stale, and whatever changed it publishes or defers again. A publication that fails here
+ * is left to the next registration, not to the removal its failure queues, so that a
+ * persistent failure cannot keep the work busy. */
+static void nv_rs_uvm_proc_publish_deferred(unsigned int gen)
+{
+    bool exists = nv_rs_uvm_proc_tree_exists();
+
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    if (nv_rs_uvm_proc_publish_due() && (nv_rs_uvm_proc_live || gen == nv_rs_uvm_proc_gen)) {
+        if (!nv_rs_uvm_proc_live)
+            nv_rs_uvm_proc_exists = exists;
+        nv_rs_uvm_procfs_publish_pending();
+        nv_rs_uvm_proc_deferred = false;
+    }
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
+/* Removes the entries that were dying when it started, then frees their slots, then publishes
+ * the GPUs put off meanwhile. Only this work touches a dying slot, so its entry pointers are
+ * read without the lock. */
 static void nv_rs_uvm_proc_reap(struct work_struct *work)
 {
     struct proc_dir_entry *root;
+    unsigned int gen;
+    bool publish;
     u32 dying, slot;
 
     (void)work;
@@ -1175,9 +1196,12 @@ static void nv_rs_uvm_proc_reap(struct work_struct *work)
     WRITE_ONCE(nv_rs_uvm_proc_dying, nv_rs_uvm_proc_dying & ~dying);
     if (nv_rs_uvm_proc_dying_root == root)
         WRITE_ONCE(nv_rs_uvm_proc_dying_root, NULL);
-    nv_rs_uvm_proc_gen++;
+    gen = ++nv_rs_uvm_proc_gen;
+    /* With a removal still pending, the run it queued publishes. */
+    publish = nv_rs_uvm_proc_publish_due();
     mutex_unlock(&nv_rs_uvm_lock);
-    wake_up_all(&nv_rs_uvm_proc_reap_wq);
+    if (publish)
+        nv_rs_uvm_proc_publish_deferred(gen);
 }
 
 /* deinit_procfs_files, deinit_procfs_dirs and deinit_parent_procfs_dir of the GPU in `slot`,
@@ -1281,7 +1305,10 @@ extern void nv_rs_uvm_procfs_unpublish_all(void);
 /* A module is coming up or going away. For nvidia_uvm (stock), step aside before its init runs
  * and take the path back only after it is gone. The notifier runs in the loader's context, with
  * no UVM lock held, and returns only once the built-in entries are removed, so that the path
- * is free when its init runs; it waits for that with no driver lock held. */
+ * is free when its init runs; it waits for that with no driver lock held. It has to wait:
+ * proc_remove finds an entry by name under its parent, so a removal still to come after the
+ * stock tree exists would remove that tree, and before ours is gone the stock proc_mkdir
+ * fails. */
 static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long event,
                                        void *data)
 {
@@ -1323,7 +1350,8 @@ static struct notifier_block nv_rs_uvm_proc_module_nb = {
 /* First retain of a GPU (add_gpu), or a later try for one that has none: GPU-<uuid>/0 with its
  * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. `retained` is its retained_count,
  * set before info exists. Nonzero when the entries do not exist: 1 when a foreign tree owns
- * the path or removed entries are still being removed (nv_rs_uvm_proc_reap), a negative errno
+ * the path or removed entries are still being removed (nv_rs_uvm_proc_reap publishes the GPU
+ * after that), a negative errno
  * when an entry could not be made, after undoing the rest. Neither fails the GPU
  * registration, and only a published GPU counts as live. gpu_id is the device that has `uuid`
  * at this call (Rust looks it up again for a later try), which gives closest_cpu_numa_node.
@@ -1336,8 +1364,10 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
 
     if (slot >= NV_RS_UVM_PROCFS_SLOTS || !uuid || !names)
         return -EINVAL;
-    if (nv_rs_uvm_proc_reap_pending())
+    if (nv_rs_uvm_proc_reap_pending()) {
+        nv_rs_uvm_proc_deferred = true;
         return 1;
+    }
     if (nv_rs_uvm_proc_live == 0) {
         int err = nv_rs_uvm_proc_root_create();
 
@@ -1476,6 +1506,8 @@ void nv_rs_uvm_node_exit(void)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     nv_rs_uvm_proc_root_remove();
+    /* Nothing is published from here on. */
+    nv_rs_uvm_proc_deferred = false;
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();
