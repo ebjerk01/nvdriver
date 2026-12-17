@@ -20,6 +20,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
+#include <linux/hrtimer.h>
 #include <linux/idr.h>
 #include <linux/io.h>
 #include <linux/ioctl.h>
@@ -413,6 +414,13 @@ static bool detach_pushbuf = true;
 module_param(detach_pushbuf, bool, 0644);
 MODULE_PARM_DESC(detach_pushbuf,
 		 "Detach display channels from their push buffer at teardown (default 1)");
+
+/* EVO (pre-Volta) heads have no display interrupt wired yet: sample the RG
+ * frame counter instead, once per frame, and report each new frame as a vblank. */
+static bool evo_vblank_poll = true;
+module_param(evo_vblank_poll, bool, 0644);
+MODULE_PARM_DESC(evo_vblank_poll,
+		 "Derive EVO head vblanks from the RG frame counter (default 1)");
 
 static bool gop_restore_on_disable;
 module_param(gop_restore_on_disable, bool, 0644);
@@ -838,6 +846,11 @@ struct nv_rs_kms_head_state {
 	s32 layer_y;
 	int vblank_irq_slot;
 	struct delayed_work vblank_work;
+	/* EVO vblank from the RG frame counter (kms_evo_vblank_poll_fn). */
+	struct hrtimer evo_vblank_poll;
+	atomic_t evo_poll_running;
+	u32 evo_poll_frame;
+	bool evo_poll_valid;
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
@@ -923,6 +936,8 @@ struct nv_rs_kms_device {
 	 * client cascade is exactly what wedged the display engine. */
 	bool core_ch_ready;
 	bool has_physical_connectors;
+	/* Set at teardown before the EVO vblank poll timers are cancelled. */
+	bool evo_poll_stopped;
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
@@ -1257,6 +1272,75 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0) &&
 	    nv_rs_kms_wq)
 		mod_delayed_work(nv_rs_kms_wq, &dev->heads[head].vblank_work, 0);
+}
+
+/* NV_PDISP_RG_DPCA(head), 0x616340 + head * 0x800, from the disp_fe mapping
+ * (BAR0 0x600000): frame counter in [31:16], scanline in [15:0]. */
+#define NV_RS_EVO_RG_DPCA(h)		(0x16340U + (u32)(h) * 0x800U)
+/* Wake this long after the line counter is due to wrap into the next frame. */
+#define NV_RS_EVO_POLL_MARGIN_NS	(30 * NSEC_PER_USEC)
+
+static bool kms_evo_poll_wanted(const struct nv_rs_kms_head_state *hs)
+{
+	return READ_ONCE(evo_vblank_poll) && !READ_ONCE(hs->dev->evo_poll_stopped) &&
+	       (atomic_read(&hs->vblank_enabled) ||
+		atomic_read(&hs->vblank_waiters_count) > 0);
+}
+
+/* Time until the RG frame counter advances, from the current scanline and the
+ * programmed mode; a 1 ms poll when the mode does not match the raster. */
+static u64 kms_evo_poll_next_ns(const struct nv_rs_kms_head_state *hs, u32 line)
+{
+	u32 htotal = READ_ONCE(hs->mode.htotal);
+	u32 vtotal = READ_ONCE(hs->mode.vtotal);
+	u64 clock_khz = READ_ONCE(hs->mode.pixel_clock_khz);
+	u64 line_ns, ns;
+
+	if (!htotal || !clock_khz || line >= vtotal)
+		return NSEC_PER_MSEC;
+	line_ns = div64_u64((u64)htotal * 1000000ULL, clock_khz);
+	ns = (u64)(vtotal - line) * line_ns + NV_RS_EVO_POLL_MARGIN_NS;
+	return clamp_t(u64, ns, 50 * NSEC_PER_USEC, 20 * NSEC_PER_MSEC);
+}
+
+static enum hrtimer_restart kms_evo_vblank_poll_fn(struct hrtimer *t)
+{
+	struct nv_rs_kms_head_state *hs =
+		container_of(t, struct nv_rs_kms_head_state, evo_vblank_poll);
+	struct nv_rs_kms_device *dev = hs->dev;
+	u64 next_ns = 16 * NSEC_PER_MSEC;
+	u32 v;
+
+	if (!kms_evo_poll_wanted(hs)) {
+		/* Stop, unless a starter raced us after we cleared running. */
+		atomic_set(&hs->evo_poll_running, 0);
+		smp_mb__after_atomic();
+		if (!kms_evo_poll_wanted(hs) || atomic_xchg(&hs->evo_poll_running, 1))
+			return HRTIMER_NORESTART;
+		hs->evo_poll_valid = false;
+	}
+	v = readl(dev->disp_fe + NV_RS_EVO_RG_DPCA(hs->head));
+	if (v != 0xffffffffU) {
+		if (hs->evo_poll_valid && (v >> 16) != hs->evo_poll_frame)
+			kms_vblank_irq_trampoline((unsigned long)dev, hs->head);
+		hs->evo_poll_frame = v >> 16;
+		hs->evo_poll_valid = true;
+		next_ns = kms_evo_poll_next_ns(hs, v & 0xffffU);
+	}
+	hrtimer_forward_now(t, ns_to_ktime(next_ns));
+	return HRTIMER_RESTART;
+}
+
+/* Called after vblank_enabled or vblank_waiters_count was raised. */
+static void kms_evo_vblank_poll_start(struct nv_rs_kms_device *dev,
+				      struct nv_rs_kms_head_state *hs)
+{
+	if (!kms_is_evo(dev) || !dev->disp_fe || !kms_evo_poll_wanted(hs))
+		return;
+	if (atomic_xchg(&hs->evo_poll_running, 1))
+		return;
+	hs->evo_poll_valid = false;
+	hrtimer_start(&hs->evo_vblank_poll, ns_to_ktime(NSEC_PER_MSEC), HRTIMER_MODE_REL);
 }
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
@@ -2294,6 +2378,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->heads[i].vblank_irq_slot = -1;
 		INIT_LIST_HEAD(&dev->heads[i].vblank_waiters);
 		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+		hrtimer_setup(&dev->heads[i].evo_vblank_poll, kms_evo_vblank_poll_fn,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+#else
+		hrtimer_init(&dev->heads[i].evo_vblank_poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+		dev->heads[i].evo_vblank_poll.function = kms_evo_vblank_poll_fn;
+#endif
+		atomic_set(&dev->heads[i].evo_poll_running, 0);
 	}
 
 	if (gpu_id != 0) {
@@ -2718,8 +2810,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 
+	WRITE_ONCE(dev->evo_poll_stopped, true);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
+		hrtimer_cancel(&dev->heads[i].evo_vblank_poll);
 		if (dev->heads[i].vblank_irq_slot >= 0) {
 			nv_rs_modeset_unregister_irq_callback(
 				(u32)dev->heads[i].vblank_irq_slot);
@@ -8021,6 +8115,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
 				   kms_vblank_delay_jiffies(hs));
+	kms_evo_vblank_poll_start(dev, hs);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	return 0;
 }
@@ -10951,6 +11046,7 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		 * re-check hw_vblank_seq after publishing the waiter so an IRQ racing between arm_seq
 		 * and vblank_waiters_count still delivers promptly. */
 		if (kms_dev->has_physical_connectors) {
+			kms_evo_vblank_poll_start(kms_dev, hs);
 			if ((u64)atomic64_read(&hs->hw_vblank_seq) > waiter->arm_seq &&
 			    nv_rs_kms_wq)
 				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
