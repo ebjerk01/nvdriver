@@ -430,6 +430,16 @@ module_param(gop_dp_output, bool, 0644);
 MODULE_PARM_DESC(gop_dp_output,
 		 "Report a DP output the Pascal GOP lit as connected (default 0)");
 
+/* The GOP's DP raster on GTX 1060 is the panel's native timing (active 3840x2160 at
+ * 533.25 MHz, observed) and the GOP scales its 1280x800 surface up to it. With gop_native the
+ * one mode offered is the raster's full active size, scanned out 1:1: the commit grows the
+ * Core surface and the scaler input (SIZE, STORAGE, VIEWPORT_SIZE_IN) and leaves the raster,
+ * OR and link alone. */
+static bool gop_native;
+module_param(gop_native, bool, 0644);
+MODULE_PARM_DESC(gop_native,
+		 "Offer a GOP DP output at its raster's full active size, unscaled (default 0)");
+
 static bool gop_restore_on_disable;
 module_param(gop_restore_on_disable, bool, 0644);
 MODULE_PARM_DESC(gop_restore_on_disable,
@@ -877,6 +887,7 @@ struct nv_rs_kms_head_state {
 	u32  hw_evo_storage;
 	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
 	u32  gop_surface[5];
+	u32  gop_viewport_in;	/* the GOP's VIEWPORT_SIZE_IN (0x4b8), saved with gop_surface */
 	bool gop_surface_saved;
 	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
 	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
@@ -3342,6 +3353,13 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	tm->hsync_end = tm->hsync_start + (se & 0x7fffU) + 1U;
 	tm->vsync_start = tm->vtotal - (((be >> 16) & 0x7fffU) + 1U);
 	tm->vsync_end = tm->vsync_start + ((se >> 16) & 0x7fffU) + 1U;
+	/* After a gop_native commit the armed scaler input is the active size: the GOP's own is
+	 * the one saved at the first commit. */
+	if (dev->heads[head].gop_surface_saved)
+		vp = dev->heads[head].gop_viewport_in;
+	if (READ_ONCE(gop_native))
+		vp = ((((bs >> 16) & 0x7fffU) - ((be >> 16) & 0x7fffU)) << 16) |
+		     (((bs & 0x7fffU) - (be & 0x7fffU)) & 0x7fffU);
 	tm->hdisplay = vp & 0x7fffU;
 	tm->vdisplay = (vp >> 16) & 0x7fffU;
 	tm->pixel_clock_khz = pclk_hz / 1000U;
@@ -3382,8 +3400,9 @@ static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 static bool evo_fourcc_to_hw_fmt(u32 fourcc, u32 *out_fmt);
 
 /* atomic_check for a primary plane on a Pascal GOP head: kms_hw_commit_gop_head() keeps the
- * GOP's SIZE, STORAGE and PARAMS, so a framebuffer whose pitch layout, pitch or format differs
- * (or that is smaller than the GOP's scanout) cannot be shown there. Rejecting it at check
+ * GOP's SIZE, STORAGE and PARAMS (gop_native: the GOP's PARAMS only), so a framebuffer whose
+ * pitch layout, pitch or format differs (or that is smaller than the GOP's scanout) cannot be
+ * shown there. Rejecting it at check
  * time lets the client see the failure instead of a commit that fails later. 0 for any other
  * head. */
 static int kms_check_gop_surface(struct nv_rs_kms_device *dev, u32 head, u32 fb_width,
@@ -3408,6 +3427,13 @@ static int kms_check_gop_surface(struct nv_rs_kms_device *dev, u32 head, u32 fb_
 		storage = readl(dev->disp_bar0 + head * 0x300U + 0x46cU);
 		params = readl(dev->disp_bar0 + head * 0x300U + 0x470U);
 	}
+	/* gop_native: the commit sends STORAGE, so any pitch-linear pitch the Core can hold
+	 * (256-byte units, 13 bits) does; the format stays the GOP's. */
+	if (READ_ONCE(gop_native))
+		return (block_linear || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU ||
+			!evo_fourcc_to_hw_fmt(fourcc, &hw_fmt) || hw_fmt != params ||
+			fb_width < (size & 0x7fffU) || fb_height < ((size >> 16) & 0x7fffU)) ?
+			-EINVAL : 0;
 	if (block_linear || !(storage & 0x01000000U) ||
 	    (0x01000000U | (((pitch >> 8) & 0x1fffU) << 8)) != storage ||
 	    !evo_fourcc_to_hw_fmt(fourcc, &hw_fmt) || hw_fmt != params ||
@@ -7014,27 +7040,13 @@ static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
 	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
 }
 
-/* Pascal GOP head flip: one Core UPDATE that changes only HEAD_SET_OFFSET (0x460) and
- * HEAD_SET_CONTEXT_DMAS_ISO (0x474) (cl987d.h). SIZE 0x468, STORAGE 0x46c and PARAMS 0x470 stay
- * as the GOP armed them (GTX 1060 boot display: 0x03200500 / 0x01002000 / 0xcf00) and are not
- * re-sent: stock (static analysis), an offset + ctxdma change is a plain flip with no IMP
- * realloc and no supervisor link work; a geometry change would need the IMP recompute path
- * (not done). The base channel is not used on this head: the GOP left its usage bounds at
- * USABLE 0 (0x4d0 = 0x00110300; observed: a base surface raised INVALID_STATE). Completion as
- * the Core flip path below: the supervisor is serviced without programming only if the ring
- * stalls. */
-static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
-				u32 ctxdma)
+/* Kicks a queued Core UPDATE on a GOP head and waits for it; the supervisor is serviced
+ * without programming only if the ring stalls. */
+static int evo987_gop_core_kick(struct nv_rs_kms_device *dev, u32 head, u32 sor)
 {
 	void __iomem *core_ctrl = dev->disp_bar0;
-	u32 hbase = head * 0x300U;
 	int sv_rc;
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
-		return -EBUSY;
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
 		return 0;
@@ -7047,11 +7059,56 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
 	return 0;
 }
 
+/* Pascal GOP head flip: one Core UPDATE that changes only HEAD_SET_OFFSET (0x460) and
+ * HEAD_SET_CONTEXT_DMAS_ISO (0x474) (cl987d.h). SIZE 0x468, STORAGE 0x46c and PARAMS 0x470 stay
+ * as the GOP armed them (GTX 1060 boot display: 0x03200500 / 0x01002000 / 0xcf00) and are not
+ * re-sent: stock (static analysis), an offset + ctxdma change is a plain flip with no IMP
+ * realloc and no supervisor link work; a geometry change would need the IMP recompute path
+ * (not done). The base channel is not used on this head: the GOP left its usage bounds at
+ * USABLE 0 (0x4d0 = 0x00110300; observed: a base surface raised INVALID_STATE). Completion as
+ * the Core flip path below: the supervisor is serviced without programming only if the ring
+ * stalls. */
+static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
+				u32 ctxdma)
+{
+	u32 hbase = head * 0x300U;
+
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+		return -EBUSY;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	return evo987_gop_core_kick(dev, head, sor);
+}
+
+/* Core UPDATE on a GOP head that also changes the surface geometry: SIZE 0x468, STORAGE 0x46c,
+ * PARAMS 0x470 and the scaler input VIEWPORT_SIZE_IN 0x4b8 (cl987d.h), with OFFSET 0x460 and
+ * CONTEXT_DMAS_ISO 0x474. The raster, OR, VIEWPORT_SIZE_OUT(+MIN/MAX) and scaler taps stay as
+ * the GOP armed them, so a size equal to the raster's active size is scanned out 1:1. No IMP
+ * (mempool / watermark) programming is done for the larger fetch. */
+static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 sor,
+				    const u32 surf[5], u32 viewport_in)
+{
+	u32 hbase = head * 0x300U;
+
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+		return -EBUSY;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, surf[0]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, surf[1]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, surf[2]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, surf[3]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, surf[4]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4b8U, viewport_in);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	return evo987_gop_core_kick(dev, head, sor);
+}
+
 /* Pascal GOP takeover, a DP output the GOP lit (kms_gop_fixed_mode): no SOR_SET_CONTROL, no
  * HEAD_SET_CONTROL / OUTPUT_RESOURCE / RASTER_* / PIXEL_CLOCK, no VPLL or SOR programming.
- * Every commit is a Core flip (evo987_gop_core_flip) of the GOP's surface to the framebuffer,
- * which must match the GOP's armed size, storage (pitch) and format exactly. The GOP's offset
- * and ctxdma are saved on the first commit. A disable leaves the head on the last framebuffer,
+ * A commit whose surface matches the armed SIZE / STORAGE / PARAMS / VIEWPORT_SIZE_IN is a Core
+ * flip (evo987_gop_core_flip); with gop_native, or back to the GOP's own size and pitch, the
+ * geometry is sent too (evo987_gop_core_geometry, observed accepted on GTX 1060 at 3840x2160,
+ * 61009c 0). The format stays the GOP's. The GOP's surface record is saved on the first commit. A disable leaves the head on the last framebuffer,
  * which stays allocated until the head is flipped to another one: pointing 0x474 back at the
  * GOP's "core" handle (not in this channel's ctxdma table) raises Core exception reason 7 and
  * wedges later UPDATEs (gop_restore_on_disable=1 still does it). How stock hands a GOP head
@@ -7062,7 +7119,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	u32 head = commit->head, gop_head = 4U, sor = 4U, hw_fmt = 0U, i;
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 	struct nv_rs_kms_mode_timings tm;
-	u32 surf[5];
+	u32 surf[5], armed[4];
 	int sv_rc;
 
 	if (!commit->enable) {
@@ -7110,6 +7167,7 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 
 		for (i = 0; i < 5U; i++)
 			hs->gop_surface[i] = readl(dev->disp_bar0 + head * 0x300U + gop_surf_reg[i]);
+		hs->gop_viewport_in = readl(dev->disp_bar0 + head * 0x300U + 0x4b8U);
 		hs->gop_surface_saved = true;
 	}
 	surf[0] = (u32)(commit->fb_offset >> 8);
@@ -7117,14 +7175,31 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	surf[2] = evo_head_storage(commit);
 	surf[3] = hw_fmt;
 	surf[4] = commit->primary_mem->rm_ctxdma_handle;
-	if (surf[1] != hs->gop_surface[1] || surf[2] != hs->gop_surface[2] ||
-	    surf[3] != hs->gop_surface[3]) {
+	/* Armed geometry: SIZE, STORAGE, PARAMS, VIEWPORT_SIZE_IN. */
+	armed[0] = readl(dev->disp_bar0 + head * 0x300U + 0x468U);
+	armed[1] = readl(dev->disp_bar0 + head * 0x300U + 0x46cU);
+	armed[2] = readl(dev->disp_bar0 + head * 0x300U + 0x470U);
+	armed[3] = readl(dev->disp_bar0 + head * 0x300U + 0x4b8U);
+	if (surf[1] == armed[0] && surf[2] == armed[1] && surf[3] == armed[2] &&
+	    surf[1] == armed[3]) {
+		sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
+	} else if (surf[3] == hs->gop_surface[3] && (surf[2] & 0x01000000U) &&
+		   ((surf[1] == hs->gop_surface[1] && surf[1] == hs->gop_viewport_in &&
+		     (surf[2] == hs->gop_surface[2] || READ_ONCE(gop_native))) ||
+		    READ_ONCE(gop_native))) {
+		/* gop_native (or back to the GOP's own size): the mode's size becomes the
+		 * surface size and the scaler input; the format stays the GOP's. */
+		sv_rc = evo987_gop_core_geometry(dev, head, sor, surf, surf[1]);
+		pr_info("nvidia_rs_modeset: GOP head %u geometry %ux%u storage 0x%x (armed 0x%x/0x%x/0x%x vp 0x%x) sv_rc=%d 61009c=0x%x 6111f0=0x%x\n",
+			head, tm.hdisplay, tm.vdisplay, surf[2], armed[0], armed[1], armed[2],
+			armed[3], sv_rc, dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U,
+			dev->disp_fe ? readl(dev->disp_fe + 0x111f0U) : 0U);
+	} else {
 		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u: fb size/storage/format 0x%x/0x%x/0x%x != GOP 0x%x/0x%x/0x%x\n",
 				    head, surf[1], surf[2], surf[3], hs->gop_surface[1],
 				    hs->gop_surface[2], hs->gop_surface[3]);
 		return -EINVAL;
 	}
-	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
 	if (!hs->hw_active)
 		pr_info("nvidia_rs_modeset: GOP head %u in place: sor %u %ux%u core surface 0x%x/0x%x/0x%x/0x%x/0x%x (GOP 0x%x/0x%x/0x%x/0x%x/0x%x) sv_rc=%d\n",
 			head, sor, tm.hdisplay, tm.vdisplay, surf[0], surf[1], surf[2], surf[3],
