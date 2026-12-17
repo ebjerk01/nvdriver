@@ -1664,6 +1664,25 @@ pub extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
     }
 }
 
+/// Pascal GOP takeover: `enable != 0` leaves the Core connected in place at teardown instead of
+/// freeing it, for the next load to take over (`pascal_gop_core_handback`). Returns the GOP heads
+/// (0 without a takeover); `gpu_id` unused as for `nv_rs_modeset_evo_gop_heads`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u32 {
+    let _ = gpu_id;
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::evo_display::pascal_set_gop_handback(enable != 0);
+        crate::evo_display::pascal_gop_heads()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = enable;
+        0
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

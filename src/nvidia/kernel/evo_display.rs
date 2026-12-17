@@ -448,6 +448,47 @@ static PASCAL_GOP_FB_END: AtomicU64 = AtomicU64::new(0);
 static PASCAL_GOP_DPYS: AtomicU32 = AtomicU32::new(0);
 /// GOP takeover: pad macro (`0..4`, +1; 0 = none) whose `CLK_REM_LINK_CTRL` routes to a GOP SOR.
 static PASCAL_GOP_PAD: AtomicU32 = AtomicU32::new(0);
+/// GOP takeover: hand the Core back in place at teardown (`pascal_gop_core_handback`), set by
+/// `nvidia-modeset` (`nv_rs_modeset_evo_gop_handback`). Off by default.
+static PASCAL_GOP_HANDBACK: AtomicBool = AtomicBool::new(false);
+
+/// GOP takeover: enables or disables the in-place Core hand-back at teardown.
+pub(crate) fn pascal_set_gop_handback(enable: bool) {
+    PASCAL_GOP_HANDBACK.store(enable, Ordering::Relaxed);
+}
+
+/// GOP takeover hand-back: the Core channel is left connected as it is (no `TRASH_AND_ABORT`, no
+/// `DEALLOC`) when it is idle (`PUT == GET`) with no exception pending, and is reported
+/// released. Not stock: stock frees the Core on unload and a fresh Core alloc follows (static
+/// analysis, [G]), but the cold Core alloc does not complete on GP106 after a DEALLOC (state
+/// `0x09`, `NV_ERR_TIMEOUT`; observed on GTX 1060). A Core left connected keeps its armed heads
+/// scanning out (the boot console, restored by `nvidia-modeset` before the Core is freed) and is
+/// taken over again by the next load like the GOP's (`pascal_gop_takeover`, `STATE != 0`).
+unsafe fn pascal_gop_core_handback(pci: *mut c_void) -> bool {
+    if !PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) || !PASCAL_GOP_HANDBACK.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    unsafe {
+        let ctl = rd32(pci, REG_PDISP_CHNCTL_CORE);
+        if ctl == u32::MAX || (ctl >> 16) & 0x1f == 0 {
+            return false;
+        }
+        let mut tries = 0u32;
+        while tries < 2000 {
+            let put = rd32(pci, REG_PDISP_USER_BASE);
+            let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+            if put == get && rd32(pci, 0x61009c) & 1 == 0 {
+                // 0x4556_000a: CHNCTL_CORE left in place at hand-back.
+                display_note(pci, 0x4556_000a, rd32(pci, REG_PDISP_CHNCTL_CORE));
+                return true;
+            }
+            delay_us(50);
+            tries += 1;
+        }
+        false
+    }
+}
 
 /// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)`:
 /// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
@@ -495,6 +536,9 @@ unsafe fn quiesce_channel(
     is_dma: bool,
 ) -> bool {
     unsafe {
+        if is_core && is_dma && pascal_gop_core_handback(pci) {
+            return true;
+        }
         if !is_dma {
             if wr32_checked(pci, chnctl_reg, 0).is_err() {
                 return false;

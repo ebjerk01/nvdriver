@@ -121,6 +121,7 @@ extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
 extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
+extern u32 nv_rs_modeset_evo_gop_handback(u32 gpu_id, u32 enable);
 extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
@@ -440,10 +441,19 @@ module_param(gop_native, bool, 0644);
 MODULE_PARM_DESC(gop_native,
 		 "Offer a GOP DP output at its raster's full active size, unscaled (default 0)");
 
-static bool gop_restore_on_disable;
+static bool gop_restore_on_disable = true;
 module_param(gop_restore_on_disable, bool, 0644);
 MODULE_PARM_DESC(gop_restore_on_disable,
-		 "Point a GOP head back at the GOP's surface on disable (raises a Core exception; default 0)");
+		 "Point a GOP head back at the boot console surface on disable, through a ctxdma of this driver (default 1)");
+
+/* Pascal GOP takeover: at teardown the Core is left connected in place (idle, the GOP heads on
+ * the boot console) instead of freed, so the next load takes it over like the GOP's. Not stock
+ * (stock frees the Core, static analysis [G]); the cold Core alloc after a DEALLOC does not
+ * complete on GP106. */
+static bool gop_handback = true;
+module_param(gop_handback, bool, 0644);
+MODULE_PARM_DESC(gop_handback,
+		 "Leave a GOP-takeover Core channel connected at teardown for the next load (default 1)");
 
 static bool modeset_sysfs_compat = true;
 module_param(modeset_sysfs_compat, bool, 0444);
@@ -632,6 +642,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_KMS_H_CURSOR_CH_BASE  0x00080040U
 #define NV_KMS_H_CRC_MEM_BASE    0x00080050U
 #define NV_KMS_H_CRC_CTX_BASE    0x00080058U
+#define NV_KMS_H_GOP_CONSOLE_MEM 0x00080060U
+#define NV_KMS_H_GOP_CONSOLE_CTX 0x00080061U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U
 #define NV_KMS_H_FB_MEM_BASE     0x00090000U
@@ -954,6 +966,8 @@ struct nv_rs_kms_device {
 	 * batch completed.  Teardown must free it either way: leaving it to the
 	 * client cascade is exactly what wedged the display engine. */
 	bool core_ch_ready;
+	/* Pascal GOP takeover: the console ctxdma (NV_KMS_H_GOP_CONSOLE_CTX) is bound to the Core. */
+	bool gop_console_ctx_ready;
 	bool has_physical_connectors;
 	/* Set at teardown before the EVO vblank poll timers are cancelled. */
 	bool evo_poll_stopped;
@@ -1050,6 +1064,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
+static int kms_gop_restore_console(struct nv_rs_kms_device *dev, u32 head,
+				   struct nv_rs_kms_head_state *hs);
 static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
 
@@ -2965,7 +2981,32 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			u32 pending_mask, pwr_off_mask;
 			bool need_quiesce = (kms_dp_pending_dsc_mask(dev) != 0U);
 
+			if (kms_is_evo(dev)) {
+				u32 gop_heads = nv_rs_modeset_evo_gop_handback(
+					dev->gpu_id, READ_ONCE(gop_handback) ? 1U : 0U);
+
+				if (gop_heads != 0U)
+					pr_info("nvidia_rs_modeset: teardown GOP heads 0x%x core handback %d\n",
+						gop_heads, READ_ONCE(gop_handback) ? 1 : 0);
+			}
+
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+				struct nv_rs_kms_head_state *ghs = &dev->heads[i];
+
+				/* A GOP head still on one of our framebuffers (no disable commit
+				 * came): back to the boot console, never a full detach, which
+				 * would turn the GOP's SOR off. */
+				if (kms_is_evo(dev) && dev->hw_channels_ready && dev->disp_bar0 &&
+				    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << i)) &&
+				    ghs->gop_surface_saved && (ghs->hw_active || ghs->gop_held_mem)) {
+					int grc = READ_ONCE(gop_restore_on_disable) ?
+						  kms_gop_restore_console(dev, (u32)i, ghs) : -EINVAL;
+
+					pr_info("nvidia_rs_modeset: teardown GOP head %d console restore rc=%d\n",
+						i, grc);
+					ghs->hw_active = false;
+					ghs->hw_detach_pending = false;
+				}
 				kms_audio_disable_head(dev, &dev->heads[i], false);
 				if (kms_head_needs_quiesce(&dev->heads[i]) ||
 				    (kms_is_evo(dev) && dev->heads[i].hw_active)) {
@@ -7105,6 +7146,53 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 	return evo987_gop_core_kick(dev, head, sor, true);
 }
 
+/* Boot console restore on a GOP head, as NVKMS's console restore does it (stock, static
+ * analysis; [G] on the exact method order): RM keeps the pre-OS console surface the GOP armed (VRAM 0 up
+ * to its end, ~0x700000 on GTX 1060) reserved and intact (here: display allocations start above
+ * it, pascal_gop_fb_reserve), and the head is pointed back at it by an ordinary Core UPDATE with
+ * the GOP's OFFSET / SIZE / STORAGE / PARAMS / VIEWPORT_SIZE_IN and a ctxdma of this client over
+ * that range. The GOP's own "core" handle is not in this Core's ctxdma table (exception reason
+ * 7, ctxdma validity), so it is never reused. Pitch-linear GOP surfaces only. */
+static int kms_gop_restore_console(struct nv_rs_kms_device *dev, u32 head,
+				   struct nv_rs_kms_head_state *hs)
+{
+	u32 surf[5], height = hs->gop_surface[1] >> 16, rc = 0U;
+	u64 end;
+
+	if (!(hs->gop_surface[2] & 0x01000000U) || height == 0U)
+		return -EINVAL;
+	end = ((u64)hs->gop_surface[0] << 8) +
+	      (u64)((hs->gop_surface[2] >> 8) & 0x1fffU) * 256ULL * height;
+	end = (end + 0xfffffULL) & ~0xfffffULL;
+	if (!dev->gop_console_ctx_ready) {
+		rc = nv_rs_modeset_gsp_register_mem(dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+						    NV_KMS_H_GOP_CONSOLE_MEM, 0x0040U, 0ULL,
+						    end, 0U, 0U);
+		if (rc == 0U)
+			rc = nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, dev->h_client,
+							    NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
+							    NV_KMS_H_GOP_CONSOLE_CTX,
+							    NV_KMS_H_GOP_CONSOLE_MEM, 0U, 0ULL,
+							    end - 1ULL);
+		if (rc == 0U)
+			rc = nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
+							   NV_KMS_H_CORE_CH,
+							   NV_KMS_H_GOP_CONSOLE_CTX);
+		if (rc != 0U) {
+			pr_warn("nvidia_rs_modeset: GOP head %u console ctxdma 0..0x%llx failed rc=0x%x\n",
+				head, (unsigned long long)end, rc);
+			return -EIO;
+		}
+		dev->gop_console_ctx_ready = true;
+	}
+	surf[0] = hs->gop_surface[0];
+	surf[1] = hs->gop_surface[1];
+	surf[2] = hs->gop_surface[2];
+	surf[3] = hs->gop_surface[3];
+	surf[4] = NV_KMS_H_GOP_CONSOLE_CTX;
+	return evo987_gop_core_geometry(dev, head, hs->hw_sor, surf, hs->gop_viewport_in);
+}
+
 /* DRM frees a GOP head's framebuffer once the head stops using it, but the head keeps scanning
  * it out: take a reference until the head is flipped to another one. */
 static void kms_gop_hold_scanout(struct nv_rs_kms_head_state *hs)
@@ -7122,11 +7210,12 @@ static void kms_gop_hold_scanout(struct nv_rs_kms_head_state *hs)
  * A commit whose surface matches the armed SIZE / STORAGE / PARAMS / VIEWPORT_SIZE_IN is a Core
  * flip (evo987_gop_core_flip); with gop_native, or back to the GOP's own size and pitch, the
  * geometry is sent too (evo987_gop_core_geometry, observed accepted on GTX 1060 at 3840x2160,
- * 61009c 0). The format stays the GOP's. The GOP's surface record is saved on the first commit. A disable leaves the head on the last framebuffer,
- * which stays allocated until the head is flipped to another one: pointing 0x474 back at the
- * GOP's "core" handle (not in this channel's ctxdma table) raises Core exception reason 7 and
- * wedges later UPDATEs (gop_restore_on_disable=1 still does it). How stock hands a GOP head
- * back on unload is not known yet. */
+ * 61009c 0). The format stays the GOP's. The GOP's surface record is saved on the first commit.
+ * A disable points the head back at the boot console (kms_gop_restore_console); without that
+ * (gop_restore_on_disable=0, or it failed) the head stays on the last framebuffer, which stays
+ * allocated until the head is flipped to another one. Pointing 0x474 back at the GOP's "core"
+ * handle (not in this channel's ctxdma table) raises Core exception reason 7 and wedges later
+ * UPDATEs, so that handle is never used. */
 static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_head_commit *commit)
 {
@@ -7140,11 +7229,22 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		/* The GOP's ctxdma handle is not in this Core's table: pointing 0x474 back at it
 		 * raises a Core exception (reason 7) that wedges every later UPDATE. Unless asked
 		 * for, leave the head on the last framebuffer. */
+		sv_rc = -EINVAL;
 		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
-			sv_rc = evo987_gop_core_flip(dev, head, hs->hw_sor, hs->gop_surface[0],
-						     hs->gop_surface[4]);
-			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
-				head, sv_rc);
+			sv_rc = kms_gop_restore_console(dev, head, hs);
+			pr_info("nvidia_rs_modeset: GOP head %u console restored 0x%x/0x%x/0x%x/0x%x vp 0x%x sv_rc=%d 61009c=0x%x\n",
+				head, hs->gop_surface[0], hs->gop_surface[1], hs->gop_surface[2],
+				hs->gop_surface[3], hs->gop_viewport_in, sv_rc,
+				dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U);
+		}
+		if (sv_rc == 0) {
+			hs->gop_scanout_mem = NULL;
+			if (hs->gop_held_mem) {
+				struct nv_rs_kms_memory *old = hs->gop_held_mem;
+
+				hs->gop_held_mem = NULL;
+				kms_free_memory(dev, old);
+			}
 		} else if (hs->hw_active) {
 			kms_gop_hold_scanout(hs);
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
