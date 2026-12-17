@@ -80,6 +80,23 @@ static bool nv_rs_uvm_proc_yield;
  * registration can tell that its unlocked lookup raced with a tree change. */
 static unsigned int nv_rs_uvm_proc_gen;
 
+/* Entries taken out of use under nv_rs_uvm_lock and not removed yet: a bit per slot, and the
+ * old tree. proc_remove waits for the readers of an info file or a link, and a reader keeps
+ * the entry while it copies to its user buffer, which can fault for as long as userspace
+ * wants (userfaultfd, FUSE). So no proc_remove runs under nv_rs_uvm_lock or the RM node lock:
+ * nv_rs_uvm_proc_reap_work removes them with no driver lock held. Until it is done a dying
+ * slot keeps its data for the old info file and its names stay taken, so nothing publishes
+ * while a removal is pending (nv_rs_uvm_procfs_add_gpu), and a GPU registration waits for the
+ * work first, outside its locks (nv_rs_uvm_ioctl). */
+static u32 nv_rs_uvm_proc_dying;
+static struct proc_dir_entry *nv_rs_uvm_proc_dying_root;
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_uvm_proc_reap_wq);
+
+static bool nv_rs_uvm_proc_reap_pending(void)
+{
+    return READ_ONCE(nv_rs_uvm_proc_dying) || READ_ONCE(nv_rs_uvm_proc_dying_root);
+}
+
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
  * up from PID 1's root rather than the caller's, which a chroot or mount namespace can hide.
@@ -911,11 +928,20 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
             if (need_rm_lock)
                 nv_rs_rmapi_node_unlock();
-            if (target_file)
-                fput(target_file);
-            if (buf != stack_buf)
-                kvfree(buf);
-            return -ERESTARTSYS;
+            rc = -ERESTARTSYS;
+            goto out_unlocked;
+        }
+        if (cmd == NV_RS_UVM_REGISTER_GPU && nv_rs_uvm_proc_reap_pending()) {
+            /* Removed procfs entries are still being removed: wait for that outside the locks,
+             * so that this registration finds their slots and names free. */
+            mutex_unlock(&nv_rs_uvm_lock);
+            if (need_rm_lock)
+                nv_rs_rmapi_node_unlock();
+            if (wait_event_killable(nv_rs_uvm_proc_reap_wq, !nv_rs_uvm_proc_reap_pending())) {
+                rc = -EINTR;
+                goto out_unlocked;
+            }
+            continue;
         }
         if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
             (proc_checked && proc_gen == nv_rs_uvm_proc_gen)) {
@@ -976,6 +1002,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
+    if (buf != stack_buf)
+        kvfree(buf);
+    return rc;
+
+out_unlocked:
+    if (target_file)
+        fput(target_file);
     if (buf != stack_buf)
         kvfree(buf);
     return rc;
@@ -1101,7 +1134,7 @@ struct nv_rs_uvm_procfs_gpu {
 
 extern size_t nv_rs_uvm_procfs_format_info(u32 id_value, const u8 *uuid, u64 retained_count,
                                            int closest_cpu_numa_node, char *out, size_t cap);
-int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid, u64 retained,
                              const struct nv_rs_uvm_procfs_names *names);
 void nv_rs_uvm_procfs_set_retained(u32 slot, u64 count);
 void nv_rs_uvm_procfs_remove_gpu(u32 slot);
@@ -1109,6 +1142,51 @@ void nv_rs_uvm_procfs_remove_gpu(u32 slot);
 static struct proc_dir_entry *nv_rs_uvm_proc_root;
 static struct proc_dir_entry *nv_rs_uvm_proc_gpus;
 static struct nv_rs_uvm_procfs_gpu nv_rs_uvm_proc_gpu[NV_RS_UVM_PROCFS_SLOTS];
+
+static void nv_rs_uvm_proc_reap(struct work_struct *work);
+static DECLARE_WORK(nv_rs_uvm_proc_reap_work, nv_rs_uvm_proc_reap);
+
+/* Removes the entries that were dying when it started, then frees their slots. Only this work
+ * touches a dying slot, so its entry pointers are read without the lock. */
+static void nv_rs_uvm_proc_reap(struct work_struct *work)
+{
+    struct proc_dir_entry *root;
+    u32 dying, slot;
+
+    (void)work;
+    mutex_lock(&nv_rs_uvm_lock);
+    dying = nv_rs_uvm_proc_dying;
+    root = nv_rs_uvm_proc_dying_root;
+    mutex_unlock(&nv_rs_uvm_lock);
+    for (slot = 0; slot < NV_RS_UVM_PROCFS_SLOTS; slot++) {
+        struct nv_rs_uvm_procfs_gpu *gpu = &nv_rs_uvm_proc_gpu[slot];
+
+        if (!(dying & BIT(slot)))
+            continue;
+        proc_remove(gpu->instance_link);
+        proc_remove(gpu->id_link);
+        proc_remove(gpu->parent_dir);
+    }
+    proc_remove(root);
+    mutex_lock(&nv_rs_uvm_lock);
+    for (slot = 0; slot < NV_RS_UVM_PROCFS_SLOTS; slot++)
+        if (dying & BIT(slot))
+            memset(&nv_rs_uvm_proc_gpu[slot], 0, sizeof(nv_rs_uvm_proc_gpu[slot]));
+    WRITE_ONCE(nv_rs_uvm_proc_dying, nv_rs_uvm_proc_dying & ~dying);
+    if (nv_rs_uvm_proc_dying_root == root)
+        WRITE_ONCE(nv_rs_uvm_proc_dying_root, NULL);
+    nv_rs_uvm_proc_gen++;
+    mutex_unlock(&nv_rs_uvm_lock);
+    wake_up_all(&nv_rs_uvm_proc_reap_wq);
+}
+
+/* deinit_procfs_files, deinit_procfs_dirs and deinit_parent_procfs_dir of the GPU in `slot`,
+ * deferred to nv_rs_uvm_proc_reap. Called with nv_rs_uvm_lock held. */
+static void nv_rs_uvm_proc_detach_gpu(u32 slot)
+{
+    WRITE_ONCE(nv_rs_uvm_proc_dying, nv_rs_uvm_proc_dying | BIT(slot));
+    queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work);
+}
 
 /* gpu_info_print_common, non-debug part. */
 static int nv_rs_uvm_proc_gpu_info_show(struct seq_file *m, void *v)
@@ -1124,10 +1202,13 @@ static int nv_rs_uvm_proc_gpu_info_show(struct seq_file *m, void *v)
     return 0;
 }
 
-/* uvm_procfs_exit */
+/* uvm_procfs_exit, deferred to nv_rs_uvm_proc_reap. Called with nv_rs_uvm_lock held. */
 static void nv_rs_uvm_proc_root_remove(void)
 {
-    proc_remove(nv_rs_uvm_proc_root);
+    if (nv_rs_uvm_proc_root) {
+        WRITE_ONCE(nv_rs_uvm_proc_dying_root, nv_rs_uvm_proc_root);
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_proc_reap_work);
+    }
     nv_rs_uvm_proc_root = NULL;
     nv_rs_uvm_proc_gpus = NULL;
     nv_rs_uvm_proc_gen++;
@@ -1183,20 +1264,14 @@ static int nv_rs_uvm_proc_root_create(void)
     return 0;
 }
 
-/* Last release of the GPU in `slot`: deinit_procfs_files, deinit_procfs_dirs and
- * deinit_parent_procfs_dir. proc_remove waits for running readers of the info file. Called
- * with nv_rs_uvm_lock held. */
+/* Last release of the GPU in `slot`, or a failed nv_rs_uvm_procfs_add_gpu: its entries, and the
+ * tree after the last one, are removed by nv_rs_uvm_proc_reap. Called with nv_rs_uvm_lock
+ * held. */
 void nv_rs_uvm_procfs_remove_gpu(u32 slot)
 {
-    struct nv_rs_uvm_procfs_gpu *gpu;
-
-    if (slot >= NV_RS_UVM_PROCFS_SLOTS)
+    if (slot >= NV_RS_UVM_PROCFS_SLOTS || (nv_rs_uvm_proc_dying & BIT(slot)))
         return;
-    gpu = &nv_rs_uvm_proc_gpu[slot];
-    proc_remove(gpu->instance_link);
-    proc_remove(gpu->id_link);
-    proc_remove(gpu->parent_dir);
-    memset(gpu, 0, sizeof(*gpu));
+    nv_rs_uvm_proc_detach_gpu(slot);
     if (nv_rs_uvm_proc_live && --nv_rs_uvm_proc_live == 0)
         nv_rs_uvm_proc_root_remove();
 }
@@ -1205,11 +1280,13 @@ extern void nv_rs_uvm_procfs_unpublish_all(void);
 
 /* A module is coming up or going away. For nvidia_uvm (stock), step aside before its init runs
  * and take the path back only after it is gone. The notifier runs in the loader's context, with
- * no UVM lock held. */
+ * no UVM lock held, and returns only once the built-in entries are removed, so that the path
+ * is free when its init runs; it waits for that with no driver lock held. */
 static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long event,
                                        void *data)
 {
     struct module *mod = data;
+    bool reap = false;
     u32 slot;
 
     if (strcmp(mod->name, "nvidia_uvm") != 0)
@@ -1222,21 +1299,20 @@ static int nv_rs_uvm_proc_module_event(struct notifier_block *nb, unsigned long 
     } else if (!nv_rs_uvm_proc_yield) {
         nv_rs_uvm_proc_yield = true;
         if (nv_rs_uvm_proc_live) {
-            for (slot = 0; slot < NV_RS_UVM_PROCFS_SLOTS; slot++) {
-                struct nv_rs_uvm_procfs_gpu *gpu = &nv_rs_uvm_proc_gpu[slot];
-
-                proc_remove(gpu->instance_link);
-                proc_remove(gpu->id_link);
-                proc_remove(gpu->parent_dir);
-                memset(gpu, 0, sizeof(*gpu));
-            }
+            /* A published slot has its parent directory. */
+            for (slot = 0; slot < NV_RS_UVM_PROCFS_SLOTS; slot++)
+                if (nv_rs_uvm_proc_gpu[slot].parent_dir && !(nv_rs_uvm_proc_dying & BIT(slot)))
+                    nv_rs_uvm_proc_detach_gpu(slot);
             nv_rs_uvm_proc_live = 0;
             nv_rs_uvm_proc_root_remove();
             nv_rs_uvm_procfs_unpublish_all();
             pr_info("nvidia_rs: nvidia_uvm is loading; built-in /proc/driver/nvidia-uvm removed\n");
         }
+        reap = nv_rs_uvm_proc_reap_pending();
     }
     mutex_unlock(&nv_rs_uvm_lock);
+    if (reap)
+        flush_work(&nv_rs_uvm_proc_reap_work);
     return NOTIFY_DONE;
 }
 
@@ -1245,12 +1321,14 @@ static struct notifier_block nv_rs_uvm_proc_module_nb = {
 };
 
 /* First retain of a GPU (add_gpu), or a later try for one that has none: GPU-<uuid>/0 with its
- * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. Nonzero when the entries do not
- * exist: 1 when a foreign tree owns the path, a negative errno when an entry could not be
- * made, after undoing the rest. Neither fails the GPU registration, and only a published GPU
- * counts as live. gpu_id is the device that has `uuid` at this call (Rust looks it up again
- * for a later try), which gives closest_cpu_numa_node. Called with nv_rs_uvm_lock held. */
-int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
+ * info file and the gpus/<id> and gpus/GI-<uuid> symlinks. `retained` is its retained_count,
+ * set before info exists. Nonzero when the entries do not exist: 1 when a foreign tree owns
+ * the path or removed entries are still being removed (nv_rs_uvm_proc_reap), a negative errno
+ * when an entry could not be made, after undoing the rest. Neither fails the GPU
+ * registration, and only a published GPU counts as live. gpu_id is the device that has `uuid`
+ * at this call (Rust looks it up again for a later try), which gives closest_cpu_numa_node.
+ * Called with nv_rs_uvm_lock held. */
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid, u64 retained,
                              const struct nv_rs_uvm_procfs_names *names)
 {
     struct nv_rs_uvm_procfs_gpu *gpu;
@@ -1258,6 +1336,8 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
 
     if (slot >= NV_RS_UVM_PROCFS_SLOTS || !uuid || !names)
         return -EINVAL;
+    if (nv_rs_uvm_proc_reap_pending())
+        return 1;
     if (nv_rs_uvm_proc_live == 0) {
         int err = nv_rs_uvm_proc_root_create();
 
@@ -1273,7 +1353,7 @@ int nv_rs_uvm_procfs_add_gpu(u32 slot, u32 id_value, u32 gpu_id, const u8 *uuid,
     gpu = &nv_rs_uvm_proc_gpu[slot];
     memcpy(gpu->uuid, uuid, sizeof(gpu->uuid));
     gpu->id_value = id_value;
-    atomic64_set(&gpu->retained, 1);
+    atomic64_set(&gpu->retained, (s64)retained);
     /* closest_cpu_numa_node: dev_to_node(), or numa_mem_id() for an integrated GPU without one. */
     gpu->numa_node = NUMA_NO_NODE;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
@@ -1399,6 +1479,8 @@ void nv_rs_uvm_node_exit(void)
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();
+    /* The procfs removals queued above, with no driver lock held. Nothing queues more now. */
+    flush_work(&nv_rs_uvm_proc_reap_work);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
 }

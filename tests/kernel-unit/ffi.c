@@ -392,6 +392,7 @@ static _Thread_local bool skip_uvm_procfs_add;
 static _Thread_local u32 uvm_procfs_add_calls;
 static _Thread_local u32 uvm_procfs_remove_calls;
 static _Thread_local u32 uvm_procfs_last_gpu_id;
+static _Thread_local u64 uvm_procfs_added_retained[32];
 
 void nv_rs_test_fail_next_uvm_procfs_add(void)
 {
@@ -416,10 +417,18 @@ u32 nv_rs_test_uvm_procfs_last_gpu_id(void)
     return uvm_procfs_last_gpu_id;
 }
 
-int nv_rs_uvm_procfs_add_gpu(u32, u32, u32 gpu_id, const uint8_t *, const void *)
+/* The retained_count the last add_gpu of `slot` was given. */
+u64 nv_rs_test_uvm_procfs_added_retained(u32 slot)
+{
+    return slot < 32 ? uvm_procfs_added_retained[slot] : 0;
+}
+
+int nv_rs_uvm_procfs_add_gpu(u32 slot, u32, u32 gpu_id, const uint8_t *, u64 retained, const void *)
 {
     uvm_procfs_add_calls++;
     uvm_procfs_last_gpu_id = gpu_id;
+    if (slot < 32)
+        uvm_procfs_added_retained[slot] = retained;
     if (fail_next_uvm_procfs_add) {
         fail_next_uvm_procfs_add = false;
         return -ENOMEM;

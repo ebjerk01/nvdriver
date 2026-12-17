@@ -32,6 +32,7 @@ FIXTURE = r"""
 #define ENODEV 19
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define pr_info_once(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define NV_RS_UVM_PROCFS_DIR_MODE 040555
@@ -72,8 +73,12 @@ static struct proc_dir_entry *proc_mkdir_mode(const char *name, unsigned mode, s
     assert(made < 16);
     return &entries[made++];
 }
-static void proc_remove(struct proc_dir_entry *entry) { (void)entry; }
-static struct proc_dir_entry *nv_rs_uvm_proc_root, *nv_rs_uvm_proc_gpus;
+/* nv_rs_uvm_proc_root_remove leaves the tree to the reap work. */
+struct work_struct { int queued; };
+static struct work_struct nv_rs_uvm_proc_reap_work;
+#define NV_RS_SYSTEM_DFL_WQ 0
+static bool queue_work(int wq, struct work_struct *work) { (void)wq; work->queued++; return true; }
+static struct proc_dir_entry *nv_rs_uvm_proc_root, *nv_rs_uvm_proc_gpus, *nv_rs_uvm_proc_dying_root;
 static bool nv_rs_uvm_proc_exists, nv_rs_uvm_proc_yield;
 static unsigned int nv_rs_uvm_proc_gen;
 
@@ -105,13 +110,19 @@ CHECKS = r"""
 static bool creates_tree(void)
 {
     unsigned before = made;
+    struct proc_dir_entry *root;
     bool created;
 
     assert(nv_rs_uvm_proc_root_create() == 0);
-    created = nv_rs_uvm_proc_root != NULL;
+    root = nv_rs_uvm_proc_root;
+    created = root != NULL;
     assert(created == (made == before + 3));
-    if (created)
+    if (created) {
         nv_rs_uvm_proc_root_remove();
+        assert(nv_rs_uvm_proc_dying_root == root && nv_rs_uvm_proc_reap_work.queued);
+        nv_rs_uvm_proc_dying_root = NULL;
+        nv_rs_uvm_proc_reap_work.queued = 0;
+    }
     assert(stock.mkobj.kobj.refs == 0);
     return created;
 }

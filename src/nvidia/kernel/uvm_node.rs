@@ -104,6 +104,7 @@ unsafe extern "C" {
         id_value: u32,
         gpu_id: u32,
         uuid: *const u8,
+        retained: u64,
         names: *const EntryNames,
     ) -> i32;
     fn nv_rs_uvm_procfs_set_retained(slot: u32, count: u64);
@@ -3165,9 +3166,11 @@ fn external_object_bounds(
 static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
 
 /// Creates the entries of the retained GPU in `slot` (`add_gpu` -> `init_parent_procfs_dir`,
-/// `init_procfs_dirs`, `init_procfs_files`). False when they were not created: a foreign tree
-/// owns the path, or an entry could not be made (`uvm_node.c` logs it). The GPU stays retained
-/// without entries, and [`procfs_publish_pending`] tries again.
+/// `init_procfs_dirs`, `init_procfs_files`), with its current `retained_count`, which the info
+/// file shows from the moment it exists. False when they were not created: a foreign tree
+/// owns the path, removed entries are still being removed, or an entry could not be made
+/// (`uvm_node.c` logs it). The GPU stays retained without entries, and
+/// [`procfs_publish_pending`] tries again.
 ///
 /// # Safety
 /// Called with `nv_rs_uvm_lock` held.
@@ -3177,8 +3180,9 @@ unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &
     let index = slot as u8;
     names.write(index, uuid);
     let id_value = procfs::gpu_id_value(index);
+    let retained = slots.retains(slot);
     let rc = unsafe {
-        nv_rs_uvm_procfs_add_gpu(slot as u32, id_value, gpu_id, uuid.as_ptr(), names)
+        nv_rs_uvm_procfs_add_gpu(slot as u32, id_value, gpu_id, uuid.as_ptr(), retained, names)
     };
     if rc != 0 {
         return false;
@@ -3209,9 +3213,7 @@ unsafe fn procfs_publish_pending(
         let Some(gpu_id) = gpu_id_of(&gpu.uuid) else {
             continue;
         };
-        if unsafe { procfs_publish(slots, gpu.slot, gpu_id, &gpu.uuid) } && gpu.count > 1 {
-            unsafe { nv_rs_uvm_procfs_set_retained(gpu.slot as u32, gpu.count) };
-        }
+        unsafe { procfs_publish(slots, gpu.slot, gpu_id, &gpu.uuid) };
     }
 }
 
@@ -5854,6 +5856,7 @@ mod tests {
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
         fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
+        fn nv_rs_test_uvm_procfs_added_retained(slot: u32) -> u64;
     }
 
     /// Every UUID is on a device (`gpu_id` 0).
@@ -5936,6 +5939,25 @@ mod tests {
                 release_parent_slot(uuid);
             }
             assert_eq!(procfs_calls(), (add0 + 3, remove0 + 2));
+        }
+    }
+
+    /// A GPU published after it gained retains is created with its current `retained_count`,
+    /// so its info file never shows a count it does not have (1 for a GPU retained twice).
+    #[test]
+    fn deferred_publication_carries_the_retained_count() {
+        let (a, b) = ([0x61; 16], [0x62; 16]);
+        unsafe {
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let slot_a = retain_parent_slot(0, &a, present).unwrap();
+            assert_eq!(retain_parent_slot(0, &a, present), Some(slot_a));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            let slot_b = retain_parent_slot(1, &b, present).unwrap();
+            assert_eq!(nv_rs_test_uvm_procfs_added_retained(slot_a as u32), 2);
+            assert_eq!(nv_rs_test_uvm_procfs_added_retained(slot_b as u32), 1);
+            for uuid in [&a, &a, &b] {
+                release_parent_slot(uuid);
+            }
         }
     }
 
