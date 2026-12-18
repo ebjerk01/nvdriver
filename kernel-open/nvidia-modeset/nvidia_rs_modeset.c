@@ -3491,6 +3491,10 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	return true;
 }
 
+/* DRM mode flags the raster depends on: PHSYNC/NHSYNC (bits 0/1), PVSYNC/NVSYNC (bits 2/3),
+ * INTERLACE (bit 4), DBLSCAN (bit 5). */
+#define NV_RS_KMS_MODE_SCAN_FLAGS 0x3fU
+
 static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 			      const struct nv_rs_kms_mode_timings *b)
 {
@@ -3498,7 +3502,8 @@ static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 	       a->htotal == b->htotal && a->vtotal == b->vtotal &&
 	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
 	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
-	       a->pixel_clock_khz == b->pixel_clock_khz;
+	       a->pixel_clock_khz == b->pixel_clock_khz &&
+	       (a->flags & NV_RS_KMS_MODE_SCAN_FLAGS) == (b->flags & NV_RS_KMS_MODE_SCAN_FLAGS);
 }
 
 static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
