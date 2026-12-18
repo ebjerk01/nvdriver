@@ -1325,6 +1325,14 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 /* Wake this long after the line counter is due to wrap into the next frame. */
 #define NV_RS_EVO_POLL_MARGIN_NS	(30 * NSEC_PER_USEC)
 
+/* An EVO head's vblank events come only from the RG frame counter poll: without it (parameter
+ * off at load, no disp_fe mapping, or the poll stopped for teardown) nothing advances
+ * hw_vblank_seq. */
+static bool kms_evo_poll_available(const struct nv_rs_kms_device *dev)
+{
+	return READ_ONCE(evo_vblank_poll) && dev->disp_fe && !READ_ONCE(dev->evo_poll_stopped);
+}
+
 static bool kms_evo_poll_wanted(const struct nv_rs_kms_head_state *hs)
 {
 	return READ_ONCE(evo_vblank_poll) && !READ_ONCE(hs->dev->evo_poll_stopped) &&
@@ -11422,7 +11430,10 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head has no registered HW IRQ
 	 * callback so the caller never blocks forever waiting on an unregistered IRQ. */
-	if (kms_dev->has_physical_connectors && kms_dev->heads[req[2]].vblank_irq_slot < 0) {
+	if (kms_dev->has_physical_connectors && (kms_dev->heads[req[2]].vblank_irq_slot < 0 ||
+	    (kms_is_evo(kms_dev) && !kms_evo_poll_available(kms_dev)))) {
+		/* EVO: a registered slot is not a wired IRQ; only the frame counter poll
+		 * delivers its vblanks. */
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
