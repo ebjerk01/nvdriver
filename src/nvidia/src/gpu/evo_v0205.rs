@@ -96,6 +96,9 @@ pub struct PreGspDisplayTopology {
     /// advertised and reported connected without an AUX probe; the kernel drives them in place
     /// on the GOP's head, link and mode.
     pub gop_dp_mask: u32,
+    /// Pascal GOP takeover: SORs the GOP drives (`GopTakeover::sors`). `DFP_ASSIGN_SOR` gives
+    /// them to no other display.
+    pub gop_sor_mask: u32,
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
     probe_buf: [u8; MAX_CACHED_EDID_BYTES],
 }
@@ -117,6 +120,7 @@ impl PreGspDisplayTopology {
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
             gop_dp_mask: 0,
+            gop_sor_mask: 0,
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
         }
@@ -142,6 +146,7 @@ impl PreGspDisplayTopology {
         self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
         self.gop_dp_mask = 0;
+        self.gop_sor_mask = 0;
         let mut s = 0usize;
         while s < self.sor_assign.len() {
             self.sor_assign[s] = 0;
@@ -235,12 +240,24 @@ impl PreGspDisplayTopology {
     /// agrees with KMS, `DFP_ASSIGN_SOR` keeps the head's SOR reserved against reuse, and
     /// a subsequent confirmed detach releases that SOR cleanly.
     pub fn clear_head_active_keep_sor(&mut self, head: u32) {
+        self.clear_head_active_keep_attempted_sor(head, 0);
+    }
+
+    /// `clear_head_active_keep_sor` for an enable that failed after its update was submitted: a
+    /// head with no active display yet keeps `attempted_dpy` pending detach, so the SOR the
+    /// failed first enable armed stays reserved until a confirmed detach (0: nothing to keep).
+    pub fn clear_head_active_keep_attempted_sor(&mut self, head: u32, attempted_dpy: u32) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
-        if self.head_dpy[h] != 0 {
-            self.head_pending_detach_dpy[h] = self.head_dpy[h];
+        let dpy = if self.head_dpy[h] != 0 {
+            self.head_dpy[h]
+        } else {
+            attempted_dpy
+        };
+        if dpy != 0 {
+            self.head_pending_detach_dpy[h] = dpy;
             self.head_dpy[h] = 0;
         }
         self.recompute_head_masks();
@@ -294,6 +311,35 @@ impl PreGspDisplayTopology {
             Some(&slot.data[..len])
         } else {
             None
+        }
+    }
+
+    /// Pascal GOP takeover: the native DP output (dpy bit = DCB output index) the GOP lit. The
+    /// DCB OR mask names a GOP SOR the GOP armed for DP (`GopTakeover::dp_sors`), and the
+    /// output's CCB AUX pad is the pad macro the GOP routed to its SOR (`GopTakeover::pad`).
+    /// A DP output whose TMDS sibling (same SOR and AUX pad) is what the GOP armed does not
+    /// match. 0 without exactly one match.
+    pub fn gop_dp_outputs(&self, gop: &GopTakeover) -> u32 {
+        if gop.pad == 0 || gop.dp_sors == 0 {
+            return 0;
+        }
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.board.outputs.output_count() && i < 32 {
+            if let Some(out) = self.board.outputs.get(i) {
+                if out.is_dp()
+                    && u32::from(out.entry.or_mask) & gop.dp_sors != 0
+                    && self.board.aux_port_for_output(i).map(u32::from) == Some(gop.pad - 1)
+                {
+                    mask |= 1 << i;
+                }
+            }
+            i += 1;
+        }
+        if mask.count_ones() == 1 {
+            mask
+        } else {
+            0
         }
     }
 
@@ -390,11 +436,16 @@ impl PreGspDisplayTopology {
 
                 // Update every physical output sharing this DDC port so sibling outputs
                 // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
-                // changes, while only marking outputs in `sup_mask` connected.
+                // changes, while only marking outputs in `sup_mask` connected. A native DP
+                // output the GOP lit is not one of them: its state is fixed (below), whatever
+                // its TMDS sibling's DDC read returned.
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                     let bit = 1u32 << out_idx;
-                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
+                    let gop_dp = matches!(self.family, ArchFamily::Pascal)
+                        && (self.gop_dp_mask & bit) != 0
+                        && self.board.outputs.get(out_idx).is_some_and(|o| o.is_dp());
+                    if !gop_dp && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
                         updated_mask |= bit;
                         if (sup_mask & bit) != 0 {
                             if let Some(out) = self.board.outputs.get(out_idx) {
@@ -730,6 +781,13 @@ impl PreGspDisplayTopology {
                 if out.is_crt() || out.is_wfd() || out.entry.or_mask == 0 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
+                // Pascal GOP takeover: the GOP's SORs keep driving what the GOP lit; no other
+                // display gets one (a free SOR is still chosen where there is one).
+                let exclude_mask = if display_id & self.gop_dp_mask != 0 {
+                    exclude_mask
+                } else {
+                    exclude_mask | (self.gop_sor_mask & 0x0f)
+                };
                 // Build bitmask of SORs currently owned by another active or pending-detach display.
                 let reserved_mask = self.active_mask | self.pending_detach_mask;
                 let mut busy_sor_mask = 0u32;
@@ -1258,6 +1316,9 @@ pub struct GopTakeover {
     pub heads: u32,
     /// SORs the GOP drives (bit per SOR); never powered or reprogrammed by the takeover.
     pub sors: u32,
+    /// The GOP SORs whose armed `SOR_SET_CONTROL` protocol (bits 11:8) is `DP_A` or `DP_B`
+    /// (bit per SOR). A GOP SOR armed for TMDS is not in it.
+    pub dp_sors: u32,
     /// End of the GOP heads' live scanout surfaces in VRAM, rounded up to 1 MiB. Display
     /// allocations on this GPU start above it.
     pub fb_end: u64,
@@ -1272,6 +1333,7 @@ impl GopTakeover {
         Self {
             heads: 0,
             sors: 0,
+            dp_sors: 0,
             fb_end: 0,
             dpys: 0,
             pad: 0,
@@ -2361,6 +2423,27 @@ mod tests {
             .enumerate()
             .any(|(s, &d)| s != 2 && d == (1 << 5)));
         // Confirmed detach of head 0 releases SOR 2 so DFP_ASSIGN_SOR(displayId == 0) clears it.
+        topo.set_head_active(0, 0, false);
+        assert_eq!(topo.pending_detach_mask, 0);
+        assert_eq!(topo.sor_assign[2], 0);
+
+        // A first enable that fails after its update was submitted (Pascal SOR power-up not
+        // confirmed) never had an active display: the attempted one is kept pending detach, so
+        // its SOR stays reserved, and a confirmed detach releases it.
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out3_retry,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        topo.clear_head_active_keep_attempted_sor(0, 1 << 3);
+        assert_eq!(topo.active_mask, 0);
+        assert_eq!(topo.pending_detach_mask, 1 << 3);
+        assert_eq!(topo.sor_assign[2], 1 << 3);
         topo.set_head_active(0, 0, false);
         assert_eq!(topo.pending_detach_mask, 0);
         assert_eq!(topo.sor_assign[2], 0);
