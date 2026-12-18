@@ -1482,6 +1482,7 @@ impl EvoRuntimeState {
         if left == 0 {
             self.gop.dpys = 0;
             self.gop.sors = 0;
+            self.gop.dp_sors = 0;
             self.gop.pad = 0;
             self.gop_handback = false;
         }

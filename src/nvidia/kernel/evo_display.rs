@@ -450,7 +450,9 @@ pub(crate) unsafe fn pascal_set_gop_handback(gpu_id: u32, enable: bool) {
 /// GOP takeover: retires `head` on `gpu_id` (`EvoRuntimeState::retire_gop_head`) and drops the
 /// GOP DP output that went with it from the slot's topology too (`gop_dp_mask` and the cached
 /// connected bit), so `NV0073` discovery stops advertising it as supported and connected. The
-/// VRAM reserve stays. Returns the GOP heads still recorded (0 without a takeover on `gpu_id`).
+/// topology's GOP SOR mask follows the takeover record, so once the last GOP head is gone
+/// `DFP_ASSIGN_SOR` may give the GOP's SORs to other displays again. The VRAM reserve stays.
+/// Returns the GOP heads still recorded (0 without a takeover on `gpu_id`).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`.
@@ -464,6 +466,7 @@ pub(crate) unsafe fn retire_gop_head(gpu_id: u32, head: u32) -> u32 {
     if retired != 0 {
         slot.topo.retire_gop_dp_outputs(retired);
     }
+    slot.topo.gop_sor_mask = slot.rt.gop_takeover().map_or(0, |g| g.sors);
     left
 }
 
@@ -3390,6 +3393,7 @@ mod gop_takeover_tests {
             claim(RETIRE_GPU, Some(two_heads));
             claim(OTHER_GPU, Some(two_heads));
             slot_for_gpu_mut(RETIRE_GPU).expect("slot").topo.gop_dp_mask = 1 << 3;
+            slot_for_gpu_mut(RETIRE_GPU).expect("slot").topo.gop_sor_mask = two_heads.sors;
             pascal_set_gop_handback(RETIRE_GPU, true);
             pascal_set_gop_handback(OTHER_GPU, true);
             // No display slot: nothing to enable or retire.
@@ -3400,6 +3404,7 @@ mod gop_takeover_tests {
             assert_eq!(retire_gop_head(RETIRE_GPU, 1), 0x1);
             assert_eq!(pascal_gop_dpys(RETIRE_GPU), 1 << 3);
             assert_eq!(slot_for_gpu_mut(RETIRE_GPU).expect("slot").topo.gop_dp_mask, 1 << 3);
+            assert_eq!(slot_for_gpu_mut(RETIRE_GPU).expect("slot").topo.gop_sor_mask, 0x4);
             assert!(slot_for_gpu_mut(RETIRE_GPU).expect("slot").rt.gop_handback_armed());
 
             // The last one goes: the DP output leaves the slot's topology too, the hand-back
@@ -3410,6 +3415,10 @@ mod gop_takeover_tests {
             assert_eq!(pascal_gop_fb_reserve(RETIRE_GPU), 0x40_0000);
             let slot = slot_for_gpu_mut(RETIRE_GPU).expect("slot");
             assert_eq!(slot.topo.gop_dp_mask, 0);
+            // The GOP's SORs are free for other displays again.
+            assert_eq!(slot.topo.gop_sor_mask, 0);
+            assert!(!slot.rt.gop_owns_sor(2));
+            assert_eq!(slot.rt.gop_takeover().map(|g| g.dp_sors), Some(0));
             assert!(!slot.rt.gop_handback_armed());
 
             // The other GPU's takeover is untouched.
