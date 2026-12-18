@@ -3084,8 +3084,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 								i, left);
 						}
 					} else {
-						if (kms_is_evo(dev))
+						if (kms_is_evo(dev)) {
 							evo_detach_unconfirmed = true;
+							pr_info("nvidia_rs_modeset: teardown EVO head %d detach unconfirmed\n", i);
+						}
 						if (dev->heads[i].hw_dsc_enabled &&
 						    dev->heads[i].hw_dpy_id != 0)
 							unquiesced_mask |= dev->heads[i].hw_dpy_id;

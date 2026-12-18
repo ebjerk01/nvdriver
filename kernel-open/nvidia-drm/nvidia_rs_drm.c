@@ -4274,8 +4274,8 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	int count = 0;
 	struct nv_rs_kms_mode_timings fixed;
 	/* A DP output a Pascal GOP lit offers only the GOP's own mode (kms_gop_fixed_mode). Its
-	 * EDID still updates the connector's EDID property and display info; its modes are not
-	 * added. */
+	 * EDID still updates the connector's EDID property, display info and ELD; its modes are
+	 * not added. */
 	bool has_fixed = nv_dev->kms_dev && nv_kms.get_fixed_mode &&
 			 nv_kms.get_fixed_mode(nv_dev->kms_dev, nv_conn->info.dpy_id, &fixed) == 0;
 
@@ -4311,8 +4311,23 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 			edid_buf[0x7e] = (u8)have;
 		}
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
-		if (!has_fixed)
+		if (!has_fixed) {
 			count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+		} else {
+			/* drm_add_edid_modes() is the only exported helper on these kernels that
+			 * fills the connector's ELD: call it for the ELD and drop the modes it
+			 * probed, keeping any probed before it. */
+			struct drm_display_mode *mode, *tmp;
+			LIST_HEAD(kept);
+
+			list_splice_init(&connector->probed_modes, &kept);
+			drm_add_edid_modes(connector, (struct edid *)edid_buf);
+			list_for_each_entry_safe(mode, tmp, &connector->probed_modes, head) {
+				list_del(&mode->head);
+				drm_mode_destroy(connector->dev, mode);
+			}
+			list_splice(&kept, &connector->probed_modes);
+		}
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 		nv_conn->edid_has_audio =
 			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
