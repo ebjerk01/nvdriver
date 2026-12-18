@@ -1980,26 +1980,33 @@ pub(crate) unsafe fn alloc_channel(
             };
             debug_assert!(REG_PDISP_SUBDEV_CORE == REG_PDISP_PBBASE_CORE + 4);
             debug_assert!(REG_PDISP_CLIENT_ID_CORE == REG_PDISP_PBBASE_CORE + 8);
-            wr32(pci, pb_reg + stride, evo_pbbase_reg(ctx.phys_base, ctx.target));
-            wr32(pci, pb_reg + 4 + stride, subdev);
-            wr32(pci, pb_reg + 8 + stride, EVO_HW_CLIENT_ID);
+            // A failed push-buffer setup write leaves the channel unconnected to its push
+            // buffer: skip the connect and take the `!ready` path below.
+            let pb_ok = wr32_checked(pci, pb_reg + stride, evo_pbbase_reg(ctx.phys_base, ctx.target)).is_ok()
+                && wr32_checked(pci, pb_reg + 4 + stride, subdev).is_ok()
+                && wr32_checked(pci, pb_reg + 8 + stride, EVO_HW_CLIENT_ID).is_ok();
             // `_nv023124rm` enables PUTPTR_WRITE (0x10) before resetting PUT = 0 so hardware
             // latches the initial PUT register before ALLOC/CONN transition.
             if slot.rt.pascal && info.is_core {
                 // Stock (static analysis): no Core alloc while a supervisor interrupt is latched.
                 let _ = pascal_ack_disp_intr(pci);
             }
-            if in_place {
+            if !pb_ok {
+                display_note(pci, 0x4556_0009, info.chn_num << 16);
+            } else if in_place {
                 // Stock's in-place connect of the live GOP Core (static analysis): `_nv023124rm`
                 // RMW `CHNCTL |= 0x10` (PUT enable; not the literal `0x10`), then
                 // `_nv023116rm` `rd | 0x87` and `_nv023118rm` `rd | 0x200`. No PUT = 0 and no
                 // literal `0x0100_0013` on the live Core, and stock does not poll the channel
                 // state after the chain. Observed on GTX 1060 as boot display: `0x0d0500b9` ->
                 // `0x2d0b00bb` -> `0x2d0b02bb`, and the Core executes the following modesets.
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x10);
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x87);
-                wr32(pci, info.chnctl_reg, rd32(pci, info.chnctl_reg) | 0x200);
-                ready = true;
+                // Each read-modify-write is checked: `ready` only when all three landed, so a
+                // failed step takes the `!ready` path (quiesce, reservation kept unless DEALLOC).
+                ready = [0x10u32, 0x87, 0x200].iter().all(|&bits| {
+                    rd32_checked(pci, info.chnctl_reg)
+                        .and_then(|v| wr32_checked(pci, info.chnctl_reg, v | bits))
+                        .is_ok()
+                });
             } else {
                 wr32(pci, info.chnctl_reg, 0x0000_0010);
                 wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
@@ -2007,7 +2014,7 @@ pub(crate) unsafe fn alloc_channel(
                 let ctl = if info.is_core { 0x0100_0013 } else { 0x0000_0013 };
                 wr32(pci, info.chnctl_reg, ctl);
             }
-            let max_tries = if in_place { 0 } else { 2000 };
+            let max_tries = if in_place || !pb_ok { 0 } else { 2000 };
             let mut tries = 0u32;
             let mut events = 0u32;
             while tries < max_tries {
