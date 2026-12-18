@@ -905,8 +905,8 @@ struct nv_rs_kms_head_state {
 	u32  gop_viewport_in;	/* the GOP's VIEWPORT_SIZE_IN (0x4b8), saved with gop_surface */
 	bool gop_surface_saved;
 	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
-	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
-	 * until the head is flipped to another one. */
+	 * enabled: DRM holds it), and the one a disable, a plane-off or a flip that was not
+	 * confirmed left it on, held by a reference until the head is flipped to another one. */
 	struct nv_rs_kms_memory *gop_scanout_mem;
 	struct nv_rs_kms_memory *gop_held_mem;
 	struct nv_rs_kms_mode_timings hw_mode;
@@ -7329,6 +7329,10 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		hs->gop_viewport_in = readl(dev->disp_bar0 + head * 0x300U + 0x4b8U);
 		hs->gop_surface_saved = true;
 	}
+	/* DRM lets go of the current framebuffer once this commit returns, failed or not, but
+	 * the head stays on it until the new one is confirmed: hold it until then. */
+	if (hs->hw_active && commit->primary_mem != hs->gop_scanout_mem)
+		kms_gop_hold_scanout(hs);
 	surf[0] = (u32)(commit->fb_offset >> 8);
 	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
 	surf[2] = evo_head_storage(commit);
