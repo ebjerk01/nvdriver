@@ -33,8 +33,8 @@ sh tools/test_kernel_unit.sh
 sudo NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh kernel-open/nvidia_rs.ko uvm_sysfs_compat=1 runtime_engines=1
 nvidia-smi
 cc -O2 tools/cuda_parity_suite.c -ldl -o suite && ./suite native_hello.ptx 0000:01:00.0
-python3 ../nvdriver-bench/tools/driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
-python3 ../nvdriver-bench/tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs
+python3 ../nvdriver-bench/tools/driver_bench.py run --quick --pci-bdf 0000:01:00.0 --expect-module nvidia_rs --out driver-bench-quick.json
+python3 ../nvdriver-bench/tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs --out driver-bench-llm.json
 ```
 
 ### Matrix `[O]`
