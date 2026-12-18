@@ -3614,6 +3614,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
+        // Pascal GOP takeover: ordinary client VRAM grants (`video_memory`) start above the GOP's
+        // live console surface too, not only display buffers (`modeset_vram_alloc`), so no
+        // client allocation or its scrub lands inside the surface the console is restored to.
+        let gop_floor = crate::evo_display::pascal_gop_fb_reserve(gpu_id);
+        if gop_floor != 0 {
+            if let Some(video) = node.gpus.facts_mut(gpu_id).and_then(|f| f.video.as_mut()) {
+                if gop_floor <= video.last {
+                    video.base = video.base.max(gop_floor);
+                }
+            }
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
