@@ -39,6 +39,7 @@ enum {
 };
 static bool audio_edid = true;
 static u32 length = 2 * EDID_BLOCK_BYTES;
+static u8 block0_sum; /* The base block's byte sum as read: a fixed-up count keeps it. */
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
@@ -48,6 +49,9 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
     buf[EDID_EXTENSION_COUNT] = 1;
     buf[EDID_BLOCK_BYTES] = CTA_TAG;
     buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    block0_sum = 0;
+    for (u32 i = 0; i < EDID_BLOCK_BYTES; i++)
+        block0_sum += buf[i];
     return read_error;
 }
 struct nv_rs_kms_mode_timings {
@@ -99,8 +103,24 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
-#define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0)
-#define drm_add_edid_modes(c, e) mode_count
+/* The legacy helpers read (1 + extension count) blocks: never more than were read. */
+static const struct edid *whole_edid(const void *e)
+{
+    const u8 *bytes = e;
+    u8 sum = 0;
+    u32 i;
+
+    if (!e)
+        return NULL;
+    assert((1U + bytes[EDID_EXTENSION_COUNT]) * EDID_BLOCK_BYTES <= length);
+    for (i = 0; i < EDID_BLOCK_BYTES; i++)
+        sum += bytes[i];
+    assert(sum == block0_sum);
+    return e;
+}
+#define drm_connector_update_edid_property(c, e) \
+    ((c)->blob = whole_edid(e) ? ((const struct edid *)(e))->bytes[0] : 0)
+#define drm_add_edid_modes(c, e) (whole_edid(e) ? mode_count : 0)
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)

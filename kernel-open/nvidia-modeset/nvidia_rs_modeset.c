@@ -1325,6 +1325,14 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 /* Wake this long after the line counter is due to wrap into the next frame. */
 #define NV_RS_EVO_POLL_MARGIN_NS	(30 * NSEC_PER_USEC)
 
+/* An EVO head's vblank events come only from the RG frame counter poll: without it (parameter
+ * off at load, no disp_fe mapping, or the poll stopped for teardown) nothing advances
+ * hw_vblank_seq. */
+static bool kms_evo_poll_available(const struct nv_rs_kms_device *dev)
+{
+	return READ_ONCE(evo_vblank_poll) && dev->disp_fe && !READ_ONCE(dev->evo_poll_stopped);
+}
+
 static bool kms_evo_poll_wanted(const struct nv_rs_kms_head_state *hs)
 {
 	return READ_ONCE(evo_vblank_poll) && !READ_ONCE(hs->dev->evo_poll_stopped) &&
@@ -3482,6 +3490,10 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	return true;
 }
 
+/* DRM mode flags the raster depends on: PHSYNC/NHSYNC (bits 0/1), PVSYNC/NVSYNC (bits 2/3),
+ * INTERLACE (bit 4), DBLSCAN (bit 5). */
+#define NV_RS_KMS_MODE_SCAN_FLAGS 0x3fU
+
 static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 			      const struct nv_rs_kms_mode_timings *b)
 {
@@ -3489,7 +3501,8 @@ static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 	       a->htotal == b->htotal && a->vtotal == b->vtotal &&
 	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
 	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
-	       a->pixel_clock_khz == b->pixel_clock_khz;
+	       a->pixel_clock_khz == b->pixel_clock_khz &&
+	       (a->flags & NV_RS_KMS_MODE_SCAN_FLAGS) == (b->flags & NV_RS_KMS_MODE_SCAN_FLAGS);
 }
 
 static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -7356,7 +7369,8 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		 * raises a Core exception (reason 7) that wedges every later UPDATE. Unless asked
 		 * for, leave the head on the last framebuffer. */
 		sv_rc = -EINVAL;
-		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
+		if ((hs->hw_active || kms_scanout_retained(hs)) && hs->gop_surface_saved &&
+		    READ_ONCE(gop_restore_on_disable)) {
 			sv_rc = kms_gop_restore_console(dev, head, hs);
 			pr_info("nvidia_rs_modeset: GOP head %u console restored 0x%x/0x%x/0x%x/0x%x vp 0x%x sv_rc=%d 61009c=0x%x\n",
 				head, hs->gop_surface[0], hs->gop_surface[1], hs->gop_surface[2],
@@ -7365,7 +7379,9 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		}
 		if (sv_rc == 0) {
 			kms_set_scanout(dev, hs, NULL);
-		} else if (hs->hw_active) {
+		} else if (hs->hw_active || kms_scanout_retained(hs)) {
+			/* Unconfirmed submissions stay held with the last framebuffer; the
+			 * close-time restore or detach retires them. */
 			kms_hold_scanout(hs);
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
@@ -11447,7 +11463,10 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head has no registered HW IRQ
 	 * callback so the caller never blocks forever waiting on an unregistered IRQ. */
-	if (kms_dev->has_physical_connectors && kms_dev->heads[req[2]].vblank_irq_slot < 0) {
+	if (kms_dev->has_physical_connectors && (kms_dev->heads[req[2]].vblank_irq_slot < 0 ||
+	    (kms_is_evo(kms_dev) && !kms_evo_poll_available(kms_dev)))) {
+		/* EVO: a registered slot is not a wired IRQ; only the frame counter poll
+		 * delivers its vblanks. */
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
