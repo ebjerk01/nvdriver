@@ -3334,13 +3334,16 @@ fn pack_bytes(bytes: &[u8], words: &mut [u32]) {
 /// DP link test on the GOP's DP output; the report goes to `out`.
 /// - `mode` 0: read only. DPCD `0x000..=0x00f`, `0x100..=0x107`, `0x200..=0x207` over the
 ///   output's AUX port, the SOR's link registers, the VBIOS drive table match.
-/// - `mode` 1: link training in place (`dp_link_train::train_link` on the SOR attached and
-///   lit). `arg`: bits 7:0 the DPCD rate code, 11:8 lanes, bit 16 down-spread, bit 17 pad
-///   calibration after drive changes. `pclk_khz` the head's pixel clock for the bandwidth
-///   check, 24 bpp.
+/// - `mode` 1: link training in place (`dp_link_train::train_link_fixed` on the SOR attached
+///   and lit). `arg`: bits 7:0 the DPCD rate code, 11:8 lanes, bit 17 pad calibration after
+///   drive changes. The rate and lanes must be those of the running link (the SOR clock,
+///   LINKCTL and the sink's `0x100` / `0x101`), else result 8: the retrain keeps them, with
+///   the sink's enhanced framing and down-spread, and never falls back to another
+///   configuration the head would not follow. `pclk_khz` the head's pixel clock for the
+///   bandwidth check, 24 bpp.
 /// - `mode` 3: pattern probe with the sink told. For TPS1 and then TPS2: DPCD
-///   `TRAINING_PATTERN_SET` first, then the pattern bytes of the `arg` lanes (rate in `arg`
-///   as mode 1), hold `pclk_khz` us (100 us to 50 ms), read DPCD `0x202..=0x209`. Then DPCD
+///   `TRAINING_PATTERN_SET` first, then the pattern bytes of the `arg` lanes (rate and lanes
+///   in `arg` as mode 1, those of the running link, else result 8), hold `pclk_khz` us (100 us to 50 ms), read DPCD `0x202..=0x209`. Then DPCD
 ///   `0x102` = 0, normal video, 1 ms, `0x202..=0x209` again. Shows whether the pattern
 ///   register reaches the wire: TPS1 should leave CR_DONE set with symbol lock and inter-lane
 ///   alignment clear, TPS2 bring them back.
@@ -3349,19 +3352,21 @@ fn pack_bytes(bytes: &[u8], words: &mut [u32]) {
 /// 2 `type_hash | mask_hash << 16`; 3..5 the drive-table match; 6..7 LUT `(0,0,0)` drive
 /// current / pre-emphasis; 8..11 DPCD `0x000..=0x00f`; 12..13 `0x100..=0x107`; 14..15
 /// `0x200..=0x207`; 16..37 registers before (order in `regs`); 40 result (0 ok, 1 hw, 2 caps,
-/// 3 mode, 4 exhausted, 5 no LUTs, 6 AUX pad, 7 not trainable, 8 bad argument); 41 the hw
-/// status; 42 `rate | lanes << 8 | attempts << 16`; 43 the final drive (`swing | pe << 2` per
+/// 3 mode, 4 exhausted, 5 no LUTs, 6 AUX pad, 7 not trainable, 8 bad argument, 9 not shared
+/// by source and sink); 41 the hw status; 42 `rate | lanes << 8 | attempts << 16`; 43 the final drive (`swing | pe << 2` per
 /// lane byte); 44..45 DPCD `0x200..=0x207` after; 46..49 LINKCTL, pattern, drive, pre-emphasis
-/// after; 50 after a failed retrain, 1 when the drive and pattern registers were put back.
+/// after; 50 after a failed retrain and after mode 3: bit 0 when every source register write
+/// putting the drive and pattern back succeeded, bit 1 when the sink took the pattern off
+/// (mode 1: `TRAINING_PATTERN_SET` read back 0; mode 3: the write was ACKed).
 /// Mode 3: 51 the pattern register during TPS1, 52..53 DPCD `0x202..=0x209` during TPS1,
 /// 54..55 during TPS2, 56..57 after, 58 the pattern register after. 59..61 the drive table at
 /// (VS, PE) (0,0), (2,0), (2,1), post-cursor 0: `drive | pre-emphasis << 8 | power-up << 16`,
 /// bit 31 set when the entry exists. 62 the number of mode 1 trace entries; 64.. the trace,
 /// [`DP_TEST_TRACE_ENTRY`] words per lane status read (see [`InPlaceDpLink`]).
 ///
-/// A failed retrain has the pattern off on both ends (`train_link`), and the drive and
-/// pattern registers are put back to what they read before; whether the sink then locks
-/// again without a new training is up to the sink.
+/// A failed retrain turns the pattern off on both ends (`train_link_fixed`), and the drive and
+/// pattern registers are put back to what they read before (word 50 says whether both
+/// happened); whether the sink then locks again without a new training is up to the sink.
 pub(crate) unsafe fn pascal_dp_link_test(
     gpu_id: u32,
     mode: u32,
@@ -3370,13 +3375,13 @@ pub(crate) unsafe fn pascal_dp_link_test(
     out: &mut [u32; DP_TEST_WORDS],
 ) -> i32 {
     use nv_rs_core::gpu::dp_link_train::{
-        train_link, DpSorLink, DpcdAux, LinkConfig, LinkRate, SourceCaps, TrainError,
-        TrainingPattern,
+        dpcd, lanes_mask, train_link_fixed, DpSorLink, DpcdAux, LinkConfig, LinkRate, SourceCaps,
+        TrainError, TrainingPattern,
     };
     use nv_rs_core::gpu::gp10x_aux::AuxPad;
     use nv_rs_core::gpu::gp10x_sor_bringup::{
-        linkctl_reg, running_link_bw, soff, sublink_off, LANE_MASK_MIRROR, LINK_RATE,
-        LINK_RATE_STRIDE, SOR_LANE_CFG, SOR_TX_CTL, SOR_TX_STATUS,
+        linkctl_reg, running_lane_mask, running_link_bw, soff, sublink_off, LANE_MASK_MIRROR,
+        LINK_RATE, LINK_RATE_STRIDE, SOR_LANE_CFG, SOR_TX_CTL, SOR_TX_STATUS,
     };
     use nv_rs_core::gpu::gp10x_sor_dp_link::{
         Gp10xDpLink, DP_TRAIN_BLOCK, DP_UPDATE, GP10X_SOURCE, LANE_DRIVE, LANE_DRIVE_HI,
@@ -3494,13 +3499,19 @@ pub(crate) unsafe fn pascal_dp_link_test(
                     _ => None,
                 };
                 let lanes = ((arg >> 8) & 0xf) as u8;
+                // Neither the probe nor the retrain may change the running link: the rate in
+                // the SOR clock (out[33] is regs[17]) and the lane mask in LINKCTL (out[16] is
+                // regs[0]) must be what `arg` asks for, and so must the sink's LINK_BW_SET and
+                // LANE_COUNT_SET.
+                let running = rate.is_some_and(|r| {
+                    running_link_bw(out[33]) == r.bw_code() && set[0] == r.bw_code()
+                }) && lanes_mask(lanes).is_some_and(|m| running_lane_mask(out[16]) == m)
+                    && set[1] & 0x1f == lanes;
                 if let Some(e) = a.err().or(b.err()).or(c.err()) {
                     out[40] = 1;
                     out[41] = e.0;
                     -5
-                } else if mode == 3 && rate.is_none_or(|r| running_link_bw(out[33]) != r.bw_code())
-                {
-                    // The probe never changes the rate: out[33] is regs[17], the SOR clock.
+                } else if mode == 3 && !running {
                     out[40] = 8;
                     -22
                 } else if mode == 3 {
@@ -3542,13 +3553,14 @@ pub(crate) unsafe fn pascal_dp_link_test(
                     }
                     // Back to normal video whatever happened: the sink first, as stock.
                     let off = link.dpcd_write(0x102, &[0]);
-                    wr32(pci, pat, out[24]);
+                    let restored = wr32_checked(pci, pat, out[24]).is_ok();
+                    out[50] = u32::from(restored) | (u32::from(off.is_ok()) << 1);
                     delay_us(1000);
                     let mut back = [0u8; 8];
                     let r = link.dpcd_read(0x202, &mut back);
                     pack_bytes(&back, &mut out[56..58]);
                     out[58] = rd32(pci, pat);
-                    if off.is_err() || r.is_err() {
+                    if off.is_err() || !restored || r.is_err() {
                         -5
                     } else {
                         rc
@@ -3558,7 +3570,7 @@ pub(crate) unsafe fn pascal_dp_link_test(
                 } else if !have_luts {
                     out[40] = 5;
                     -22
-                } else if rate.is_none() {
+                } else if !running {
                     out[40] = 8;
                     -22
                 } else if !matches!(link.link_trainable(), Ok(true)) {
@@ -3566,10 +3578,18 @@ pub(crate) unsafe fn pascal_dp_link_test(
                     -5
                 } else {
                     link.pad_cal_on_drive = arg & 0x2_0000 != 0;
+                    // The running configuration, trained as it is: no fallback to another
+                    // rate or lane count, which the head would not follow.
+                    let want = LinkConfig {
+                        rate: rate.unwrap_or(LinkRate::Rbr),
+                        lanes,
+                        enhanced_framing: set[1] & dpcd::ENHANCED_FRAME_EN != 0,
+                        downspread: set[7] & dpcd::SPREAD_AMP_0_5 != 0,
+                    };
                     let src = SourceCaps {
-                        max_rate: rate.unwrap_or(LinkRate::Rbr),
+                        max_rate: want.rate,
                         max_lanes: lanes,
-                        downspread: arg & 0x1_0000 != 0,
+                        downspread: want.downspread,
                         ..GP10X_SOURCE
                     };
                     let (_, trace) = out.split_at_mut(DP_TEST_TRACE_AT);
@@ -3581,9 +3601,12 @@ pub(crate) unsafe fn pascal_dp_link_test(
                         trace,
                         entries: 0,
                     };
-                    let res = train_link(&mut hw, &src, pclk_khz, 24);
+                    let res = train_link_fixed(&mut hw, &src, &want, pclk_khz, 24);
                     let mut after = [0u8; 8];
                     let _ = hw.dpcd_read(0x200, &mut after);
+                    let mut tps = [0xffu8; 1];
+                    let sink_off = hw.dpcd_read(dpcd::TRAINING_PATTERN_SET, &mut tps).is_ok()
+                        && tps[0] & 0xf == 0;
                     let entries = hw.entries;
                     out[62] = entries as u32;
                     pack_bytes(&after, &mut out[44..46]);
@@ -3605,19 +3628,22 @@ pub(crate) unsafe fn pascal_dp_link_test(
                             // regs[3..7] / out[19..23]: drive, drive hi, pre-emphasis, pre-emphasis
                             // hi; regs[1] / out[17]: the power-up field's register; regs[8] /
                             // out[24]: the pattern.
+                            // Every write is tried; bit 0 only when all of them landed.
+                            let mut restored = true;
                             let mut k = 0usize;
                             while k < 4 {
-                                wr32(pci, regs[3 + k], out[19 + k]);
+                                restored &= wr32_checked(pci, regs[3 + k], out[19 + k]).is_ok();
                                 k += 1;
                             }
-                            wr32(pci, regs[1], out[17]);
-                            wr32(pci, pat, out[24]);
-                            out[50] = 1;
+                            restored &= wr32_checked(pci, regs[1], out[17]).is_ok();
+                            restored &= wr32_checked(pci, pat, out[24]).is_ok();
+                            out[50] = u32::from(restored) | (u32::from(sink_off) << 1);
                             let (code, hw_st) = match e {
                                 TrainError::Hw(st) => (1, st.0),
                                 TrainError::BadCaps => (2, 0),
                                 TrainError::ModeTooLarge => (3, 0),
                                 TrainError::Exhausted => (4, 0),
+                                TrainError::Unsupported => (9, 0),
                             };
                             out[40] = code;
                             out[41] = hw_st;

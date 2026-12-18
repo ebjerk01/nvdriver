@@ -7172,37 +7172,46 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 
 static int kms_dp_link_test_set(const char *val, const struct kernel_param *kp)
 {
-	struct nv_rs_kms_device *dev = NULL, *d;
-	u32 mode = 0U, arg = 0U, pclk = 0U, i;
+	struct nv_rs_kms_device *d;
+	u32 mode = 0U, arg = 0U, pclk = 0U, fe = 0U, i;
+	bool tried = false;
 	u32 *rep;
-	int rc;
+	int rc = -ENODEV;
 
 	if (sscanf(val, "%u %x %u", &mode, &arg, &pclk) < 1 || mode > 3U || mode == 2U)
 		return -EINVAL;
 	rep = kcalloc(NV_RS_DP_TEST_WORDS, sizeof(*rep), GFP_KERNEL);
 	if (!rep)
 		return -ENOMEM;
+	/* Devices join and leave the list only under the open lock, so the walk is stable
+	 * while it is held. The first ready EVO device need not be the GPU whose GOP lit the
+	 * DP link: the hook answers -ENODEV for a GPU without that link, and the next ready
+	 * device is tried. */
 	mutex_lock(&nv_rs_kms_open_lock);
-	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(d, &nv_rs_kms_devices, link) {
-		if (kms_is_evo(d) && d->h_client != 0U && d->hw_channels_ready) {
-			dev = d;
+		bool ready;
+
+		mutex_lock(&nv_rs_kms_lock);
+		ready = kms_is_evo(d) && d->h_client != 0U && d->hw_channels_ready;
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!ready)
+			continue;
+		tried = true;
+		mutex_lock(&d->commit_lock);
+		rc = nv_rs_modeset_evo_dp_link_test(d->gpu_id, mode, arg, pclk, rep,
+						    NV_RS_DP_TEST_WORDS);
+		fe = d->disp_fe ? readl(d->disp_fe + 0x1009cU) : 0U;
+		mutex_unlock(&d->commit_lock);
+		if (rc != -ENODEV)
 			break;
-		}
 	}
-	mutex_unlock(&nv_rs_kms_lock);
-	if (!dev) {
-		mutex_unlock(&nv_rs_kms_open_lock);
+	mutex_unlock(&nv_rs_kms_open_lock);
+	if (!tried) {
 		kfree(rep);
 		return -ENODEV;
 	}
-	mutex_lock(&dev->commit_lock);
-	rc = nv_rs_modeset_evo_dp_link_test(dev->gpu_id, mode, arg, pclk, rep,
-					    NV_RS_DP_TEST_WORDS);
 	pr_info("nvidia_rs_modeset: dp_link_test mode %u arg 0x%x pclk %u rc=%d 61009c=0x%x\n",
-		mode, arg, pclk, rc, dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U);
-	mutex_unlock(&dev->commit_lock);
-	mutex_unlock(&nv_rs_kms_open_lock);
+		mode, arg, pclk, rc, fe);
 	for (i = 0; i < NV_RS_DP_TEST_WORDS; i += 8U)
 		pr_info("nvidia_rs_modeset: dp_link_test [%02u] %08x %08x %08x %08x %08x %08x %08x %08x\n",
 			i, rep[i], rep[i + 1], rep[i + 2], rep[i + 3], rep[i + 4], rep[i + 5],
