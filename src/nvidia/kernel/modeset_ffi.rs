@@ -1681,6 +1681,23 @@ pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u3
     }
 }
 
+/// Pascal GOP takeover: `head` was detached at teardown without a console restore; it stops
+/// being a GOP head and, with it, the GOP DP output read from it (`pascal_gop_retire_head`).
+/// Returns the GOP heads left (0 without a takeover on `gpu_id`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_evo_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::evo_display::pascal_gop_retire_head(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        0
+    }
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
 #[unsafe(no_mangle)]
 #[inline(never)]

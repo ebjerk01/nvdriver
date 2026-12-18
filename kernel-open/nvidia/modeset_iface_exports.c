@@ -86,6 +86,7 @@ extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
 extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern u32 nv_rs_modeset_evo_gop_handback(u32 gpu_id, u32 enable);
+extern u32 nv_rs_modeset_evo_gop_retire_head(u32 gpu_id, u32 head);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
                                      const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
                                      const void *mode, void *out_plan);
@@ -859,6 +860,7 @@ EXPORT_SYMBOL(nv_rs_modeset_evo_rg_dpca);
 EXPORT_SYMBOL(nv_rs_modeset_evo_gop_heads);
 EXPORT_SYMBOL(nv_rs_modeset_evo_gop_dpys);
 EXPORT_SYMBOL(nv_rs_modeset_evo_gop_handback);
+EXPORT_SYMBOL(nv_rs_modeset_evo_gop_retire_head);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
