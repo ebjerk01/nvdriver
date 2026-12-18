@@ -434,6 +434,9 @@ pub enum TrainError {
     ModeTooLarge,
     /// Every configuration the mode fits failed.
     Exhausted,
+    /// The fixed configuration asked of [`train_link_fixed`] is beyond what source and sink
+    /// share.
+    Unsupported,
 }
 
 impl From<NvStatus> for TrainError {
@@ -476,9 +479,13 @@ const fn config(rate: LinkRate, lanes: u8, src: &SourceCaps, sink: &SinkCaps) ->
     }
 }
 
-/// The mode (`pclk_khz` at `bpp` bits per pixel) fits `cfg`.
+/// The mode (`pclk_khz` at `bpp` bits per pixel) fits `cfg`. A product that does not fit in
+/// 64 bits does not fit any link.
 pub const fn mode_fits(cfg: &LinkConfig, pclk_khz: u32, bpp: u32) -> bool {
-    (pclk_khz as u64) * 1000 * (bpp as u64) < cfg.bandwidth_bps()
+    match ((pclk_khz as u64) * 1000).checked_mul(bpp as u64) {
+        Some(bps) => bps < cfg.bandwidth_bps(),
+        None => false,
+    }
 }
 
 /// The first configuration to train: the best rate and lane count source and sink share,
@@ -733,13 +740,19 @@ fn channel_eq<H: DpcdAux + DpSorLink>(
 
 /// Turns the training pattern off on both ends, sink first as stock (`_nv026557rm`):
 /// `TRAINING_PATTERN_SET` = 0 (pattern off, descrambler on), then normal video from the
-/// source. The source is switched back even when the DPCD write fails; the first error is
-/// returned.
+/// source. The DPCD write gets up to [`DPCD_WRITE_TRIES`] tries, as the TPS1 burst does; the
+/// source is switched back even when every try fails; the first error is returned.
 fn pattern_off<H: DpcdAux + DpSorLink>(hw: &mut H) -> Result<(), NvStatus> {
-    let sink = hw.dpcd_write(
-        dpcd::TRAINING_PATTERN_SET,
-        &[TrainingPattern::Disabled.dpcd_value()],
-    );
+    let mut tries = 1u32;
+    let sink = loop {
+        match hw.dpcd_write(
+            dpcd::TRAINING_PATTERN_SET,
+            &[TrainingPattern::Disabled.dpcd_value()],
+        ) {
+            Err(_) if tries < DPCD_WRITE_TRIES => tries += 1,
+            r => break r,
+        }
+    };
     let source = hw.set_training_pattern(TrainingPattern::Disabled);
     sink.and(source)
 }
@@ -786,11 +799,52 @@ pub fn train_link<H: DpcdAux + DpSorLink>(
 ) -> Result<Trained, TrainError> {
     let sink = read_sink_caps(hw)?;
     hw.dpcd_write(dpcd::SET_POWER, &[dpcd::SET_POWER_D0])?;
-    let mut cfg = initial_config(src, &sink, pclk_khz, bpp).ok_or(TrainError::ModeTooLarge)?;
+    let cfg = initial_config(src, &sink, pclk_khz, bpp).ok_or(TrainError::ModeTooLarge)?;
+    train_from(hw, src, &sink, cfg, pclk_khz, bpp, true)
+}
+
+/// Trains exactly `want`, with no fallback to another rate or lane count: for a caller that
+/// cannot reconfigure the head and transport with the link, such as a retrain of a running
+/// link in place. `Unsupported` before any write when source and sink do not share `want`,
+/// `ModeTooLarge` when the mode does not fit it, `Exhausted` when the one attempt fails.
+pub fn train_link_fixed<H: DpcdAux + DpSorLink>(
+    hw: &mut H,
+    src: &SourceCaps,
+    want: &LinkConfig,
+    pclk_khz: u32,
+    bpp: u32,
+) -> Result<Trained, TrainError> {
+    let sink = read_sink_caps(hw)?;
+    let shared = lanes_mask(want.lanes).is_some()
+        && want.lanes <= src.max_lanes
+        && want.lanes <= sink.max_lanes()
+        && (want.rate as u8) <= (common_rate(src, &sink) as u8)
+        && (!want.enhanced_framing || (src.enhanced_framing && sink.base.enhanced_framing))
+        && (!want.downspread || (src.downspread && sink.max_downspread));
+    if !shared {
+        return Err(TrainError::Unsupported);
+    }
+    if !mode_fits(want, pclk_khz, bpp) {
+        return Err(TrainError::ModeTooLarge);
+    }
+    hw.dpcd_write(dpcd::SET_POWER, &[dpcd::SET_POWER_D0])?;
+    train_from(hw, src, &sink, *want, pclk_khz, bpp, false)
+}
+
+/// Trains `cfg`, then each fallback the mode fits when `fallback`.
+fn train_from<H: DpcdAux + DpSorLink>(
+    hw: &mut H,
+    src: &SourceCaps,
+    sink: &SinkCaps,
+    mut cfg: LinkConfig,
+    pclk_khz: u32,
+    bpp: u32,
+    fallback: bool,
+) -> Result<Trained, TrainError> {
     let mut attempts = 0u8;
     loop {
         attempts = attempts.saturating_add(1);
-        let result = try_config(hw, &cfg, &sink, src);
+        let result = try_config(hw, &cfg, sink, src);
         let off = pattern_off(hw);
         let result = result?;
         off?;
@@ -801,7 +855,12 @@ pub fn train_link<H: DpcdAux + DpSorLink>(
                 attempts,
             });
         }
-        match next_fallback(&cfg, src, &sink, pclk_khz, bpp) {
+        let next = if fallback {
+            next_fallback(&cfg, src, sink, pclk_khz, bpp)
+        } else {
+            None
+        };
+        match next {
             Some(next) => cfg = next,
             None => {
                 hw.link_off()?;

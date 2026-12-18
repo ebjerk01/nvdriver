@@ -78,6 +78,8 @@ struct SimSink {
     fail_read: Option<u32>,
     /// Sink fails this many AUX writes to `TRAINING_PATTERN_SET`.
     fail_pattern_writes: u32,
+    /// Sink fails this many AUX writes that turn the pattern off (`TRAINING_PATTERN_SET` = 0).
+    fail_pattern_off_writes: u32,
     // Source side as programmed; in effect at once.
     sor_cfg: Option<LinkConfig>,
     sor_pattern: TrainingPattern,
@@ -99,6 +101,7 @@ impl SimSink {
             eq_pre_emphasis: 0,
             fail_read: None,
             fail_pattern_writes: 0,
+            fail_pattern_off_writes: 0,
             sor_cfg: None,
             sor_pattern: TrainingPattern::Disabled,
             sor_drive: [LaneDrive::default(); 4],
@@ -242,6 +245,10 @@ impl DpcdAux for SimSink {
         assert!(!data.is_empty() && data.len() <= 16);
         if addr == dpcd::TRAINING_PATTERN_SET && self.fail_pattern_writes > 0 {
             self.fail_pattern_writes -= 1;
+            return Err(crate::rmapi::status::TIMEOUT);
+        }
+        if addr == dpcd::TRAINING_PATTERN_SET && data[0] == 0 && self.fail_pattern_off_writes > 0 {
+            self.fail_pattern_off_writes -= 1;
             return Err(crate::rmapi::status::TIMEOUT);
         }
         for (i, b) in data.iter().enumerate() {
@@ -686,6 +693,108 @@ fn a_hardware_error_still_turns_the_pattern_off_on_both_ends() {
     assert_eq!(sink.writes_to(dpcd::TRAINING_PATTERN_SET), vec![0x00]);
     assert_eq!(sink.sor_pattern, TrainingPattern::Disabled);
     assert_eq!(sink.count(Ev::LinkOff), 0);
+}
+
+#[test]
+fn a_transient_pattern_off_failure_is_retried() {
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    sink.fail_pattern_off_writes = DPCD_WRITE_TRIES - 1;
+    let (pclk, bpp) = rgb888(&uhd60());
+    train_link(&mut sink, &SRC, pclk, bpp).unwrap();
+    assert_eq!(sink.sink_pattern(), 0, "the sink left the pattern");
+    assert_eq!(sink.sor_pattern, TrainingPattern::Disabled);
+}
+
+#[test]
+fn a_pattern_off_that_never_lands_still_switches_the_source_back() {
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    sink.fail_pattern_off_writes = DPCD_WRITE_TRIES;
+    let (pclk, bpp) = rgb888(&uhd60());
+    assert_eq!(
+        train_link(&mut sink, &SRC, pclk, bpp),
+        Err(TrainError::Hw(crate::rmapi::status::TIMEOUT))
+    );
+    assert_eq!(sink.sor_pattern, TrainingPattern::Disabled);
+}
+
+#[test]
+fn fixed_training_does_not_fall_back() {
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    sink.cr_max_rate = LinkRate::Hbr;
+    let (pclk, bpp) = rgb888(&fhd60());
+    let want = LinkConfig {
+        rate: LinkRate::Hbr2,
+        lanes: 4,
+        enhanced_framing: true,
+        downspread: false,
+    };
+    assert_eq!(
+        train_link_fixed(&mut sink, &SRC, &want, pclk, bpp),
+        Err(TrainError::Exhausted)
+    );
+    assert_eq!(sink.link_configs(), vec![(LinkRate::Hbr2, 4)]);
+    assert_eq!(sink.writes_to(dpcd::LINK_BW_SET), vec![0x14]);
+    assert_eq!(sink.sink_pattern(), 0);
+    assert_eq!(sink.count(Ev::LinkOff), 1);
+}
+
+#[test]
+fn fixed_training_trains_the_configuration_asked_for() {
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    let (pclk, bpp) = rgb888(&fhd60());
+    let want = LinkConfig {
+        rate: LinkRate::Hbr,
+        lanes: 2,
+        enhanced_framing: true,
+        downspread: false,
+    };
+    let t = train_link_fixed(&mut sink, &SRC, &want, pclk, bpp).unwrap();
+    assert_eq!((t.config, t.attempts), (want, 1));
+    assert_eq!(sink.link_configs(), vec![(LinkRate::Hbr, 2)]);
+}
+
+#[test]
+fn fixed_training_refuses_what_the_ends_do_not_share() {
+    let (pclk, bpp) = rgb888(&fhd60());
+    for (rate, lanes) in [(LinkRate::Hbr3, 4), (LinkRate::Hbr2, 3), (LinkRate::Rbr, 8)] {
+        let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+        let want = LinkConfig {
+            rate,
+            lanes,
+            enhanced_framing: true,
+            downspread: false,
+        };
+        assert_eq!(
+            train_link_fixed(&mut sink, &SRC, &want, pclk, bpp),
+            Err(TrainError::Unsupported)
+        );
+        assert!(sink.log.is_empty(), "{:?}", sink.log);
+    }
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    let (pclk, bpp) = rgb888(&uhd60());
+    let want = LinkConfig {
+        rate: LinkRate::Rbr,
+        lanes: 1,
+        enhanced_framing: true,
+        downspread: false,
+    };
+    assert_eq!(
+        train_link_fixed(&mut sink, &SRC, &want, pclk, bpp),
+        Err(TrainError::ModeTooLarge)
+    );
+    assert!(sink.log.is_empty());
+}
+
+#[test]
+fn mode_fits_refuses_a_product_that_overflows() {
+    let cfg = LinkConfig {
+        rate: LinkRate::Hbr3,
+        lanes: 4,
+        enhanced_framing: true,
+        downspread: false,
+    };
+    assert!(!mode_fits(&cfg, u32::MAX, u32::MAX));
+    assert!(mode_fits(&cfg, 148_500, 24));
 }
 
 #[test]
