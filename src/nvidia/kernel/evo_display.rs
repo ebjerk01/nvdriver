@@ -3710,8 +3710,10 @@ pub(crate) unsafe fn pascal_dp_link_test(
                     let mut after = [0u8; 8];
                     let _ = hw.dpcd_read(0x200, &mut after);
                     let mut tps = [0xffu8; 1];
-                    let sink_off = hw.dpcd_read(dpcd::TRAINING_PATTERN_SET, &mut tps).is_ok()
-                        && tps[0] & 0xf == 0;
+                    // Cleared means the whole byte reads 0 (pattern off, scrambling back on),
+                    // not only the pattern selector.
+                    let sink_off =
+                        hw.dpcd_read(dpcd::TRAINING_PATTERN_SET, &mut tps).is_ok() && tps[0] == 0;
                     let entries = hw.entries;
                     out[62] = entries as u32;
                     pack_bytes(&after, &mut out[44..46]);
