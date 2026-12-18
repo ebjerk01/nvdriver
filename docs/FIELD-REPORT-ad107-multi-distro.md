@@ -37,6 +37,8 @@ python3 ../nvdriver-bench/tools/driver_bench.py run --quick --pci-bdf 0000:01:00
 python3 ../nvdriver-bench/tools/driver_bench.py run --only llm --llm --pci-bdf 0000:01:00.0 --expect-module nvidia_rs --out driver-bench-llm.json
 ```
 
+The reload passes no `driver_version`, so the module picks the GSP-RM release itself. It picks `580.196.07` only when no `580.178.04` GSP-RM image is installed; with both installed it boots `580.178.04`. On a host that has both, add `driver_version=580.196.07` to the `dev_reload.sh` line to match this report.
+
 ### Matrix `[O]`
 Exit code, with the seconds in parentheses.
 
