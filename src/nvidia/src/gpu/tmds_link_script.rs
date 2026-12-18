@@ -16,7 +16,8 @@
 //! band values at pixel clocks from 25.175 to 241.5 MHz, on both sides of 65 and 165 MHz.
 //!
 //! Script opcodes walked here (lengths from the table data; the walk stops a script at
-//! any other opcode and keeps what it recorded so far):
+//! any other opcode and keeps what it recorded so far, while an instruction that runs past
+//! the image end fails the whole read):
 //! `0x5b u16` call, `0x58 addr u8 n n*u32` register sequence, `0x7a addr u32` write,
 //! `0x6e addr mask val` read-modify-write (`(old & mask) | val`), `0x74 u16` delay,
 //! `0x71` end. Address bits 31:24 `0x40` are SOR-relative (`+ sor * 0x800`); `0x60` also
@@ -109,6 +110,8 @@ struct Walk<R: FnMut(u32) -> u8> {
     sublink: u32,
     regs: [Tracked; 6],
     ops: u32,
+    /// An instruction ran past the image end.
+    truncated: bool,
 }
 
 impl<R: FnMut(u32) -> u8> Walk<R> {
@@ -145,13 +148,26 @@ impl<R: FnMut(u32) -> u8> Walk<R> {
         }
     }
 
+    /// `true` when the `len` bytes at `p` lie in the image; otherwise marks the walk
+    /// truncated. `p` is below [`IMAGE_BYTES`] and `len` at most `6 + 4 * 255`, so the sum
+    /// cannot overflow.
+    fn fits(&mut self, p: u32, len: u32) -> bool {
+        let ok = p + len <= IMAGE_BYTES;
+        self.truncated |= !ok;
+        ok
+    }
+
     /// Walks the script at `p`; stops at `0x71`, an opcode it does not know, the image end,
-    /// or the operation budget.
+    /// or the operation budget. An instruction whose operands do not fit in the image stops
+    /// the walk as truncated.
     fn script(&mut self, mut p: u32, depth: u32) {
-        while p + 13 <= IMAGE_BYTES && self.ops < MAX_OPS {
+        while p < IMAGE_BYTES && self.ops < MAX_OPS && !self.truncated {
             self.ops += 1;
             match (self.rd)(p) {
                 0x5b => {
+                    if !self.fits(p, 3) {
+                        return;
+                    }
                     let target = self.u16(p + 1);
                     if depth < MAX_CALL_DEPTH {
                         self.script(target, depth + 1);
@@ -159,25 +175,45 @@ impl<R: FnMut(u32) -> u8> Walk<R> {
                     p += 3;
                 }
                 0x58 => {
+                    if !self.fits(p, 6) {
+                        return;
+                    }
                     let addr = self.u32(p + 1);
                     let n = u32::from((self.rd)(p + 5));
+                    if !self.fits(p, 6 + 4 * n) {
+                        return;
+                    }
                     for k in 0..n {
                         let v = self.u32(p + 6 + 4 * k);
-                        self.record(addr + 4 * k, 0, v);
+                        // An address past `u32::MAX` is no SOR register.
+                        if let Some(a) = addr.checked_add(4 * k) {
+                            self.record(a, 0, v);
+                        }
                     }
                     p += 6 + 4 * n;
                 }
                 0x7a => {
+                    if !self.fits(p, 9) {
+                        return;
+                    }
                     let (addr, v) = (self.u32(p + 1), self.u32(p + 5));
                     self.record(addr, 0, v);
                     p += 9;
                 }
                 0x6e => {
+                    if !self.fits(p, 13) {
+                        return;
+                    }
                     let (addr, mask, v) = (self.u32(p + 1), self.u32(p + 5), self.u32(p + 9));
                     self.record(addr, mask, v);
                     p += 13;
                 }
-                0x74 => p += 3,
+                0x74 => {
+                    if !self.fits(p, 3) {
+                        return;
+                    }
+                    p += 3;
+                }
                 _ => return,
             }
         }
@@ -235,7 +271,8 @@ pub fn read_prom_tmds_link_drive(
         let p = bit_off + hdr_sz + i * tok_sz;
         if prom_u8(&mut rd32, p) == TOKEN_DISPLAY && prom_u8(&mut rd32, p + 1) == 1 {
             let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-            if dptr + 2 <= IMAGE_BYTES {
+            // A 32-bit pointer from the PROM: compared without an addition that could wrap.
+            if dptr <= IMAGE_BYTES - 2 {
                 table = Some(dptr);
             }
             break;
@@ -276,8 +313,12 @@ pub fn read_prom_tmds_link_drive(
             Tracked::new(0x00c),
         ],
         ops: 0,
+        truncated: false,
     };
     walk.script(script, 0);
+    if walk.truncated {
+        return None;
+    }
     let r = &walk.regs;
     if r[BAND].known & 0xff00_0000 != 0xff00_0000 {
         return None;

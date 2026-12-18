@@ -280,6 +280,66 @@ fn self_calling_script_stops_at_the_depth_limit() {
 }
 
 #[test]
+fn a_register_sequence_cut_off_by_the_image_end_yields_none() {
+    let mut img = image();
+    // Band, PLL and link control from the sub-script, pre-emphasis from a plain write, then a
+    // three-value sequence at 0xfff0 whose last value (0x61c120) runs past the image end.
+    img.put(0xffe4, &call(SUB_BAND_HIGH));
+    img.put(0xffe7, &wr(0x6061_c120, 0x0003_0303));
+    let cut = seq(0x6061_c118, &[0x1a1a_1a1a, 0x1a, 0x0505_0505]);
+    img.put(0xfff0, &cut[..0x10]);
+    img.u16(ON_LIST as usize + 2, 0xffe4);
+    assert_eq!(read(&img, 0x82, 340_010), None);
+}
+
+#[test]
+fn a_short_instruction_ending_at_the_image_end_is_read() {
+    let mut img = image();
+    // The last write ends exactly at the image end, inside the last 13 bytes.
+    img.put(0xffe6, &call(SUB_BAND_HIGH));
+    img.put(0xffe9, &seq(0x6061_c118, &[0x1a1a_1a1a, 0x1a]));
+    img.put(0xfff7, &wr(0x6061_c120, 0x0003_0303));
+    img.u16(ON_LIST as usize + 2, 0xffe6);
+    assert_eq!(
+        read(&img, 0x82, 340_010),
+        Some(TmdsLinkDrive {
+            drive: 0x1a1a_1a1a,
+            drive_lane4: Some(0x1a),
+            preemphasis: 0x0003_0303,
+            pad_band: 0x22,
+            link_ctl: 0x0022_2222,
+            link_pll: Some(0x0c0d_0e00),
+        })
+    );
+}
+
+#[test]
+fn prom_values_near_u32_max_do_not_overflow() {
+    // A sequence whose addresses would wrap past u32::MAX records nothing and does not panic.
+    let mut img = image();
+    img.put(
+        S_MID as usize,
+        &script(&[
+            seq(0xffff_fffc, &[1, 2]),
+            call(SUB_COMMON),
+            seq(0x6061_c118, &[0x2b2b_2b2b, 0x2b]),
+            wr(0x6061_c120, 0x0404_0404),
+            call(SUB_BAND),
+        ]),
+    );
+    assert_eq!(read(&img, 0x82, 241_500), Some(MID));
+    // An eight-byte BIT token whose 32-bit table pointer is 0xffffffff.
+    let mut img = image();
+    img.put(
+        0x100,
+        &[0xff, 0xb8, b'B', b'I', b'T', 0, 0x00, 0x01, 12, 8, 2, 0],
+    );
+    img.put(0x10c, &[0x42, 1, 4, 0, 0x00, 0x03, 0, 0]);
+    img.put(0x114, &[0x55, 1, 4, 0, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(read(&img, 0x82, 241_500), None);
+}
+
+#[test]
 fn sequential_byte_reads_share_one_word_read() {
     let img = image();
     let mut reads = 0u32;
