@@ -3282,4 +3282,46 @@ mod tests {
         assert!(!pascal_gop_held_elsewhere(true, a, 1, a, 1));
         assert!(!pascal_gop_held_elsewhere(true, a, 1, b, 1));
     }
+
+    fn gop_record(owner: u32, heads: u32) {
+        pascal_gop_clear();
+        PASCAL_GOP_TAKEOVER.store(true, Ordering::Relaxed);
+        PASCAL_GOP_OWNER.store(owner, Ordering::Relaxed);
+        PASCAL_GOP_HEADS.store(heads, Ordering::Relaxed);
+        PASCAL_GOP_SORS.store(0x4, Ordering::Relaxed);
+        PASCAL_GOP_PAD.store(3, Ordering::Relaxed);
+        PASCAL_GOP_DPYS.store(0x8, Ordering::Relaxed);
+        PASCAL_GOP_FB_END.store(0x200_0000, Ordering::Relaxed);
+        PASCAL_GOP_HANDBACK.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn gop_head_retired_after_detach() {
+        // Another GPU's head: nothing changes.
+        gop_record(7, 0x1);
+        assert_eq!(pascal_gop_retire_head(8, 0), 0);
+        assert_eq!(pascal_gop_heads(7), 0x1);
+        assert_eq!(pascal_gop_dpys(7), 0x8);
+
+        // A second GOP head goes; the DP output stays with the lowest one.
+        gop_record(7, 0x3);
+        assert_eq!(pascal_gop_retire_head(7, 1), 0x1);
+        assert_eq!(pascal_gop_dpys(7), 0x8);
+        assert!(PASCAL_GOP_HANDBACK.load(Ordering::Relaxed));
+
+        // The DP output's head goes: no fixed-mode output is offered any more.
+        gop_record(7, 0x3);
+        assert_eq!(pascal_gop_retire_head(7, 0), 0x2);
+        assert_eq!(pascal_gop_dpys(7), 0);
+
+        // The last GOP head goes: routes and hand-back go; the VRAM reserve stays.
+        gop_record(7, 0x1);
+        assert_eq!(pascal_gop_retire_head(7, 0), 0);
+        assert_eq!(pascal_gop_heads(7), 0);
+        assert_eq!(PASCAL_GOP_SORS.load(Ordering::Relaxed), 0);
+        assert_eq!(PASCAL_GOP_PAD.load(Ordering::Relaxed), 0);
+        assert!(!PASCAL_GOP_HANDBACK.load(Ordering::Relaxed));
+        assert_eq!(pascal_gop_fb_reserve(7), 0x200_0000);
+        pascal_gop_clear();
+    }
 }
