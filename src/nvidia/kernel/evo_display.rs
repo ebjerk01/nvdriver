@@ -3646,17 +3646,29 @@ pub(crate) unsafe fn pascal_dp_link_test(
                     }
                     // Back to normal video whatever happened: the sink first, as stock.
                     let off = link.dpcd_write(0x102, &[0]);
-                    let restored = wr32_checked(pci, pat, out[24]).is_ok();
-                    out[50] = u32::from(restored) | (u32::from(off.is_ok()) << 1);
+                    let restore = wr32_checked(pci, pat, out[24]);
+                    out[50] = u32::from(restore.is_ok()) | (u32::from(off.is_ok()) << 1);
                     delay_us(1000);
                     let mut back = [0u8; 8];
                     let r = link.dpcd_read(0x202, &mut back);
                     pack_bytes(&back, &mut out[56..58]);
                     out[58] = rd32(pci, pat);
-                    if off.is_err() || !restored || r.is_err() {
-                        -5
-                    } else {
-                        rc
+                    // The first cleanup error goes to words 40/41 unless an earlier step
+                    // already put one there; word 50 still tells which cleanup step landed.
+                    let cleanup = off
+                        .err()
+                        .map(|e| e.0)
+                        .or(restore.err())
+                        .or(r.err().map(|e| e.0));
+                    match cleanup {
+                        Some(st) => {
+                            if out[40] == 0 {
+                                out[40] = 1;
+                                out[41] = st;
+                            }
+                            -5
+                        }
+                        None => rc,
                     }
                 } else if mode != 1 {
                     0
