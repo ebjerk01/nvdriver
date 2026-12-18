@@ -41,7 +41,7 @@
 
 use crate::gpu::bar0_poll::poll_until_checked;
 use crate::gpu::dp_link_train::{
-    DpSorLink, DpcdAux, LaneDrive, LinkConfig, LinkRate, SourceCaps, TrainingPattern,
+    lanes_mask, DpSorLink, DpcdAux, LaneDrive, LinkConfig, LinkRate, SourceCaps, TrainingPattern,
 };
 use crate::gpu::gp10x_aux::{self, wire, AuxError, AUX_MAX_BYTES, REPLY_ACK};
 use crate::gpu::gp10x_dp_drive::DpDriveLuts;
@@ -334,6 +334,10 @@ impl<R: RegisterIo, D: FnMut(u32)> DpSorLink for Gp10xDpLink<'_, R, D> {
     /// power and PLL stay as they are (bring-up phase 5 enables the link). `NOT_SUPPORTED`
     /// before any write for a lane count other than 1, 2, 4.
     fn set_link_config(&mut self, cfg: &LinkConfig) -> Result<(), NvStatus> {
+        // A request refused before any write leaves the configured lanes as they are.
+        check_indices(self.sor, self.sublink)?;
+        lanes_mask(cfg.lanes).ok_or(NOT_SUPPORTED)?;
+        // From here a partial write leaves the lane mask unknown.
         self.lane_mask = 0;
         let mask = set_lane_count(self.regs, self.sor, self.sublink, cfg.lanes)?;
         set_link_bw(self.regs, self.sor, cfg.rate)?;

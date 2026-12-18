@@ -75,6 +75,21 @@ const PWR_TRIGGER: u32 = 0x8000_0000;
 const PWR_ON: u32 = 1 << 0;
 const PWR_CLEAR: u32 = 1 << 16;
 
+/// A read-modify-write that refuses a bus-loss or PRI-error read-back (`RESOURCE_LOST`) instead
+/// of composing a write from it.
+fn rmw_unfaulted<R: RegisterIo + ?Sized>(
+    regs: &mut R,
+    reg: u32,
+    clear: u32,
+    set: u32,
+) -> Result<(), NvStatus> {
+    let cur = regs.read32(reg)?;
+    if is_pri_fault_word(cur) {
+        return Err(RESOURCE_LOST);
+    }
+    regs.write32(reg, (cur & !clear) | set)
+}
+
 /// Phase 1: powers `sor` up and waits for the trigger bit of `0x61c004` to clear. A bus-loss
 /// or PRI-error read-back ends the wait with `RESOURCE_LOST`, a trigger that stays set with
 /// `TIMEOUT`.
@@ -87,8 +102,8 @@ where
     let s = soff(sor);
     regs.write32(SOR_SEQ_INST + s, PWR_SEQ_INST0)?;
     regs.write32(SOR_SEQ_INST + s + 8 * 4, PWR_SEQ_INST8)?;
-    rmw(regs, SOR_PAD_CTL + s, !PAD_CTL_KEEP, PAD_CTL_POWER_UP)?;
-    rmw(
+    rmw_unfaulted(regs, SOR_PAD_CTL + s, !PAD_CTL_KEEP, PAD_CTL_POWER_UP)?;
+    rmw_unfaulted(
         regs,
         REG_PDISP_SOR0_PWR + s,
         PWR_CLEAR,
@@ -382,6 +397,12 @@ pub const LINKCTL_ENABLE: u32 = 1 << 0;
 const LINKCTL_BIT1: u32 = 1 << 1;
 const LINKCTL_LANES_SHIFT: u32 = 16;
 const LINKCTL_LANES_MASK: u32 = 0x00ff_0000;
+
+/// The lane enable mask of the running link from a LINKCTL readback (bits 23:16), to compare
+/// with [`lanes_mask`].
+pub const fn running_lane_mask(linkctl: u32) -> u8 {
+    ((linkctl & LINKCTL_LANES_MASK) >> LINKCTL_LANES_SHIFT) as u8
+}
 /// Second copy of the lane mask in bits 3:0 `[R]`; writers `_nv057172rm` and kin `[S]`. Bits
 /// 11:8 hold a drive value (`gp10x_sor_dp_link`, `_nv057174rm`). The
 /// register is per sublink like the other `0x61c1xx` lane registers (`+ sublink_off`; `[G]`

@@ -384,3 +384,22 @@ fn a_short_aux_reply_is_an_error() {
     }
     pad.restore(&mut s, false);
 }
+
+#[test]
+fn a_refused_lane_count_keeps_the_configured_lanes() {
+    let t = luts();
+    let mut d = Vec::new();
+    let mut m = MockBar0::new();
+    let pat = PATTERN + SOFF;
+    m.set(REG_PDISP_CLK_REM_SOR0 + SOFF, 0x0050_0000);
+    let mut l = link!(&mut m, &t, d);
+    l.set_link_config(&cfg(LinkRate::Hbr2, 4)).unwrap();
+    l.set_training_pattern(TrainingPattern::Tps1).unwrap();
+    assert_eq!(
+        l.set_link_config(&cfg(LinkRate::Hbr2, 3)),
+        Err(NOT_SUPPORTED)
+    );
+    // Still four lanes configured: the pattern can be turned off.
+    l.set_training_pattern(TrainingPattern::Disabled).unwrap();
+    assert_eq!(m.writes_to(pat).len(), 2);
+}

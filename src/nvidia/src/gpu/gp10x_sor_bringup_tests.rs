@@ -37,7 +37,7 @@ fn addresses_codes_and_masks() {
 fn power_up_runs_the_stock_sequence_and_waits_for_the_trigger() {
     let mut m = MockBar0::new();
     let pwr = REG_PDISP_SOR0_PWR + SOFF;
-    m.set(SOR_PAD_CTL + SOFF, 0xffff_ffff);
+    m.set(SOR_PAD_CTL + SOFF, 0xfffe_ffff);
     // Left off by the GOP, then the trigger reads set twice.
     m.push_reads(pwr, &[0x1001_0000, 0x9000_0001, 0x9000_0001, 0x0000_0001]);
     let mut d = Vec::new();
@@ -47,7 +47,7 @@ fn power_up_runs_the_stock_sequence_and_waits_for_the_trigger() {
         vec![
             (0x0061_c040 + SOFF, 0x0000_8000),
             (0x0061_c060 + SOFF, 0x0002_8000),
-            (SOR_PAD_CTL + SOFF, 0xbfff_880f),
+            (SOR_PAD_CTL + SOFF, 0xbffe_880f),
             (pwr, 0x9000_0001),
         ]
     );
@@ -63,6 +63,17 @@ fn power_up_stops_on_a_lost_bus_or_a_stuck_trigger() {
         sor_power_up(&mut m, SOR, G_POWER_POLL, |_| {}),
         Err(RESOURCE_LOST)
     );
+    // A faulted read-back before a read-modify-write: refused before that write.
+    for (reg, writes) in [(SOR_PAD_CTL + SOFF, 2usize), (pwr, 3)] {
+        let mut m = MockBar0::new();
+        m.set(reg, 0xbad0_0100);
+        assert_eq!(
+            sor_power_up(&mut m, SOR, G_POWER_POLL, |_| {}),
+            Err(RESOURCE_LOST)
+        );
+        assert_eq!(m.writes.len(), writes, "{reg:#x}");
+        assert!(m.writes_to(reg).is_empty());
+    }
     let mut m = MockBar0::new();
     let mut d = Vec::new();
     let poll = Poll {
