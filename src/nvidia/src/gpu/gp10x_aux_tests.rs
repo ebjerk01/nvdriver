@@ -35,6 +35,8 @@ pub(crate) struct AuxSink {
     pub(crate) fail_release: bool,
     /// Fails the next AUXCTL write after a started transaction answered (the closing strobe).
     pub(crate) fail_closing_strobe: bool,
+    /// AUXSTAT reads to fail before they answer again (a transient I/O error).
+    pub(crate) fail_stat_reads: u32,
     pub(crate) ctl_log: Vec<u32>,
     pub(crate) writes: Vec<(u32, u32)>,
 }
@@ -72,6 +74,7 @@ impl AuxSink {
             count_override: None,
             fail_release: false,
             fail_closing_strobe: false,
+            fail_stat_reads: 0,
             ctl_log: Vec::new(),
             writes: Vec::new(),
         }
@@ -148,6 +151,10 @@ impl AuxSink {
 impl RegisterIo for AuxSink {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let p = Self::port_reg;
+        if offset == p(0x28) && self.fail_stat_reads > 0 {
+            self.fail_stat_reads -= 1;
+            return Err(NvStatus(0xffff));
+        }
         Ok(if offset == p(0x24) {
             self.ctl
         } else if offset == p(0x28) {
@@ -481,6 +488,25 @@ fn edid_offset_write_rejected_before_it_started_sends_no_stop() {
     let r = read_edid_block(&mut s, PORT, 0, &mut out, &mut delay);
     assert_eq!(r, Err(AuxError::NotReady));
     assert!(s.ctl_log.is_empty(), "{:x?}", s.ctl_log);
+}
+
+#[test]
+fn edid_offset_write_with_a_pre_start_io_error_sends_no_stop() {
+    let mut s = AuxSink::new();
+    let mut delay = |_us: u32| {};
+    let pad = AuxPad::power_up(&mut s, PAD).unwrap();
+    // The gate's AUXSTAT read fails once; a STOP sent afterwards would go through.
+    s.fail_stat_reads = 1;
+    let mut out = [0u8; 128];
+    let r = read_edid_block(&mut s, PORT, 0, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::Io));
+    assert!(
+        s.ctl_log.is_empty(),
+        "nothing started, no STOP: {:x?}",
+        s.ctl_log
+    );
+    assert_eq!(s.fail_stat_reads, 0);
+    pad.restore(&mut s, false);
 }
 
 #[test]

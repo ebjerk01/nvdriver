@@ -292,6 +292,8 @@ struct Request<'a> {
 
 /// Starts the composed request and decodes AUXSTAT, retrying DEFER replies. On ACK of a
 /// read the DATA_RD dwords are copied before the closing strobe (the order observed on GP106).
+/// `started` is set once the start (AUXCTL bit 16) is written, even when that write reports a
+/// failure: from then on the request may have reached the sink.
 fn run<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     port: u32,
@@ -299,10 +301,12 @@ fn run<R: RegisterIo, D: FnMut(u32)>(
     len: usize,
     rdata: Option<&mut [u8; AUX_MAX_BYTES]>,
     delay_us: &mut D,
+    started: &mut bool,
 ) -> Result<AuxDone, AuxError> {
     strobe(regs, port, ctl)?;
     let mut defers_left = DEFER_RETRIES;
     loop {
+        *started = true;
         wr(regs, reg(port, CTL), ctl | CTL_START)?;
         let mut waited = 0u32;
         while rd(regs, reg(port, CTL))? & CTL_START != 0 {
@@ -350,6 +354,7 @@ fn transact_acquired<R: RegisterIo, D: FnMut(u32)>(
     req: Request<'_>,
     rdata: Option<&mut [u8; AUX_MAX_BYTES]>,
     delay_us: &mut D,
+    started: &mut bool,
 ) -> Result<AuxDone, AuxError> {
     let port = req.port;
     wr(regs, reg(port, ADDR), req.addr)?;
@@ -369,16 +374,20 @@ fn transact_acquired<R: RegisterIo, D: FnMut(u32)>(
     }
     let cur = rd(regs, reg(port, CTL))?;
     let ctl = (cur & CTL_KEEP & !CTL_STROBE) | auxctl_request(req.nibble, req.addr_only, req.len);
-    run(regs, port, ctl, req.len, rdata, delay_us)
+    run(regs, port, ctl, req.len, rdata, delay_us, started)
 }
 
-/// One transaction with stock's gate / acquire / release framing.
+/// One transaction with stock's gate / acquire / release framing. `started` tells, also on an
+/// error, whether the request went out (see [`run`]); a failure of the gate read, the acquire
+/// or the request setup leaves it clear.
 fn transact<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     req: Request<'_>,
     rdata: Option<&mut [u8; AUX_MAX_BYTES]>,
     delay_us: &mut D,
+    started: &mut bool,
 ) -> Result<AuxDone, AuxError> {
+    *started = false;
     let port = req.port;
     if rd(regs, reg(port, STAT))? & STAT_READY == 0 {
         return Err(AuxError::NotReady);
@@ -386,7 +395,7 @@ fn transact<R: RegisterIo, D: FnMut(u32)>(
     let _ = rd(regs, GLOBAL_DC60)?;
     let _ = rd(regs, GLOBAL_DC68)?;
     let res = match acquire(regs, port, &mut *delay_us) {
-        Ok(()) => transact_acquired(regs, req, rdata, delay_us),
+        Ok(()) => transact_acquired(regs, req, rdata, delay_us, started),
         Err(e) => Err(e),
     };
     // Released after a partial acquire too; an earlier error wins, but a transfer that
@@ -394,19 +403,6 @@ fn transact<R: RegisterIo, D: FnMut(u32)>(
     let released = release(regs, port);
     let done = res?;
     released.map(|()| done)
-}
-
-/// True when the error can come after the request went out on the wire, so an I2C transaction
-/// with MOT set may be open on the sink. Errors raised before the start (argument, pad, gate,
-/// acquire) are not.
-const fn may_have_started(e: &AuxError) -> bool {
-    !matches!(
-        e,
-        AuxError::InvalidArgument
-            | AuxError::PadNotAux
-            | AuxError::NotReady
-            | AuxError::AcquireTimeout
-    )
 }
 
 /// `_nv026138rm`: a read request (`nibble` in {1, 5, 9}) of `len` bytes (`1..=16`) from
@@ -435,7 +431,7 @@ pub fn aux_read<R: RegisterIo, D: FnMut(u32)>(
         addr_only: false,
         wdata: None,
     };
-    transact(regs, req, Some(out), delay_us)
+    transact(regs, req, Some(out), delay_us, &mut false)
 }
 
 /// `_nv026138rm` address-only branch: a zero-length I2C read request (`nibble` 1 or 5,
@@ -459,7 +455,7 @@ pub fn aux_read_addr_only<R: RegisterIo, D: FnMut(u32)>(
         addr_only: true,
         wdata: None,
     };
-    transact(regs, req, None, delay_us)
+    transact(regs, req, None, delay_us, &mut false)
 }
 
 /// `_nv026154rm`: a write request (`nibble` in {0, 2, 4, 6, 8}) of `data` (`1..=16` bytes) to
@@ -473,6 +469,25 @@ pub fn aux_write<R: RegisterIo, D: FnMut(u32)>(
     addr_only: bool,
     delay_us: &mut D,
 ) -> Result<AuxDone, AuxError> {
+    aux_write_started(
+        regs, port, nibble, addr, data, addr_only, delay_us, &mut false,
+    )
+}
+
+/// [`aux_write`] that also tells, on an error too, whether the request went out (`started`):
+/// only then may an I2C transaction with MOT set be open on the sink.
+#[allow(clippy::too_many_arguments)]
+fn aux_write_started<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    nibble: u32,
+    addr: u32,
+    data: &[u8],
+    addr_only: bool,
+    delay_us: &mut D,
+    started: &mut bool,
+) -> Result<AuxDone, AuxError> {
+    *started = false;
     let len = if addr_only { 0 } else { data.len() };
     if port >= AUX_PORTS
         || nibble > 8
@@ -490,7 +505,7 @@ pub fn aux_write<R: RegisterIo, D: FnMut(u32)>(
         addr_only,
         wdata,
     };
-    transact(regs, req, None, delay_us)
+    transact(regs, req, None, delay_us, started)
 }
 
 /// Maps an `NV0073_CTRL_DP_AUXCH_CTRL` `cmd` (580.196.07 `ctrl0073dp.h`: `TYPE` bit 3 native,
@@ -541,7 +556,8 @@ pub fn read_edid_block<R: RegisterIo, D: FnMut(u32)>(
     if out.len() < BLOCK {
         return Err(AuxError::InvalidArgument);
     }
-    let mut res = match aux_write(
+    let mut started = false;
+    let mut res = match aux_write_started(
         regs,
         port,
         wire::I2C_WRITE | wire::I2C_MOT,
@@ -549,11 +565,13 @@ pub fn read_edid_block<R: RegisterIo, D: FnMut(u32)>(
         &[offset],
         false,
         &mut *delay_us,
+        &mut started,
     ) {
         Ok(w) if w.reply == REPLY_ACK => Ok(()),
         Ok(w) => Err(AuxError::HwError(w.reply << STAT_REPLY_SHIFT)),
-        // Rejected before it started: no I2C transaction to end.
-        Err(e) if !may_have_started(&e) => return Err(e),
+        // Failed before the start (argument, gate, acquire, setup, or an I/O error on the
+        // way there): no I2C transaction to end.
+        Err(e) if !started => return Err(e),
         // The write may have reached the sink (e.g. ACKed, then the closing strobe failed):
         // it still gets the STOP below.
         Err(e) => Err(e),
