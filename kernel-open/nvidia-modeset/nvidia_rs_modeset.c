@@ -2418,7 +2418,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->heads[i].vblank_irq_slot = -1;
 		INIT_LIST_HEAD(&dev->heads[i].vblank_waiters);
 		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+#if defined(NV_RS_HAVE_HRTIMER_SETUP) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 		hrtimer_setup(&dev->heads[i].evo_vblank_poll, kms_evo_vblank_poll_fn,
 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #else
