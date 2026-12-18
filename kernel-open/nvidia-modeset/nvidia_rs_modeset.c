@@ -7050,7 +7050,9 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 	ctrl = dev->disp_bar0 + 0x1000U * (1U + head);
 	pb = &dev->win_pb[head];
 	put = &dev->win_put[head];
-	if (!nvdisp_pb_make_room(ctrl, pb, put, 256U))
+	/* 33 methods of 8 bytes each (nvdisp_pb_push1), UPDATE included: 8 + 4 (0x130..0x13c)
+	 * + 1 + 12 (0x140..0x16c) + 4 + SIZE + STORAGE + PARAMS + UPDATE = 264 bytes. */
+	if (!nvdisp_pb_make_room(ctrl, pb, put, 33U * 8U))
 		return -EBUSY;
 	(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
 	nvdisp_pb_push1(pb, put, 0x0e0U, 0x40000000U);
