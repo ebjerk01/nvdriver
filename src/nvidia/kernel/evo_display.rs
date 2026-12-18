@@ -468,6 +468,19 @@ fn pascal_gop_on_gpu(gpu_id: u32) -> bool {
         && PASCAL_GOP_OWNER.load(Ordering::Relaxed) == gpu_id
 }
 
+/// The takeover record (`held`, recorded PCI token, recorded owner id) belongs to a GPU other
+/// than (`pci`, `gpu_id`). The same GPU under a new PCI token (rebind) still matches its owner
+/// id.
+fn pascal_gop_held_elsewhere(
+    held: bool,
+    rec_pci: *mut c_void,
+    rec_owner: u32,
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> bool {
+    held && rec_pci != pci && rec_owner != gpu_id
+}
+
 /// Drops the GOP takeover record (its GPU was cold-initialized or its slot retired).
 fn pascal_gop_clear() {
     PASCAL_GOP_TAKEOVER.store(false, Ordering::Relaxed);
@@ -860,14 +873,30 @@ unsafe fn pascal_pad_cycle(pci: *mut c_void) {
 /// armed Core (`STATE = CHNCTL[20:16] != 0`), the GOP's heads, SORs and scanout are recorded
 /// (`pascal_record_gop_scanout`) and the pending INTR_SV / INTR_DISPATCH bits are acknowledged
 /// write-1-to-clear (`pascal_ack_disp_intr`). Returns whether the Core was GOP-armed.
-unsafe fn pascal_gop_takeover(pci: *mut c_void) -> bool {
+///
+/// The takeover record is a single one: while it belongs to another GPU, an armed Core here is
+/// not taken over (the other GPU keeps its heads, SORs and VRAM reserve) and this GPU takes the
+/// ordinary path, as a GPU without a GOP display does (its Core is quiesced and connected cold).
+unsafe fn pascal_gop_takeover(pci: *mut c_void, gpu_id: u32) -> bool {
     unsafe {
         let core = rd32(pci, REG_PDISP_CHNCTL_CORE);
+        let elsewhere = pascal_gop_held_elsewhere(
+            PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed),
+            PASCAL_GOP_PCI.load(Ordering::Relaxed),
+            PASCAL_GOP_OWNER.load(Ordering::Relaxed),
+            pci,
+            gpu_id,
+        );
         if core == u32::MAX || (core >> 16) & 0x1f == 0 {
             // A cold init of the GPU that held the takeover ends it.
-            if PASCAL_GOP_PCI.load(Ordering::Relaxed) == pci {
+            if PASCAL_GOP_TAKEOVER.load(Ordering::Relaxed) && !elsewhere {
                 pascal_gop_clear();
             }
+            return false;
+        }
+        if elsewhere {
+            // 0x4556_000b: armed Core not taken over (another GPU holds the takeover).
+            display_note(pci, 0x4556_000b, core);
             return false;
         }
         // The owner id is recorded by the caller (`PASCAL_GOP_OWNER`), which knows it.
@@ -1253,13 +1282,13 @@ unsafe fn claim_display_from_firmware(pci: *mut c_void) {
     }
 }
 
-unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
+unsafe fn init_evo_pdisp(pci: *mut c_void, gpu_id: u32, rt: &mut EvoRuntimeState, vram_bytes: u64) {
     unsafe {
         if vram_bytes < 0x2000_0000 {
             return;
         }
         claim_display_from_firmware(pci);
-        let gop_takeover = rt.pascal && pascal_gop_takeover(pci);
+        let gop_takeover = rt.pascal && pascal_gop_takeover(pci, gpu_id);
         rt.gop_core_in_place = gop_takeover;
         // Quiesce any leftover Base, Cursor, and Core channels to DEALLOC (0); a GOP-armed Core
         // is left as it is and connected in place (see `pascal_gop_takeover`).
@@ -1700,7 +1729,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     bar1_size,
                 );
                 display_note(pci, 0x4556_0005, (slot.bar1_identity_bytes >> 20) as u32);
-                init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                init_evo_pdisp(pci, gpu_id, &mut slot.rt, vram_bytes);
                 let gop_dpys = pascal_gop_dp_outputs(pci, &slot.topo);
                 slot.topo.gop_dp_mask = gop_dpys;
                 if slot.rt.gop_core_in_place {
@@ -1722,7 +1751,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     bar1_size,
                 );
                 if slot.bar1_identity_bytes != 0 || !slot.rt.bar1_bound {
-                    init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                    init_evo_pdisp(pci, gpu_id, &mut slot.rt, vram_bytes);
                 }
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
@@ -3197,5 +3226,24 @@ pub(crate) unsafe fn try_handle_nv0073_ctrl(
         };
         slot.topo
             .handle_nv0073_ctrl(cmd, params, Some(&mut io), &mut delay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gop_takeover_record_of_another_gpu_is_kept() {
+        let a: *mut c_void = ptr::without_provenance_mut(0x1000);
+        let b: *mut c_void = ptr::without_provenance_mut(0x2000);
+        // No record: nothing to protect.
+        assert!(!pascal_gop_held_elsewhere(false, a, 1, b, 2));
+        // GPU 1 holds it: GPU 2 may not take it over, also before the owner id is recorded.
+        assert!(pascal_gop_held_elsewhere(true, a, 1, b, 2));
+        assert!(pascal_gop_held_elsewhere(true, a, u32::MAX, b, 2));
+        // The holder itself, and the holder under a new PCI token, may.
+        assert!(!pascal_gop_held_elsewhere(true, a, 1, a, 1));
+        assert!(!pascal_gop_held_elsewhere(true, a, 1, b, 1));
     }
 }
