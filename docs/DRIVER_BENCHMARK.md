@@ -85,24 +85,26 @@ python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --
 Continue only if that run was refused as `module_in_use`. Otherwise fix what it
 names, or leave the GPU bound and skip the module test. The count also covers
 other GPUs bound to the driver (listed as PCI addresses under
-`/sys/bus/pci/drivers/nvidia_rs/`) and open device files (`fuser -v
+`/sys/bus/pci/drivers/nvidia_rs/`, or `nvidia/` for a stock run) and open device files (`fuser -v
 /dev/nvidia*`; a `kernel mount` entry there is a bind-mounted node, not a user).
 Stop those processes, write down the PCI address of every GPU the driver holds,
 unbind each of them, then run again:
 
 ```sh
-ls /sys/bus/pci/drivers/nvidia_rs/ | grep -E '^[0-9a-f]{4}:' | tee unbound-gpus.txt   # your driver's name
-while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind; done < unbound-gpus.txt
+DRV=nvidia_rs   # the driver under test: nvidia_rs, or nvidia for a stock run
+ls /sys/bus/pci/drivers/$DRV/ | grep -E '^[0-9a-f]{4}:' | tee unbound-gpus.txt
+while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/$DRV/unbind; done < unbound-gpus.txt
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
 ```
 
 If this second run is refused, nothing was unloaded and every GPU you unbound
-stays unbound. Bind each recorded address back, then let the device nodes
+stays unbound. Bind each recorded address back to the same driver (`$DRV` from
+above), then let the device nodes
 follow (`nvdriver-devnodes.service` if you installed it, otherwise
 `tools/bind_dev_nodes.sh --bind`) and check them:
 
 ```sh
-while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/bind; done < unbound-gpus.txt
+while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/$DRV/bind; done < unbound-gpus.txt
 systemctl restart nvdriver-devnodes.service
 nvidia-smi
 ```
