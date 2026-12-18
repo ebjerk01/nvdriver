@@ -489,6 +489,34 @@ pub(crate) fn pascal_set_gop_handback(gpu_id: u32, enable: bool) {
     }
 }
 
+/// GOP takeover: `head` on `gpu_id` was detached (its SOR route cleared) without a console
+/// restore, so it no longer shows the GOP's output. The head leaves the GOP head mask; the GOP DP
+/// output goes with the head its fixed mode is read from (the lowest GOP head), so connector
+/// discovery stops offering a fixed mode it can no longer find. With no GOP head left, the GOP
+/// SOR / pad records and the Core hand-back go too. The VRAM reserve stays (the console surface
+/// is left alone). Returns the GOP heads still recorded (0 without a takeover on `gpu_id`).
+pub(crate) fn pascal_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
+    if !pascal_gop_on_gpu(gpu_id) {
+        return 0;
+    }
+    let heads = PASCAL_GOP_HEADS.load(Ordering::Relaxed);
+    if head >= 4 || heads & (1 << head) == 0 {
+        return heads;
+    }
+    if heads.trailing_zeros() == head {
+        PASCAL_GOP_DPYS.store(0, Ordering::Relaxed);
+    }
+    let left = heads & !(1 << head);
+    PASCAL_GOP_HEADS.store(left, Ordering::Relaxed);
+    if left == 0 {
+        PASCAL_GOP_DPYS.store(0, Ordering::Relaxed);
+        PASCAL_GOP_SORS.store(0, Ordering::Relaxed);
+        PASCAL_GOP_PAD.store(0, Ordering::Relaxed);
+        PASCAL_GOP_HANDBACK.store(false, Ordering::Relaxed);
+    }
+    left
+}
+
 /// GOP takeover hand-back: the Core channel is left connected as it is (no `TRASH_AND_ABORT`, no
 /// `DEALLOC`) when it is idle (`PUT == GET`) with no exception pending, and is reported
 /// released. Not stock: stock frees the Core on unload and a fresh Core alloc follows (static
