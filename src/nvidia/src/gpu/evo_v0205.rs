@@ -277,6 +277,15 @@ impl PreGspDisplayTopology {
         mask
     }
 
+    /// Pascal GOP takeover: the GOP DP outputs in `mask` were retired with the head they were
+    /// read from. They are no longer advertised (`supported_display_mask`) nor kept connected in
+    /// the cached `connected_mask`; their EDID cache is empty already (no AUX probe ran).
+    pub fn retire_gop_dp_outputs(&mut self, mask: u32) {
+        let retired = mask & self.gop_dp_mask;
+        self.gop_dp_mask &= !retired;
+        self.connected_mask &= !retired;
+    }
+
     /// Returns the cached EDID bytes for output `idx`, if present.
     pub fn cached_edid(&self, idx: usize) -> Option<&[u8]> {
         let slot = self.edids.get(idx)?;

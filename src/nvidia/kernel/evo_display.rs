@@ -531,6 +531,25 @@ pub(crate) fn pascal_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
     left
 }
 
+/// GOP takeover: retires `head` on `gpu_id` (`pascal_gop_retire_head`) and drops the GOP DP
+/// output that went with it from the owning slot's topology too (`gop_dp_mask` and the cached
+/// connected bit), so `NV0073` discovery stops advertising it as supported and connected. The
+/// VRAM reserve stays. Returns the GOP heads still recorded.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`.
+pub(crate) unsafe fn retire_gop_head(gpu_id: u32, head: u32) -> u32 {
+    let before = pascal_gop_dpys(gpu_id);
+    let left = pascal_gop_retire_head(gpu_id, head);
+    let retired = before & !pascal_gop_dpys(gpu_id);
+    if retired != 0 {
+        if let Some(slot) = unsafe { slot_for_gpu_mut(gpu_id) } {
+            slot.topo.retire_gop_dp_outputs(retired);
+        }
+    }
+    left
+}
+
 /// The Core of `pci` reads an allocated state (`CHNCTL_CORE[20:16] != 0`, not a dead read).
 unsafe fn core_armed(pci: *mut c_void) -> bool {
     let ctl = unsafe { rd32(pci, REG_PDISP_CHNCTL_CORE) };
@@ -2233,7 +2252,12 @@ pub(crate) unsafe fn alloc_channel(
                 slot.rt.gop_core_in_place = false;
             }
             // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
-            if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma) {
+            // A Core left connected by the GOP hand-back (`pascal_gop_core_handback`) counts as
+            // quiesced but is still armed, so a DMA channel's state is read back as well.
+            if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma)
+                && (!info.is_dma
+                    || rd32_checked(pci, info.chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) == 0))
+            {
                 slot.rt.unreserve_channel(ch_slot);
             }
             return Some(nv_rs_core::rmapi::status::TIMEOUT.0);

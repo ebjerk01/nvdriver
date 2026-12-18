@@ -68,3 +68,33 @@ fn pascal_gop_dp_output_is_advertised_and_connected_without_probe() {
     topo.family = ArchFamily::Maxwell2;
     assert_eq!(topo.supported_display_mask(), tmds_bits);
 }
+
+#[test]
+fn pascal_gop_dp_output_retired_with_its_head() {
+    let mut topo = zotac_1070_pascal_topology();
+    let tmds_bits = topo.supported_display_mask();
+    topo.gop_dp_mask = DP_DPY;
+    topo.connected_mask = DP_DPY | 0x1;
+    // Bits that are not GOP DP outputs are left alone.
+    topo.retire_gop_dp_outputs(0x1);
+    assert_eq!(topo.connected_mask, DP_DPY | 0x1);
+    assert_eq!(topo.gop_dp_mask, DP_DPY);
+    topo.retire_gop_dp_outputs(DP_DPY);
+    assert_eq!(topo.gop_dp_mask, 0);
+    assert_eq!(topo.connected_mask, 0x1);
+    assert_eq!(topo.supported_display_mask(), tmds_bits);
+    // The retired output is no longer forced connected: a probe of it alone reports nothing
+    // (it is native DP, outside the TMDS/DDC path).
+    struct NoIo;
+    impl RegisterIo for NoIo {
+        fn read32(&mut self, _addr: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Err(nv_rs_abi::NvStatus(0xffff))
+        }
+        fn write32(&mut self, _addr: u32, _v: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Err(nv_rs_abi::NvStatus(0xffff))
+        }
+    }
+    let mut delay = |_us: u32| {};
+    assert_eq!(topo.probe_connect_state(&mut NoIo, &mut delay, DP_DPY), 0);
+    assert_eq!(topo.connected_mask & DP_DPY, 0);
+}
