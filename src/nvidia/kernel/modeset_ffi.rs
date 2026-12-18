@@ -1682,14 +1682,16 @@ pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u3
 }
 
 /// Pascal GOP takeover: `head` was detached at teardown without a console restore; it stops
-/// being a GOP head and, with it, the GOP DP output read from it (`pascal_gop_retire_head`).
-/// Returns the GOP heads left (0 without a takeover on `gpu_id`).
+/// being a GOP head and, with it, the GOP DP output read from it, in the takeover record and in
+/// the slot's display topology (`retire_gop_head`). Returns the GOP heads left (0 without a
+/// takeover on `gpu_id`).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_modeset_evo_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
-        crate::evo_display::pascal_gop_retire_head(gpu_id, head)
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::retire_gop_head(gpu_id, head)
     }
     #[cfg(nv_rs_edu_guest)]
     {
