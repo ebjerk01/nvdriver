@@ -3010,7 +3010,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	 * half returned IRQ_NONE". */
 	nv_rs_irq_stats_dump();
 
-	if (dev->disp_fe) {
+	/* EVO keeps the front-end mapping through the head loop below: a GOP console restore
+	 * there waits for the Core to go idle before the next head's UPDATE
+	 * (evo987_core_wait_idle). It goes with disp_bar0. */
+	if (dev->disp_fe && !kms_is_evo(dev)) {
 		iounmap(dev->disp_fe);
 		dev->disp_fe = NULL;
 	}
@@ -3105,6 +3108,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
 				dev->disp_bar0 = NULL;
+			}
+			if (dev->disp_fe) {
+				iounmap(dev->disp_fe);
+				dev->disp_fe = NULL;
 			}
 			/* Unbind every display channel from its push buffer while both the
 			 * channel and the display instance memory it reads still exist, then
@@ -3246,6 +3253,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
 				dev->disp_bar0 = NULL;
+			}
+			if (dev->disp_fe) {
+				iounmap(dev->disp_fe);
+				dev->disp_fe = NULL;
 			}
 			mutex_lock(&nv_rs_kms_lock);
 			kms_gop_forget_scanout_mems(dev);
