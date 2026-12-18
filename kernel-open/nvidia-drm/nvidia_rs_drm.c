@@ -4301,6 +4301,15 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 			drm_detect_monitor_audio((const struct edid *)edid_buf);
 #endif
 #else
+		/* The legacy helpers read as many blocks as the extension count (0x7e) gives:
+		 * cut it to the blocks that were read, keeping the base block's checksum
+		 * (0x7f), as drm_edid_read_custom() keeps only the blocks it could read. */
+		u32 have = edid_len / 128U - 1U;
+
+		if (edid_buf[0x7e] > have) {
+			edid_buf[0x7f] += edid_buf[0x7e] - (u8)have;
+			edid_buf[0x7e] = (u8)have;
+		}
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		if (!has_fixed)
 			count = drm_add_edid_modes(connector, (struct edid *)edid_buf);

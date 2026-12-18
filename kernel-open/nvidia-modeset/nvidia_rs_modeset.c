@@ -864,6 +864,9 @@ struct nv_rs_vblank_waiter {
 #define NV_KMS_AUDIO_CLEANUP_MUTE       (1U << 1)
 #define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
 
+/* Unconfirmed submissions a GOP head may have outstanding (gop_pending_mem). */
+#define NV_RS_KMS_GOP_PENDING 4U
+
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -907,10 +910,14 @@ struct nv_rs_kms_head_state {
 	u32  gop_viewport_in;	/* the GOP's VIEWPORT_SIZE_IN (0x4b8), saved with gop_surface */
 	bool gop_surface_saved;
 	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
-	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
-	 * until the head is flipped to another one. */
+	 * enabled: DRM holds it), and the one a disable, a plane-off or a flip that was not
+	 * confirmed left it on, held by a reference until the head is flipped to another one. */
 	struct nv_rs_kms_memory *gop_scanout_mem;
 	struct nv_rs_kms_memory *gop_held_mem;
+	/* Pascal GOP head: framebuffers handed to it by a submission that was never confirmed
+	 * (a Core UPDATE that timed out): the head may still latch any of them, so each holds a
+	 * reference until a confirmed flip or a confirmed console restore. */
+	struct nv_rs_kms_memory *gop_pending_mem[NV_RS_KMS_GOP_PENDING];
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -1319,6 +1326,14 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 #define NV_RS_EVO_RG_DPCA(h)		(0x16340U + (u32)(h) * 0x800U)
 /* Wake this long after the line counter is due to wrap into the next frame. */
 #define NV_RS_EVO_POLL_MARGIN_NS	(30 * NSEC_PER_USEC)
+
+/* An EVO head's vblank events come only from the RG frame counter poll: without it (parameter
+ * off at load, no disp_fe mapping, or the poll stopped for teardown) nothing advances
+ * hw_vblank_seq. */
+static bool kms_evo_poll_available(const struct nv_rs_kms_device *dev)
+{
+	return READ_ONCE(evo_vblank_poll) && dev->disp_fe && !READ_ONCE(dev->evo_poll_stopped);
+}
 
 static bool kms_evo_poll_wanted(const struct nv_rs_kms_head_state *hs)
 {
@@ -2814,6 +2829,32 @@ static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
 	}
 }
 
+/* A GOP head may still scan out a framebuffer DRM has let go of: the one a disable, a plane-off
+ * or a failed flip left it on, or one an unconfirmed submission handed it. */
+static bool kms_gop_scanout_retained(const struct nv_rs_kms_head_state *hs)
+{
+	u32 i;
+
+	if (hs->gop_held_mem)
+		return true;
+	for (i = 0; i < NV_RS_KMS_GOP_PENDING; i++)
+		if (hs->gop_pending_mem[i])
+			return true;
+	return false;
+}
+
+/* Teardown frees every buffer of the device wholesale: forget the GOP heads' scanout buffers
+ * and holds first. The caller holds nv_rs_kms_lock. */
+static void kms_gop_forget_scanout_mems(struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+		memset(dev->heads[i].gop_pending_mem, 0, sizeof(dev->heads[i].gop_pending_mem));
+	}
+}
+
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
@@ -3011,7 +3052,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				 * fixed-mode DP output are retired). */
 				if (kms_is_evo(dev) && dev->hw_channels_ready && dev->disp_bar0 &&
 				    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << i)) &&
-				    ghs->gop_surface_saved && (ghs->hw_active || ghs->gop_held_mem)) {
+				    ghs->gop_surface_saved &&
+				    (ghs->hw_active || kms_gop_scanout_retained(ghs))) {
 					int grc = READ_ONCE(gop_restore_on_disable) ?
 						  kms_gop_restore_console(dev, (u32)i, ghs) : -EINVAL;
 
@@ -3140,8 +3182,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			/* Release framebuffer backing only after EVO scanout detach / channel
 			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
 			mutex_lock(&nv_rs_kms_lock);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			kms_gop_forget_scanout_mems(dev);
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -3209,8 +3250,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				dev->disp_bar0 = NULL;
 			}
 			mutex_lock(&nv_rs_kms_lock);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			kms_gop_forget_scanout_mems(dev);
 			list_splice_init(&dev->mem_list, &to_free);
 			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
 			mutex_unlock(&nv_rs_kms_lock);
@@ -3453,6 +3493,10 @@ static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *he
 	return true;
 }
 
+/* DRM mode flags the raster depends on: PHSYNC/NHSYNC (bits 0/1), PVSYNC/NVSYNC (bits 2/3),
+ * INTERLACE (bit 4), DBLSCAN (bit 5). */
+#define NV_RS_KMS_MODE_SCAN_FLAGS 0x3fU
+
 static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 			      const struct nv_rs_kms_mode_timings *b)
 {
@@ -3460,7 +3504,8 @@ static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
 	       a->htotal == b->htotal && a->vtotal == b->vtotal &&
 	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
 	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
-	       a->pixel_clock_khz == b->pixel_clock_khz;
+	       a->pixel_clock_khz == b->pixel_clock_khz &&
+	       (a->flags & NV_RS_KMS_MODE_SCAN_FLAGS) == (b->flags & NV_RS_KMS_MODE_SCAN_FLAGS);
 }
 
 static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -7116,6 +7161,37 @@ static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
 	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
 }
 
+/* `mem` is about to be handed to a GOP head: until a commit confirms it on screen, or a
+ * confirmed console restore takes the head off it, the head may latch it at a later vblank even
+ * if the submission is reported failed, so it gets a reference before anything is pushed.
+ * False: too many unconfirmed submissions are outstanding; push nothing. */
+static bool kms_gop_pend_scanout(struct nv_rs_kms_head_state *hs, struct nv_rs_kms_memory *mem)
+{
+	u32 i, slot = NV_RS_KMS_GOP_PENDING;
+
+	if (!mem || mem == hs->gop_scanout_mem || mem == hs->gop_held_mem)
+		return true;
+	mutex_lock(&nv_rs_kms_lock);
+	for (i = 0; i < NV_RS_KMS_GOP_PENDING; i++) {
+		if (hs->gop_pending_mem[i] == mem) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return true;
+		}
+		if (!hs->gop_pending_mem[i] && slot == NV_RS_KMS_GOP_PENDING)
+			slot = i;
+	}
+	if (slot == NV_RS_KMS_GOP_PENDING) {
+		mutex_unlock(&nv_rs_kms_lock);
+		pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u: %u unconfirmed submissions outstanding, refusing another\n",
+				    hs->head, NV_RS_KMS_GOP_PENDING);
+		return false;
+	}
+	mem->refcount++;
+	hs->gop_pending_mem[slot] = mem;
+	mutex_unlock(&nv_rs_kms_lock);
+	return true;
+}
+
 /* Kicks a queued Core UPDATE on a GOP head and waits for it. A flip raises no supervisor
  * interrupt; it is serviced (without programming) only if the ring stalls. A geometry change
  * (always_sv) raises SV1 (observed: 0x6100ac = 1 with GET == PUT, the head blanked and the
@@ -7147,11 +7223,12 @@ static int evo987_gop_core_kick(struct nv_rs_kms_device *dev, u32 head, u32 sor,
  * the Core flip path below: the supervisor is serviced without programming only if the ring
  * stalls. */
 static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
-				u32 ctxdma)
+				u32 ctxdma, struct nv_rs_kms_memory *mem)
 {
 	u32 hbase = head * 0x300U;
 
-	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U) ||
+	    !kms_gop_pend_scanout(&dev->heads[head], mem))
 		return -EBUSY;
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
@@ -7163,13 +7240,16 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
  * PARAMS 0x470 and the scaler input VIEWPORT_SIZE_IN 0x4b8 (cl987d.h), with OFFSET 0x460 and
  * CONTEXT_DMAS_ISO 0x474. The raster, OR, VIEWPORT_SIZE_OUT(+MIN/MAX) and scaler taps stay as
  * the GOP armed them, so a size equal to the raster's active size is scanned out 1:1. No IMP
- * (mempool / watermark) programming is done for the larger fetch. */
+ * (mempool / watermark) programming is done for the larger fetch. `mem`: our framebuffer behind
+ * surf[4] (NULL for the boot console). */
 static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 sor,
-				    const u32 surf[5], u32 viewport_in)
+				    const u32 surf[5], u32 viewport_in,
+				    struct nv_rs_kms_memory *mem)
 {
 	u32 hbase = head * 0x300U;
 
-	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U) ||
+	    !kms_gop_pend_scanout(&dev->heads[head], mem))
 		return -EBUSY;
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, surf[0]);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, surf[1]);
@@ -7291,7 +7371,7 @@ static int kms_gop_restore_console(struct nv_rs_kms_device *dev, u32 head,
 	surf[2] = hs->gop_surface[2];
 	surf[3] = hs->gop_surface[3];
 	surf[4] = NV_KMS_H_GOP_CONSOLE_CTX;
-	return evo987_gop_core_geometry(dev, head, hs->hw_sor, surf, hs->gop_viewport_in);
+	return evo987_gop_core_geometry(dev, head, hs->hw_sor, surf, hs->gop_viewport_in, NULL);
 }
 
 /* DRM frees a GOP head's framebuffer once the head stops using it, but the head keeps scanning
@@ -7303,6 +7383,28 @@ static void kms_gop_hold_scanout(struct nv_rs_kms_head_state *hs)
 		hs->gop_scanout_mem->refcount++;
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->gop_held_mem = hs->gop_scanout_mem;
+	}
+}
+
+/* Confirmed: the GOP head scans out `mem` now (NULL: nothing of ours, a confirmed console
+ * restore). Drop the hold on the previous framebuffer and on every unconfirmed submission. */
+static void kms_gop_set_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
+				struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_memory *old = hs->gop_held_mem;
+	u32 i;
+
+	hs->gop_scanout_mem = mem;
+	if (old) {
+		hs->gop_held_mem = NULL;
+		kms_free_memory(dev, old);
+	}
+	for (i = 0; i < NV_RS_KMS_GOP_PENDING; i++) {
+		old = hs->gop_pending_mem[i];
+		if (old) {
+			hs->gop_pending_mem[i] = NULL;
+			kms_free_memory(dev, old);
+		}
 	}
 }
 
@@ -7331,7 +7433,8 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		 * raises a Core exception (reason 7) that wedges every later UPDATE. Unless asked
 		 * for, leave the head on the last framebuffer. */
 		sv_rc = -EINVAL;
-		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
+		if ((hs->hw_active || kms_gop_scanout_retained(hs)) && hs->gop_surface_saved &&
+		    READ_ONCE(gop_restore_on_disable)) {
 			sv_rc = kms_gop_restore_console(dev, head, hs);
 			pr_info("nvidia_rs_modeset: GOP head %u console restored 0x%x/0x%x/0x%x/0x%x vp 0x%x sv_rc=%d 61009c=0x%x\n",
 				head, hs->gop_surface[0], hs->gop_surface[1], hs->gop_surface[2],
@@ -7339,14 +7442,10 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 				dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U);
 		}
 		if (sv_rc == 0) {
-			hs->gop_scanout_mem = NULL;
-			if (hs->gop_held_mem) {
-				struct nv_rs_kms_memory *old = hs->gop_held_mem;
-
-				hs->gop_held_mem = NULL;
-				kms_free_memory(dev, old);
-			}
-		} else if (hs->hw_active) {
+			kms_gop_set_scanout(dev, hs, NULL);
+		} else if (hs->hw_active || kms_gop_scanout_retained(hs)) {
+			/* Unconfirmed submissions stay held with the last framebuffer; the
+			 * close-time restore or detach retires them. */
 			kms_gop_hold_scanout(hs);
 			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
 		}
@@ -7397,6 +7496,15 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 		hs->gop_viewport_in = readl(dev->disp_bar0 + head * 0x300U + 0x4b8U);
 		hs->gop_surface_saved = true;
 	}
+	/* DRM lets go of the current framebuffer once this commit returns, failed or not, but
+	 * the head stays on it until the new one is confirmed: hold it until then. */
+	if (hs->hw_active && commit->primary_mem != hs->gop_scanout_mem)
+		kms_gop_hold_scanout(hs);
+	/* The GOP's SOR is recorded before anything is submitted: a submission that fails
+	 * still leaves a pending framebuffer, and the console restore or detach of that head
+	 * must use this SOR, not the zero-initialized one. Nothing else marks the submission
+	 * done here. */
+	hs->hw_sor = sor;
 	surf[0] = (u32)(commit->fb_offset >> 8);
 	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
 	surf[2] = evo_head_storage(commit);
@@ -7409,14 +7517,14 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	armed[3] = readl(dev->disp_bar0 + head * 0x300U + 0x4b8U);
 	if (surf[1] == armed[0] && surf[2] == armed[1] && surf[3] == armed[2] &&
 	    surf[1] == armed[3]) {
-		sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
+		sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4], commit->primary_mem);
 	} else if (surf[3] == hs->gop_surface[3] && (surf[2] & 0x01000000U) &&
 		   ((surf[1] == hs->gop_surface[1] && surf[1] == hs->gop_viewport_in &&
 		     (surf[2] == hs->gop_surface[2] || READ_ONCE(gop_native))) ||
 		    READ_ONCE(gop_native))) {
 		/* gop_native (or back to the GOP's own size): the mode's size becomes the
 		 * surface size and the scaler input; the format stays the GOP's. */
-		sv_rc = evo987_gop_core_geometry(dev, head, sor, surf, surf[1]);
+		sv_rc = evo987_gop_core_geometry(dev, head, sor, surf, surf[1], commit->primary_mem);
 		pr_info("nvidia_rs_modeset: GOP head %u geometry %ux%u storage 0x%x (armed 0x%x/0x%x/0x%x vp 0x%x) sv_rc=%d 61009c=0x%x 6111f0=0x%x\n",
 			head, tm.hdisplay, tm.vdisplay, surf[2], armed[0], armed[1], armed[2],
 			armed[3], sv_rc, dev->disp_fe ? readl(dev->disp_fe + 0x1009cU) : 0U,
@@ -7434,18 +7542,11 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
 	if (sv_rc != 0)
 		return sv_rc;
-	hs->gop_scanout_mem = commit->primary_mem;
-	if (hs->gop_held_mem) {
-		struct nv_rs_kms_memory *old = hs->gop_held_mem;
-
-		hs->gop_held_mem = NULL;
-		kms_free_memory(dev, old);
-	}
+	kms_gop_set_scanout(dev, hs, commit->primary_mem);
 	hs->hw_active = true;
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
 	hs->hw_dpy_id = commit->dpy_id;
-	hs->hw_sor = sor;
 	hs->hw_mode = commit->mode;
 	hs->hw_fb_format = commit->fb_format;
 	return 0;
@@ -11402,7 +11503,10 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head has no registered HW IRQ
 	 * callback so the caller never blocks forever waiting on an unregistered IRQ. */
-	if (kms_dev->has_physical_connectors && kms_dev->heads[req[2]].vblank_irq_slot < 0) {
+	if (kms_dev->has_physical_connectors && (kms_dev->heads[req[2]].vblank_irq_slot < 0 ||
+	    (kms_is_evo(kms_dev) && !kms_evo_poll_available(kms_dev)))) {
+		/* EVO: a registered slot is not a wired IRQ; only the frame counter poll
+		 * delivers its vblanks. */
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
