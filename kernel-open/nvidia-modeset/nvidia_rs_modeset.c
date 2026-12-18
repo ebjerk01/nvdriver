@@ -7420,6 +7420,10 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	 * submission takes a reference on the new one, kms_pend_scanout). */
 	if (hs->hw_active && commit->primary_mem != hs->scanout_mem)
 		kms_hold_scanout(hs);
+	/* The GOP's SOR is recorded before anything is submitted: a submission that fails
+	 * still leaves a pending buffer, and the teardown detach of that head must clear this
+	 * SOR, not the zero-initialized one. Nothing else marks the submission done here. */
+	hs->hw_sor = sor;
 	surf[0] = (u32)(commit->fb_offset >> 8);
 	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
 	surf[2] = evo_head_storage(commit);
@@ -7462,7 +7466,6 @@ static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
 	hs->hw_detach_pending = false;
 	hs->hw_disable_cleanup_pending = false;
 	hs->hw_dpy_id = commit->dpy_id;
-	hs->hw_sor = sor;
 	hs->hw_mode = commit->mode;
 	hs->hw_fb_format = commit->fb_format;
 	return 0;
