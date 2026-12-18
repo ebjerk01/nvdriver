@@ -2126,8 +2126,17 @@ pub(crate) unsafe fn alloc_channel(
                 // `0x2d0b00bb` -> `0x2d0b02bb`, and the Core executes the following modesets.
                 // Each read-modify-write is checked: `ready` only when all three landed, so a
                 // failed step takes the `!ready` path (quiesce, reservation kept unless DEALLOC).
+                // A read of all ones (MMIO gone; the accessor still reports success) is a failed
+                // step too, as in the hand-back check: nothing is written from it.
                 ready = [0x10u32, 0x87, 0x200].iter().all(|&bits| {
                     rd32_checked(pci, info.chnctl_reg)
+                        .and_then(|v| {
+                            if v == u32::MAX {
+                                Err(NV_ERR_GENERIC)
+                            } else {
+                                Ok(v)
+                            }
+                        })
                         .and_then(|v| wr32_checked(pci, info.chnctl_reg, v | bits))
                         .is_ok()
                 });
