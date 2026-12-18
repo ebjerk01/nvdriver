@@ -503,8 +503,8 @@ unsafe fn pascal_gop_core_handback(pci: *mut c_void) -> bool {
             let put = rd32(pci, REG_PDISP_USER_BASE);
             let get = rd32(pci, REG_PDISP_USER_BASE + 4);
             if put == get && rd32(pci, 0x61009c) & 1 == 0 {
-                // 0x4556_000a: CHNCTL_CORE left in place at hand-back.
-                display_note(pci, 0x4556_000a, rd32(pci, REG_PDISP_CHNCTL_CORE));
+                // 0x4556_000b: CHNCTL_CORE left in place at hand-back.
+                display_note(pci, 0x4556_000b, rd32(pci, REG_PDISP_CHNCTL_CORE));
                 return true;
             }
             delay_us(50);
@@ -545,6 +545,28 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
     }
 }
 
+/// Last (channel << 16 | CHNCTL state) reported by `note_quiesce_failure`, so the client-free
+/// retries in `kms_close_device` log each distinct stuck state once.
+static mut LAST_QUIESCE_FAILURE: u32 = u32::MAX;
+
+/// 0x4556_000a: a channel that did not reach DEALLOC. Values: channel << 16 | state, then
+/// CHNCTL, the supervisor status (0x6100ac) and the channel's exception register.
+unsafe fn note_quiesce_failure(pci: *mut c_void, chnctl_reg: u32, chn_num: u32) {
+    unsafe {
+        let ctl = rd32(pci, chnctl_reg);
+        let key = (chn_num << 16) | ((ctl >> 16) & 0x1f);
+        let last = ptr::addr_of_mut!(LAST_QUIESCE_FAILURE);
+        if ptr::read_volatile(last) == key {
+            return;
+        }
+        ptr::write_volatile(last, key);
+        display_note(pci, 0x4556_000a, key);
+        display_note(pci, 0x4556_000a, ctl);
+        display_note(pci, 0x4556_000a, rd32(pci, REG_PDISP_DSI_RM_INTR_SV));
+        display_note(pci, 0x4556_000a, rd32(pci, channel_exception_reg(pci, chn_num)));
+    }
+}
+
 /// Quiesces an EVO display channel to `DEALLOC (0)` using `_nv022668rm` TRASH_AND_ABORT bits
 /// while clearing any stalled Supervisor (`0x6101d0`) or Exception (`0x6101f0`) halts.
 /// Quiesces an EVO channel to `DEALLOC` (0) using `TRASH_AND_ABORT` and returns `true` only
@@ -573,16 +595,23 @@ unsafe fn quiesce_channel(
             if wr32_checked(pci, chnctl_reg, 0).is_err() {
                 return false;
             }
+            // GP10x keeps CHNCTL bit 7 set on a deallocated PIO channel (CursorImm reads
+            // 0x0000_0084 after the free on a Quadro P400), so only the status field [17:16]
+            // means busy there, as in nouveau's gf119_disp_pioc_fini (used for GP102+).
+            let busy = if is_pascal(pci) {
+                0x0003_0000
+            } else {
+                0x0003_0080
+            };
             let mut tries = 0u32;
             while tries < 200 {
-                if rd32_checked(pci, chnctl_reg)
-                    .is_ok_and(|v| (v & 0x0003_0080) == 0)
-                {
+                if rd32_checked(pci, chnctl_reg).is_ok_and(|v| (v & busy) == 0) {
                     return true;
                 }
                 delay_us(10);
                 tries += 1;
             }
+            note_quiesce_failure(pci, chnctl_reg, chn_num);
             return false;
         }
         // Stock never writes SUPERVISOR_MAIN/HEAD on the GP10x GOP-takeover path.
@@ -658,6 +687,8 @@ unsafe fn quiesce_channel(
         }
         if dealloc_ok {
             let _ = wr32_checked(pci, chnctl_reg, 0);
+        } else {
+            note_quiesce_failure(pci, chnctl_reg, chn_num);
         }
         dealloc_ok
     }
