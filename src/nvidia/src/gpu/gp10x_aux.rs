@@ -567,8 +567,13 @@ pub fn read_edid_block<R: RegisterIo, D: FnMut(u32)>(
         &mut *delay_us,
         &mut started,
     ) {
-        Ok(w) if w.reply == REPLY_ACK => Ok(()),
-        Ok(w) => Err(AuxError::HwError(w.reply << STAT_REPLY_SHIFT)),
+        // An I2C write ACK carries the count of bytes the sink took (AUXSTAT[7:0]: 1 for
+        // this write on a GTX 1060): with fewer, the offset was not set and the reads would
+        // continue from the old cursor.
+        Ok(w) if w.reply == REPLY_ACK && w.count == 1 => Ok(()),
+        Ok(w) => Err(AuxError::HwError(
+            (w.reply << STAT_REPLY_SHIFT) | w.count as u32,
+        )),
         // Failed before the start (argument, gate, acquire, setup, or an I/O error on the
         // way there): no I2C transaction to end.
         Err(e) if !started => return Err(e),

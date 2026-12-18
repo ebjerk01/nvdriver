@@ -480,6 +480,27 @@ fn edid_offset_write_failing_after_it_started_still_sends_the_stop() {
 }
 
 #[test]
+fn edid_offset_write_acked_short_reads_nothing_and_sends_the_stop() {
+    let mut s = AuxSink::new();
+    let mut delay = |_us: u32| {};
+    let pad = AuxPad::power_up(&mut s, PAD).unwrap();
+    s.count_override = Some(0);
+    let mut out = [0u8; 128];
+    let r = read_edid_block(&mut s, PORT, 0x80, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::HwError(0)));
+    assert!(
+        s.ctl_log.contains(&0x0001_1100),
+        "the address-only STOP went out: {:x?}",
+        s.ctl_log
+    );
+    assert!(
+        !s.ctl_log.contains(&0x0001_500f),
+        "no read after the short offset write"
+    );
+    pad.restore(&mut s, false);
+}
+
+#[test]
 fn edid_offset_write_rejected_before_it_started_sends_no_stop() {
     let mut s = AuxSink::new();
     let mut delay = |_us: u32| {};
