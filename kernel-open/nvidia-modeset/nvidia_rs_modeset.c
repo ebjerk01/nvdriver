@@ -3012,7 +3012,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	 * half returned IRQ_NONE". */
 	nv_rs_irq_stats_dump();
 
-	if (dev->disp_fe) {
+	/* EVO keeps the front-end mapping through the head loop below: a GOP console restore
+	 * there waits for the Core to go idle before the next head's UPDATE
+	 * (evo987_core_wait_idle). It goes with disp_bar0. */
+	if (dev->disp_fe && !kms_is_evo(dev)) {
 		iounmap(dev->disp_fe);
 		dev->disp_fe = NULL;
 	}
@@ -3107,6 +3110,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
 				dev->disp_bar0 = NULL;
+			}
+			if (dev->disp_fe) {
+				iounmap(dev->disp_fe);
+				dev->disp_fe = NULL;
 			}
 			/* Unbind every display channel from its push buffer while both the
 			 * channel and the display instance memory it reads still exist, then
@@ -3248,6 +3255,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
 				dev->disp_bar0 = NULL;
+			}
+			if (dev->disp_fe) {
+				iounmap(dev->disp_fe);
+				dev->disp_fe = NULL;
 			}
 			mutex_lock(&nv_rs_kms_lock);
 			kms_gop_forget_scanout_mems(dev);
@@ -7236,6 +7247,30 @@ static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor,
 	return evo987_gop_core_kick(dev, head, sor, false);
 }
 
+/* After a GOP head UPDATE that raises the supervisor, the Core channel stays busy past SV3 for
+ * about one frame: CHNCTL_CORE (0x610490) STATE [20:16] reads 0x0d (bit 31 set) from SV1 on and
+ * goes back to 0x0b about 17 ms after SV3 at 60 Hz (GTX 1060 readback after a raster change).
+ * An UPDATE pushed inside that window is fetched but never raises its supervisor, and the Core
+ * takes no later UPDATE (observed: a head detach sent 0.5 ms after a GOP console restore; the
+ * next load inherits the stuck Core). Here the geometry UPDATE (console restore, native-size
+ * scanout) is the GOP head UPDATE that raises the supervisor. Wait, reads only, until the state
+ * is idle again: up to about 100 ms, several frames at the slowest raster. The UPDATE itself is
+ * armed by then, so a timeout is only reported. */
+static void evo987_core_wait_idle(struct nv_rs_kms_device *dev, u32 head)
+{
+	u32 tries;
+
+	if (!dev->disp_fe)
+		return;
+	for (tries = 0; tries < 400U; tries++) {
+		if (((readl(dev->disp_fe + 0x10490U) >> 16) & 0x1fU) == 0x0bU)
+			return;
+		usleep_range(200, 300);
+	}
+	pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u: Core still busy after the geometry UPDATE (0x610490 0x%x)\n",
+			    head, readl(dev->disp_fe + 0x10490U));
+}
+
 /* Core UPDATE on a GOP head that also changes the surface geometry: SIZE 0x468, STORAGE 0x46c,
  * PARAMS 0x470 and the scaler input VIEWPORT_SIZE_IN 0x4b8 (cl987d.h), with OFFSET 0x460 and
  * CONTEXT_DMAS_ISO 0x474. The raster, OR, VIEWPORT_SIZE_OUT(+MIN/MAX) and scaler taps stay as
@@ -7247,6 +7282,7 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 				    struct nv_rs_kms_memory *mem)
 {
 	u32 hbase = head * 0x300U;
+	int rc;
 
 	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U) ||
 	    !kms_gop_pend_scanout(&dev->heads[head], mem))
@@ -7258,7 +7294,10 @@ static int evo987_gop_core_geometry(struct nv_rs_kms_device *dev, u32 head, u32 
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, surf[4]);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4b8U, viewport_in);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
-	return evo987_gop_core_kick(dev, head, sor, true);
+	rc = evo987_gop_core_kick(dev, head, sor, true);
+	if (rc == 0)
+		evo987_core_wait_idle(dev, head);
+	return rc;
 }
 
 /* DP link test on the Pascal GOP's DP output (nv_rs_modeset_evo_dp_link_test), run by

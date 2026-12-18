@@ -1632,12 +1632,13 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
 
 /// Pascal GOP takeover: heads (bit per head) the UEFI GOP drives and this driver leaves alone;
 /// KMS removes them from every connector's possible heads. 0 without a takeover on `gpu_id`:
-/// the takeover belongs to the one GPU whose Core the GOP left armed.
+/// the takeover state is per GPU (`EvoRuntimeState::gop`), set at that GPU's display init.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    unsafe {
+        let _guard = LockGuard::acquire();
         crate::evo_display::pascal_gop_heads(gpu_id)
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1651,9 +1652,10 @@ pub extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
 /// head (KMS offers them only the GOP's fixed mode). 0 without a takeover on `gpu_id`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    unsafe {
+        let _guard = LockGuard::acquire();
         crate::evo_display::pascal_gop_dpys(gpu_id)
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1668,9 +1670,10 @@ pub extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
 /// (0 without a takeover on `gpu_id`, which then changes nothing).
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u32 {
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    unsafe {
+        let _guard = LockGuard::acquire();
         crate::evo_display::pascal_set_gop_handback(gpu_id, enable != 0);
         crate::evo_display::pascal_gop_heads(gpu_id)
     }
@@ -1721,7 +1724,7 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_dp_link_test(
 /// takeover on `gpu_id`).
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_modeset_evo_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
+pub unsafe extern "C" fn nv_rs_modeset_evo_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();

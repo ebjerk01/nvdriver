@@ -98,3 +98,129 @@ fn pascal_gop_dp_output_retired_with_its_head() {
     assert_eq!(topo.probe_connect_state(&mut NoIo, &mut delay, DP_DPY), 0);
     assert_eq!(topo.connected_mask & DP_DPY, 0);
 }
+
+/// GTX 1060 (GP106) as boot display: GOP on head 0 / SOR2, pad macro 2, DP output 3, scanout
+/// up to 4 MiB.
+const ARMED: GopTakeover = GopTakeover {
+    heads: 0x1,
+    sors: 0x4,
+    fb_end: 0x40_0000,
+    dpys: DP_DPY,
+    pad: 3,
+};
+
+#[test]
+fn gop_takeover_is_per_gpu_runtime_state() {
+    // One driver instance, two GPUs: a GOP-armed boot display and a cold card.
+    let mut boot = EvoRuntimeState::empty();
+    let mut cold = EvoRuntimeState::empty();
+    boot.set_gop_takeover(Some(ARMED));
+    cold.set_gop_takeover(None);
+
+    assert!(boot.gop_core_in_place);
+    assert_eq!(boot.gop_takeover(), Some(&ARMED));
+    assert_eq!(boot.gop_heads(), 0x1);
+    assert_eq!(boot.gop_dpys(), DP_DPY);
+    assert_eq!(boot.gop_fb_reserve(), 0x40_0000);
+    assert!(boot.gop_owns_sor(2));
+    assert!(!boot.gop_owns_sor(0));
+    assert!(!boot.gop_owns_sor(40));
+
+    assert!(!cold.gop_core_in_place);
+    assert_eq!(cold.gop_takeover(), None);
+    assert_eq!(cold.gop_heads(), 0);
+    assert_eq!(cold.gop_dpys(), 0);
+    assert_eq!(cold.gop_fb_reserve(), 0);
+    assert!(!cold.gop_owns_sor(2));
+}
+
+#[test]
+fn gop_takeover_ends_on_cold_reinit_and_reset() {
+    let mut rt = EvoRuntimeState::empty();
+    rt.set_gop_takeover(Some(ARMED));
+    // A later init of the same GPU that finds its Core cold ends the takeover.
+    rt.set_gop_takeover(None);
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // Teardown (`reset`) drops it too.
+    rt.set_gop_takeover(Some(ARMED));
+    rt.reset();
+    assert!(!rt.gop_core_in_place);
+    assert_eq!(rt.gop, GopTakeover::empty());
+    assert_eq!(rt.gop_fb_reserve(), 0);
+
+    // A record left behind without the flag is never reported.
+    rt.gop = ARMED;
+    assert_eq!(rt.gop_takeover(), None);
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!(rt.gop_fb_reserve(), 0);
+}
+
+#[test]
+fn gop_head_retired_after_detach() {
+    let mut rt = EvoRuntimeState::empty();
+    // Without a takeover nothing is recorded or changed.
+    assert_eq!(rt.retire_gop_head(0), 0);
+    rt.set_gop_handback(true);
+    assert!(!rt.gop_handback_armed());
+
+    // A second GOP head goes; the DP output stays with the lowest one.
+    let two_heads = GopTakeover {
+        heads: 0x3,
+        ..ARMED
+    };
+    rt.set_gop_takeover(Some(two_heads));
+    rt.set_gop_handback(true);
+    assert_eq!(rt.retire_gop_head(1), 0x1);
+    assert_eq!(rt.gop_dpys(), DP_DPY);
+    assert!(rt.gop_handback_armed());
+    // A head that is not (or no longer) the GOP's changes nothing.
+    assert_eq!(rt.retire_gop_head(1), 0x1);
+    assert_eq!(rt.retire_gop_head(7), 0x1);
+
+    // The DP output's head goes: no fixed-mode output is offered any more.
+    rt.set_gop_takeover(Some(two_heads));
+    assert_eq!(rt.retire_gop_head(0), 0x2);
+    assert_eq!(rt.gop_dpys(), 0);
+
+    // The last GOP head goes: routes and hand-back go; the VRAM reserve and the takeover stay.
+    rt.set_gop_takeover(Some(ARMED));
+    rt.set_gop_handback(true);
+    assert_eq!(rt.retire_gop_head(0), 0);
+    assert_eq!(rt.gop_heads() | rt.gop_dpys(), 0);
+    assert_eq!((rt.gop.sors, rt.gop.pad), (0, 0));
+    assert!(!rt.gop_handback_armed());
+    assert!(rt.gop_core_in_place);
+    assert_eq!(rt.gop_fb_reserve(), 0x40_0000);
+}
+
+#[test]
+fn gop_core_freed_connects_cold_and_keeps_the_takeover() {
+    let mut rt = EvoRuntimeState::empty();
+    rt.set_gop_takeover(Some(ARMED));
+    rt.set_gop_handback(true);
+    assert!(rt.gop_core_connect_in_place());
+    assert!(rt.gop_handback_armed());
+
+    // The GOP's Core freed to DEALLOC (or a failed in-place connect): the next Core
+    // allocation connects cold, the takeover record stays.
+    rt.gop_core_cold = true;
+    assert!(!rt.gop_core_connect_in_place());
+    assert_eq!(rt.gop_takeover(), Some(&ARMED));
+    assert_eq!(rt.gop_fb_reserve(), 0x40_0000);
+
+    // The next init that finds the Core armed again (handed back in place) connects it in
+    // place; the hand-back is off until nvidia-modeset enables it again.
+    rt.set_gop_takeover(Some(ARMED));
+    assert!(rt.gop_core_connect_in_place());
+    assert!(!rt.gop_handback_armed());
+
+    rt.gop_core_cold = true;
+    rt.gop_handback = true;
+    rt.reset();
+    assert!(!rt.gop_core_cold && !rt.gop_handback);
+    assert!(!rt.gop_core_connect_in_place());
+}
