@@ -2996,8 +2996,11 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				struct nv_rs_kms_head_state *ghs = &dev->heads[i];
 
 				/* A GOP head still on one of our framebuffers (no disable commit
-				 * came): back to the boot console, never a full detach, which
-				 * would turn the GOP's SOR off. */
+				 * came): back to the boot console rather than a full detach, which
+				 * turns the GOP's SOR off. Only a confirmed restore takes the head
+				 * off our framebuffer; without one (restore off or failed) the head
+				 * stays active and goes through the detach below, and an unconfirmed
+				 * detach keeps the backing (evo_detach_unconfirmed). */
 				if (kms_is_evo(dev) && dev->hw_channels_ready && dev->disp_bar0 &&
 				    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << i)) &&
 				    ghs->gop_surface_saved && (ghs->hw_active || ghs->gop_held_mem)) {
@@ -3006,8 +3009,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 					pr_info("nvidia_rs_modeset: teardown GOP head %d console restore rc=%d\n",
 						i, grc);
-					ghs->hw_active = false;
-					ghs->hw_detach_pending = false;
+					if (grc == 0) {
+						ghs->hw_active = false;
+						ghs->hw_detach_pending = false;
+					} else {
+						ghs->hw_active = true;
+					}
 				}
 				kms_audio_disable_head(dev, &dev->heads[i], false);
 				if (kms_head_needs_quiesce(&dev->heads[i]) ||
@@ -3031,6 +3038,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					dev->heads[i].hw_dsc_enabled = false;
 				}
 			}
+			/* A head whose scanout is still unconfirmed must not be handed back on
+			 * an idle Core ring alone: the Core is torn down instead. */
+			if (kms_is_evo(dev) && evo_detach_unconfirmed)
+				(void)nv_rs_modeset_evo_gop_handback(dev->gpu_id, 0U);
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
 				dev->disp_bar0 = NULL;
