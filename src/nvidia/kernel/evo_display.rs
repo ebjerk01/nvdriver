@@ -2251,7 +2251,12 @@ pub(crate) unsafe fn alloc_channel(
                 slot.rt.gop_core_in_place = false;
             }
             // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
-            if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma) {
+            // A Core left connected by the GOP hand-back (`pascal_gop_core_handback`) counts as
+            // quiesced but is still armed, so a DMA channel's state is read back as well.
+            if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma)
+                && (!info.is_dma
+                    || rd32_checked(pci, info.chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) == 0))
+            {
                 slot.rt.unreserve_channel(ch_slot);
             }
             return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
