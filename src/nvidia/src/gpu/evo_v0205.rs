@@ -1250,6 +1250,35 @@ impl EvoHashSlot {
     }
 }
 
+/// Pascal GOP takeover record of one GPU: what the VBIOS/UEFI GOP left running on it, read
+/// before anything is reprogrammed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GopTakeover {
+    /// Heads the GOP drives (bit per head): the OR of the armed `SOR_SET_CONTROL` owner masks.
+    pub heads: u32,
+    /// SORs the GOP drives (bit per SOR); never powered or reprogrammed by the takeover.
+    pub sors: u32,
+    /// End of the GOP heads' live scanout surfaces in VRAM, rounded up to 1 MiB. Display
+    /// allocations on this GPU start above it.
+    pub fb_end: u64,
+    /// DCB DP outputs (dpy bit per output) the GOP lit on one of its SORs.
+    pub dpys: u32,
+    /// Pad macro (`0..4`, +1; 0 = none) whose `CLK_REM_LINK_CTRL` routes to a GOP SOR.
+    pub pad: u32,
+}
+
+impl GopTakeover {
+    pub const fn empty() -> Self {
+        Self {
+            heads: 0,
+            sors: 0,
+            fb_end: 0,
+            dpys: 0,
+            pad: 0,
+        }
+    }
+}
+
 /// Fixed-capacity `.bss` runtime table tracking EVO v02_05 BAR1, Display Instance Memory,
 /// registered memory handles, ContextDMA descriptors, hash buckets, and allocated channels.
 pub struct EvoRuntimeState {
@@ -1263,8 +1292,17 @@ pub struct EvoRuntimeState {
     /// `SUBDEV = 0x0001_0000` (stock 580.196.07 Quadro P400 BAR0 trace).
     pub pascal: bool,
     /// Pascal GOP takeover: the Core the VBIOS/UEFI GOP left armed (state 5 at load) stays
-    /// allocated and is connected in place instead of being torn down first.
+    /// allocated and is connected in place instead of being torn down first. Set at each init
+    /// of this GPU's display (`set_gop_takeover`); every `gop_*` query is 0 while it is clear.
     pub gop_core_in_place: bool,
+    /// This GPU's GOP takeover record; meaningful only while `gop_core_in_place` is set.
+    pub gop: GopTakeover,
+    /// GOP takeover: the GOP's Core no longer reads armed (freed to `DEALLOC`) or its in-place
+    /// connect failed, so the next Core allocation connects it cold. The takeover record stays.
+    pub gop_core_cold: bool,
+    /// GOP takeover: hand the Core back in place at teardown instead of freeing it (set by
+    /// `nvidia-modeset` after a confirmed console restore). Only while the takeover holds.
+    pub gop_handback: bool,
     pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
     pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
     pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
@@ -1283,6 +1321,9 @@ impl EvoRuntimeState {
             instmem_phys: 0,
             pascal: false,
             gop_core_in_place: false,
+            gop: GopTakeover::empty(),
+            gop_core_cold: false,
+            gop_handback: false,
             mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
             ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
             channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
@@ -1299,6 +1340,9 @@ impl EvoRuntimeState {
         self.instmem_phys = 0;
         self.pascal = false;
         self.gop_core_in_place = false;
+        self.gop = GopTakeover::empty();
+        self.gop_core_cold = false;
+        self.gop_handback = false;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             self.mems[i].in_use = false;
@@ -1322,6 +1366,96 @@ impl EvoRuntimeState {
             self.hash_slots[i].h_ctxdma = 0;
             i += 1;
         }
+    }
+
+    /// Records this GPU's GOP takeover at display init: `Some` when its Core was GOP-armed,
+    /// `None` (a cold Core) ends any takeover an earlier init of this GPU recorded.
+    pub fn set_gop_takeover(&mut self, rec: Option<GopTakeover>) {
+        self.gop_core_in_place = rec.is_some();
+        self.gop = match rec {
+            Some(r) => r,
+            None => GopTakeover::empty(),
+        };
+        self.gop_core_cold = false;
+        self.gop_handback = false;
+    }
+
+    /// GOP takeover: the next Core allocation connects the GOP's still-armed Core in place.
+    pub fn gop_core_connect_in_place(&self) -> bool {
+        self.gop_core_in_place && !self.gop_core_cold
+    }
+
+    /// GOP takeover: enables or disables the in-place Core hand-back at teardown. No effect
+    /// without a takeover.
+    pub fn set_gop_handback(&mut self, enable: bool) {
+        if self.gop_core_in_place {
+            self.gop_handback = enable;
+        }
+    }
+
+    /// GOP takeover: the Core is handed back in place at teardown (`set_gop_handback`).
+    pub fn gop_handback_armed(&self) -> bool {
+        self.gop_core_in_place && self.gop_handback
+    }
+
+    /// GOP takeover: `head` was detached (its SOR route cleared) without a console restore, so
+    /// it no longer shows the GOP's output. The head leaves the GOP head mask; the GOP DP output
+    /// goes with the head its fixed mode is read from (the lowest GOP head). With no GOP head
+    /// left, the GOP SOR / pad records and the Core hand-back go too. The VRAM reserve stays
+    /// (the console surface is left alone), and so does the takeover itself. Returns the GOP
+    /// heads still recorded (0 without a takeover).
+    pub fn retire_gop_head(&mut self, head: u32) -> u32 {
+        if !self.gop_core_in_place {
+            return 0;
+        }
+        let heads = self.gop.heads;
+        if head >= 4 || heads & (1 << head) == 0 {
+            return heads;
+        }
+        if heads.trailing_zeros() == head {
+            self.gop.dpys = 0;
+        }
+        let left = heads & !(1 << head);
+        self.gop.heads = left;
+        if left == 0 {
+            self.gop.dpys = 0;
+            self.gop.sors = 0;
+            self.gop.pad = 0;
+            self.gop_handback = false;
+        }
+        left
+    }
+
+    /// This GPU's GOP takeover record, `None` without a takeover.
+    pub fn gop_takeover(&self) -> Option<&GopTakeover> {
+        if self.gop_core_in_place {
+            Some(&self.gop)
+        } else {
+            None
+        }
+    }
+
+    /// GOP takeover: heads the GOP drives (bit per head); 0 without a takeover.
+    pub fn gop_heads(&self) -> u32 {
+        self.gop_takeover().map_or(0, |g| g.heads)
+    }
+
+    /// GOP takeover: dpy bits of the DP outputs the GOP lit; 0 without a takeover.
+    pub fn gop_dpys(&self) -> u32 {
+        self.gop_takeover().map_or(0, |g| g.dpys)
+    }
+
+    /// GOP takeover: the lowest VRAM address display allocations may use; 0 without a takeover.
+    pub fn gop_fb_reserve(&self) -> u64 {
+        self.gop_takeover().map_or(0, |g| g.fb_end)
+    }
+
+    /// GOP takeover: `sor` is driven by the GOP (and left alone).
+    pub fn gop_owns_sor(&self, sor: u32) -> bool {
+        sor < 32
+            && self
+                .gop_takeover()
+                .is_some_and(|g| g.sors & (1 << sor) != 0)
     }
 
     pub fn register_mem(
