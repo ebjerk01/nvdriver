@@ -417,9 +417,11 @@ MODULE_PARM_DESC(detach_pushbuf,
 		 "Detach display channels from their push buffer at teardown (default 1)");
 
 /* EVO (pre-Volta) heads have no display interrupt wired yet: sample the RG
- * frame counter instead, once per frame, and report each new frame as a vblank. */
+ * frame counter instead, once per frame, and report each new frame as a vblank.
+ * Load-time only: polling starts on vblank enable and waiter registration, so a
+ * runtime 0 -> 1 would not restart it on a head that already has waiters. */
 static bool evo_vblank_poll = true;
-module_param(evo_vblank_poll, bool, 0644);
+module_param(evo_vblank_poll, bool, 0444);
 MODULE_PARM_DESC(evo_vblank_poll,
 		 "Derive EVO head vblanks from the RG frame counter (default 1)");
 
