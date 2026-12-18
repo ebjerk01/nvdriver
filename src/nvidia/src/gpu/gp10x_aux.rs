@@ -23,6 +23,7 @@
 //! only the pad in use (`_nv026326rm(on=1)`, while `_nv026332rm` powers every pad down at
 //! init).
 
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::display::display_channels::{
     NV_ERR_GENERIC, NV_ERR_INVALID_ARGUMENT, NV_ERR_TIMEOUT,
 };
@@ -71,6 +72,10 @@ const STAT_COUNT_MASK: u32 = 0xff;
 const OWN_RELEASED: u32 = 1 << 16;
 /// Minimum acquire settle time, `max(0xd96c, 0x190)` us.
 const SETTLE_MIN_US: u32 = 0x190;
+/// Upper bound on the acquire settle time. Stock takes `0xd96c` as read; here a bad readback
+/// cannot stretch the wait (it runs with the KMS commit lock held) past the 40 ms the
+/// transaction itself may take.
+const SETTLE_MAX_US: u32 = START_TIMEOUT_US;
 /// TRANSACTREQ completion wait, `_nv013216rm` 0x9c40 seed.
 const START_TIMEOUT_US: u32 = 40_000;
 const POLL_STEP_US: u32 = 10;
@@ -238,10 +243,17 @@ fn acquire<R: RegisterIo, D: FnMut(u32)>(
 ) -> Result<(), AuxError> {
     let own = rd(regs, reg(port, OWN))?;
     wr(regs, reg(port, OWN), own & !OWN_RELEASED)?;
-    let settle = rd(regs, reg(port, SETTLE))?.max(SETTLE_MIN_US);
+    let settle = rd(regs, reg(port, SETTLE))?;
+    if is_pri_fault_word(settle) {
+        return Err(AuxError::Io);
+    }
+    let settle = settle.clamp(SETTLE_MIN_US, SETTLE_MAX_US);
     let mut waited = 0u32;
     loop {
         let stat = rd(regs, reg(port, STAT))?;
+        if is_pri_fault_word(stat) {
+            return Err(AuxError::Io);
+        }
         if (stat >> STAT_BUSY_SHIFT) & 0xf == 0 {
             return Ok(());
         }
@@ -253,11 +265,11 @@ fn acquire<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
-/// `_nv026228rm(.., 1)`: set `0xd968` bit 16.
-fn release<R: RegisterIo>(regs: &mut R, port: u32) {
-    if let Ok(own) = regs.read32(reg(port, OWN)) {
-        let _ = regs.write32(reg(port, OWN), own | OWN_RELEASED);
-    }
+/// `_nv026228rm(.., 1)`: set `0xd968` bit 16. `Err(Io)` when OWN could not be read or written,
+/// so the channel may still be held.
+fn release<R: RegisterIo>(regs: &mut R, port: u32) -> Result<(), AuxError> {
+    let own = rd(regs, reg(port, OWN))?;
+    wr(regs, reg(port, OWN), own | OWN_RELEASED)
 }
 
 fn strobe<R: RegisterIo>(regs: &mut R, port: u32, ctl: u32) -> Result<(), AuxError> {
@@ -377,8 +389,24 @@ fn transact<R: RegisterIo, D: FnMut(u32)>(
         Ok(()) => transact_acquired(regs, req, rdata, delay_us),
         Err(e) => Err(e),
     };
-    release(regs, port);
-    res
+    // Released after a partial acquire too; an earlier error wins, but a transfer that
+    // completed is not reported as a success while OWN may still be held.
+    let released = release(regs, port);
+    let done = res?;
+    released.map(|()| done)
+}
+
+/// True when the error can come after the request went out on the wire, so an I2C transaction
+/// with MOT set may be open on the sink. Errors raised before the start (argument, pad, gate,
+/// acquire) are not.
+const fn may_have_started(e: &AuxError) -> bool {
+    !matches!(
+        e,
+        AuxError::InvalidArgument
+            | AuxError::PadNotAux
+            | AuxError::NotReady
+            | AuxError::AcquireTimeout
+    )
 }
 
 /// `_nv026138rm`: a read request (`nibble` in {1, 5, 9}) of `len` bytes (`1..=16`) from
@@ -513,7 +541,7 @@ pub fn read_edid_block<R: RegisterIo, D: FnMut(u32)>(
     if out.len() < BLOCK {
         return Err(AuxError::InvalidArgument);
     }
-    let w = aux_write(
+    let mut res = match aux_write(
         regs,
         port,
         wire::I2C_WRITE | wire::I2C_MOT,
@@ -521,11 +549,14 @@ pub fn read_edid_block<R: RegisterIo, D: FnMut(u32)>(
         &[offset],
         false,
         &mut *delay_us,
-    )?;
-    let mut res = if w.reply == REPLY_ACK {
-        Ok(())
-    } else {
-        Err(AuxError::HwError(w.reply << STAT_REPLY_SHIFT))
+    ) {
+        Ok(w) if w.reply == REPLY_ACK => Ok(()),
+        Ok(w) => Err(AuxError::HwError(w.reply << STAT_REPLY_SHIFT)),
+        // Rejected before it started: no I2C transaction to end.
+        Err(e) if !may_have_started(&e) => return Err(e),
+        // The write may have reached the sink (e.g. ACKed, then the closing strobe failed):
+        // it still gets the STOP below.
+        Err(e) => Err(e),
     };
     let mut got = 0usize;
     let mut misses = 0u32;

@@ -31,6 +31,10 @@ pub(crate) struct AuxSink {
     pub(crate) err_flags: u32,
     /// Replaces AUXSTAT[7:0] on ACK when set.
     pub(crate) count_override: Option<u32>,
+    /// Fails the OWN write that releases the port (bit 16 set).
+    pub(crate) fail_release: bool,
+    /// Fails the next AUXCTL write after a started transaction answered (the closing strobe).
+    pub(crate) fail_closing_strobe: bool,
     pub(crate) ctl_log: Vec<u32>,
     pub(crate) writes: Vec<(u32, u32)>,
 }
@@ -66,6 +70,8 @@ impl AuxSink {
             defers: 0,
             err_flags: 0,
             count_override: None,
+            fail_release: false,
+            fail_closing_strobe: false,
             ctl_log: Vec::new(),
             writes: Vec::new(),
         }
@@ -123,7 +129,8 @@ impl AuxSink {
                 let o = self.i2c_off;
                 let bytes: Vec<u8> = self.edid[o..o + n].to_vec();
                 self.fill_rd(&bytes);
-                self.i2c_off += n;
+                // A short reply moves the sink's cursor by the bytes it returned.
+                self.i2c_off += self.count_override.map_or(n, |c| (c as usize).min(n));
                 (0, n)
             }
             0 | 1 | 4 | 5 => (4, 0), // I2C NACK
@@ -164,13 +171,22 @@ impl RegisterIo for AuxSink {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.writes.push((offset, value));
         let p = Self::port_reg;
+        if offset == p(0x38) && value & (1 << 16) != 0 && self.fail_release {
+            return Err(NvStatus(0xffff));
+        }
+        self.writes.push((offset, value));
         if offset == p(0x24) {
             self.ctl_log.push(value);
             if value & (1 << 16) != 0 {
                 self.ctl = value;
                 self.respond(value);
+            } else if self.fail_closing_strobe
+                && self.ctl_log.len() >= 2
+                && self.ctl_log[self.ctl_log.len() - 2] & (1 << 16) != 0
+            {
+                self.fail_closing_strobe = false;
+                return Err(NvStatus(0xffff));
             } else {
                 self.ctl = value;
             }
@@ -385,6 +401,86 @@ fn defer_is_retried_twice_then_times_out() {
         ]
     );
     pad.restore(&mut s, false);
+}
+
+#[test]
+fn a_faulted_settle_readback_fails_the_acquire_at_once() {
+    let mut s = AuxSink::new();
+    s.pad_pwr = 0;
+    s.settle = 0xffff_ffff;
+    s.stat = 0x00f0_0000; // busy
+    let mut t = 0u32;
+    let mut delay = |us: u32| t += us;
+    let mut out = [0u8; 16];
+    let r = aux_read(&mut s, PORT, wire::NATIVE_READ, 0, 16, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::Io));
+    assert_eq!(t, 0, "no settle wait on a fault word");
+    assert_eq!(s.own & (1 << 16), 1 << 16, "released");
+}
+
+#[test]
+fn a_large_settle_value_is_capped() {
+    let mut s = AuxSink::new();
+    s.pad_pwr = 0;
+    s.settle = 0x00ff_ffff;
+    s.stat = 0x00f0_0000; // busy for good
+    let mut t = 0u32;
+    let mut delay = |us: u32| t += us;
+    let mut out = [0u8; 16];
+    let r = aux_read(&mut s, PORT, wire::NATIVE_READ, 0, 16, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::AcquireTimeout));
+    assert!(t <= 40_000, "waited {t} us");
+    assert!(t >= 400, "the 400 us minimum still applies");
+}
+
+#[test]
+fn a_failed_release_fails_a_completed_transfer() {
+    let mut s = AuxSink::new();
+    let mut delay = |_us: u32| {};
+    let pad = AuxPad::power_up(&mut s, PAD).unwrap();
+    s.fail_release = true;
+    let mut out = [0u8; 16];
+    let r = aux_read(&mut s, PORT, wire::NATIVE_READ, 0, 16, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::Io));
+    // An earlier transfer error is kept over the release failure.
+    s.hpd = true;
+    s.err_flags = 1;
+    let r = aux_read(&mut s, PORT, wire::NATIVE_READ, 0, 16, &mut out, &mut delay);
+    assert!(matches!(r, Err(AuxError::HwError(_))));
+    s.fail_release = false;
+    pad.restore(&mut s, false);
+}
+
+#[test]
+fn edid_offset_write_failing_after_it_started_still_sends_the_stop() {
+    let mut s = AuxSink::new();
+    let mut delay = |_us: u32| {};
+    let pad = AuxPad::power_up(&mut s, PAD).unwrap();
+    s.fail_closing_strobe = true;
+    let mut out = [0u8; 128];
+    let r = read_edid_block(&mut s, PORT, 0, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::Io), "the offset write's error is kept");
+    assert!(
+        s.ctl_log.contains(&0x0001_1100),
+        "the address-only STOP went out: {:x?}",
+        s.ctl_log
+    );
+    assert!(
+        !s.ctl_log.contains(&0x0001_500f),
+        "no read after the failed offset write"
+    );
+    pad.restore(&mut s, false);
+}
+
+#[test]
+fn edid_offset_write_rejected_before_it_started_sends_no_stop() {
+    let mut s = AuxSink::new();
+    let mut delay = |_us: u32| {};
+    s.hpd = false;
+    let mut out = [0u8; 128];
+    let r = read_edid_block(&mut s, PORT, 0, &mut out, &mut delay);
+    assert_eq!(r, Err(AuxError::NotReady));
+    assert!(s.ctl_log.is_empty(), "{:x?}", s.ctl_log);
 }
 
 #[test]
