@@ -530,6 +530,21 @@ pub(crate) fn pascal_gop_retire_head(gpu_id: u32, head: u32) -> u32 {
     left
 }
 
+/// The Core of `pci` reads an allocated state (`CHNCTL_CORE[20:16] != 0`, not a dead read).
+unsafe fn core_armed(pci: *mut c_void) -> bool {
+    let ctl = unsafe { rd32(pci, REG_PDISP_CHNCTL_CORE) };
+    ctl != u32::MAX && (ctl >> 16) & 0x1f != 0
+}
+
+/// `gop_core_in_place` holds only while the Core is still armed: a Core freed to `DEALLOC` (or
+/// unreadable) is connected cold by the next allocation. A Core handed back in place
+/// (`pascal_gop_core_handback`) stays armed and keeps the in-place connect.
+unsafe fn settle_gop_core_in_place(pci: *mut c_void, rt: &mut EvoRuntimeState) {
+    if rt.gop_core_in_place && !unsafe { core_armed(pci) } {
+        rt.gop_core_in_place = false;
+    }
+}
+
 /// GOP takeover hand-back: the Core channel is left connected as it is (no `TRASH_AND_ABORT`, no
 /// `DEALLOC`) when it is idle (`PUT == GET`) with no exception pending, and is reported
 /// released. Not stock: stock frees the Core on unload and a fresh Core alloc follows (static
@@ -2065,7 +2080,11 @@ pub(crate) unsafe fn alloc_channel(
             Err(e) => return Some(e),
         };
 
-        // A GOP-armed Core (Pascal takeover) is connected in place, not torn down first.
+        // A GOP-armed Core (Pascal takeover) is connected in place, not torn down first; only
+        // while CHNCTL still reads it armed (a Core freed to DEALLOC since is connected cold).
+        if info.is_core {
+            settle_gop_core_in_place(pci, &mut slot.rt);
+        }
         let in_place = info.is_core && slot.rt.gop_core_in_place;
         // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
         if !in_place && ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
@@ -2199,6 +2218,10 @@ pub(crate) unsafe fn alloc_channel(
             }
         }
         if !ready {
+            // A failed in-place connect is not retried in place: the Core state is unknown.
+            if in_place {
+                slot.rt.gop_core_in_place = false;
+            }
             // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
             if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma) {
                 slot.rt.unreserve_channel(ch_slot);
@@ -2247,6 +2270,8 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                         {
                             ch_quiesce_failed = true;
                             failed = true;
+                        } else if ch.chn_num == 0 {
+                            settle_gop_core_in_place(pci, &mut slot.rt);
                         }
                     }
                     i += 1;
@@ -2320,6 +2345,8 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                         ) {
                             slot_failed = true;
                             failed = true;
+                        } else if ch.chn_num == 0 {
+                            settle_gop_core_in_place(pci, &mut slot.rt);
                         }
                     }
                     i += 1;
