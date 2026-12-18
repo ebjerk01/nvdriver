@@ -1631,54 +1631,52 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
 }
 
 /// Pascal GOP takeover: heads (bit per head) the UEFI GOP drives and this driver leaves alone;
-/// KMS removes them from every connector's possible heads. 0 without a takeover. The takeover
-/// state is per driver instance (one boot display), so `gpu_id` is not used.
+/// KMS removes them from every connector's possible heads. 0 without a takeover on `gpu_id`:
+/// the takeover belongs to the one GPU whose Core the GOP left armed.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_modeset_evo_gop_heads(gpu_id: u32) -> u32 {
-    let _ = gpu_id;
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::evo_display::pascal_gop_heads()
+        crate::evo_display::pascal_gop_heads(gpu_id)
     }
     #[cfg(nv_rs_edu_guest)]
     {
+        let _ = gpu_id;
         0
     }
 }
 
 /// Pascal GOP takeover: dpy bits of the DP outputs the GOP lit, driven in place on the GOP's
-/// head (KMS offers them only the GOP's fixed mode). 0 without a takeover; `gpu_id` unused as
-/// for `nv_rs_modeset_evo_gop_heads`.
+/// head (KMS offers them only the GOP's fixed mode). 0 without a takeover on `gpu_id`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_modeset_evo_gop_dpys(gpu_id: u32) -> u32 {
-    let _ = gpu_id;
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::evo_display::pascal_gop_dpys()
+        crate::evo_display::pascal_gop_dpys(gpu_id)
     }
     #[cfg(nv_rs_edu_guest)]
     {
+        let _ = gpu_id;
         0
     }
 }
 
 /// Pascal GOP takeover: `enable != 0` leaves the Core connected in place at teardown instead of
 /// freeing it, for the next load to take over (`pascal_gop_core_handback`). Returns the GOP heads
-/// (0 without a takeover); `gpu_id` unused as for `nv_rs_modeset_evo_gop_heads`.
+/// (0 without a takeover on `gpu_id`, which then changes nothing).
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_modeset_evo_gop_handback(gpu_id: u32, enable: u32) -> u32 {
-    let _ = gpu_id;
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::evo_display::pascal_set_gop_handback(enable != 0);
-        crate::evo_display::pascal_gop_heads()
+        crate::evo_display::pascal_set_gop_handback(gpu_id, enable != 0);
+        crate::evo_display::pascal_gop_heads(gpu_id)
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = enable;
+        let _ = (gpu_id, enable);
         0
     }
 }

@@ -4273,10 +4273,57 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	u32 edid_len = 0;
 	int count = 0;
 	struct nv_rs_kms_mode_timings fixed;
+	/* A DP output a Pascal GOP lit offers only the GOP's own mode (kms_gop_fixed_mode). Its
+	 * EDID still updates the connector's EDID property and display info; its modes are not
+	 * added. */
+	bool has_fixed = nv_dev->kms_dev && nv_kms.get_fixed_mode &&
+			 nv_kms.get_fixed_mode(nv_dev->kms_dev, nv_conn->info.dpy_id, &fixed) == 0;
 
-	/* A DP output a Pascal GOP lit: only the GOP's own mode (kms_gop_fixed_mode). */
-	if (nv_dev->kms_dev && nv_kms.get_fixed_mode &&
-	    nv_kms.get_fixed_mode(nv_dev->kms_dev, nv_conn->info.dpy_id, &fixed) == 0) {
+	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
+	if (edid_buf && nv_dev->kms_dev &&
+	    nv_kms.get_edid(nv_dev->kms_dev, nv_conn->info.dpy_id,
+			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
+	    edid_len >= 128) {
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+		struct nv_rs_edid_ctx ctx = { .buf = edid_buf, .len = edid_len };
+		const struct drm_edid *drm_edid =
+			drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
+
+		drm_edid_connector_update(connector, drm_edid);
+		if (drm_edid) {
+			if (!has_fixed)
+				count = drm_edid_connector_add_modes(connector);
+			drm_edid_free(drm_edid);
+		}
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = drm_edid &&
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
+#else
+		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
+		if (!has_fixed)
+			count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio =
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
+#endif
+	} else {
+		/* A connected output may have lost its EDID since the previous probe. */
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+		drm_edid_connector_update(connector, NULL);
+#else
+		drm_connector_update_edid_property(connector, NULL);
+#endif
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = false;
+#endif
+	}
+	kfree(edid_buf);
+
+	if (has_fixed) {
 		struct drm_display_mode *mode = drm_mode_create(connector->dev);
 
 		if (!mode)
@@ -4296,48 +4343,6 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_mode_probed_add(connector, mode);
 		return 1;
 	}
-
-	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
-	if (edid_buf && nv_dev->kms_dev &&
-	    nv_kms.get_edid(nv_dev->kms_dev, nv_conn->info.dpy_id,
-			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
-	    edid_len >= 128) {
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-		struct nv_rs_edid_ctx ctx = { .buf = edid_buf, .len = edid_len };
-		const struct drm_edid *drm_edid =
-			drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
-
-		drm_edid_connector_update(connector, drm_edid);
-		if (drm_edid) {
-			count = drm_edid_connector_add_modes(connector);
-			drm_edid_free(drm_edid);
-		}
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio = drm_edid &&
-			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
-			drm_detect_monitor_audio((const struct edid *)edid_buf);
-#endif
-#else
-		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
-		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio =
-			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
-			drm_detect_monitor_audio((const struct edid *)edid_buf);
-#endif
-#endif
-	} else {
-		/* A connected output may have lost its EDID since the previous probe. */
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-		drm_edid_connector_update(connector, NULL);
-#else
-		drm_connector_update_edid_property(connector, NULL);
-#endif
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio = false;
-#endif
-	}
-	kfree(edid_buf);
 
 	if (count == 0) {
 		count = drm_add_modes_noedid(connector, 1920, 1080);
