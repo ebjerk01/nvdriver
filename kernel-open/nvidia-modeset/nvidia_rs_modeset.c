@@ -124,6 +124,7 @@ extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
 extern u32 nv_rs_modeset_evo_gop_handback(u32 gpu_id, u32 enable);
 extern int nv_rs_modeset_evo_dp_link_test(u32 gpu_id, u32 mode, u32 arg, u32 pclk_khz,
 					  u32 *out, u32 words);
+extern u32 nv_rs_modeset_evo_gop_retire_head(u32 gpu_id, u32 head);
 extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
@@ -2979,6 +2980,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		u32 h_client = dev->h_client;
 		bool root_freed = true;
 		bool evo_detach_unconfirmed = false;
+		bool gop_restore_unconfirmed = false;
 		LIST_HEAD(to_free);
 
 		if (h_client != 0U) {
@@ -2996,13 +2998,17 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				struct nv_rs_kms_head_state *ghs = &dev->heads[i];
+				bool gop_detach = false;
 
 				/* A GOP head still on one of our framebuffers (no disable commit
 				 * came): back to the boot console rather than a full detach, which
 				 * turns the GOP's SOR off. Only a confirmed restore takes the head
 				 * off our framebuffer; without one (restore off or failed) the head
 				 * stays active and goes through the detach below, and an unconfirmed
-				 * detach keeps the backing (evo_detach_unconfirmed). */
+				 * detach keeps the backing (evo_detach_unconfirmed). The Core is
+				 * handed back only when every such head was restored; a head that
+				 * was detached instead stops being a GOP head (its route and its
+				 * fixed-mode DP output are retired). */
 				if (kms_is_evo(dev) && dev->hw_channels_ready && dev->disp_bar0 &&
 				    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << i)) &&
 				    ghs->gop_surface_saved && (ghs->hw_active || ghs->gop_held_mem)) {
@@ -3016,6 +3022,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						ghs->hw_detach_pending = false;
 					} else {
 						ghs->hw_active = true;
+						gop_restore_unconfirmed = true;
+						gop_detach = true;
 					}
 				}
 				kms_audio_disable_head(dev, &dev->heads[i], false);
@@ -3025,6 +3033,14 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
+						if (gop_detach) {
+							u32 left = nv_rs_modeset_evo_gop_retire_head(
+								dev->gpu_id, (u32)i);
+
+							ghs->gop_surface_saved = false;
+							pr_info("nvidia_rs_modeset: teardown GOP head %d detached, retired (GOP heads left 0x%x)\n",
+								i, left);
+						}
 					} else {
 						if (kms_is_evo(dev))
 							evo_detach_unconfirmed = true;
@@ -3041,8 +3057,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				}
 			}
 			/* A head whose scanout is still unconfirmed must not be handed back on
-			 * an idle Core ring alone: the Core is torn down instead. */
-			if (kms_is_evo(dev) && evo_detach_unconfirmed)
+			 * an idle Core ring alone, and neither may a Core whose GOP head did not
+			 * get back to the boot console (restore off or failed, head detached):
+			 * the Core is torn down instead. */
+			if (kms_is_evo(dev) && (evo_detach_unconfirmed || gop_restore_unconfirmed))
 				(void)nv_rs_modeset_evo_gop_handback(dev->gpu_id, 0U);
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
@@ -7034,7 +7052,9 @@ static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
 	ctrl = dev->disp_bar0 + 0x1000U * (1U + head);
 	pb = &dev->win_pb[head];
 	put = &dev->win_put[head];
-	if (!nvdisp_pb_make_room(ctrl, pb, put, 256U))
+	/* 33 methods of 8 bytes each (nvdisp_pb_push1), UPDATE included: 8 + 4 (0x130..0x13c)
+	 * + 1 + 12 (0x140..0x16c) + 4 + SIZE + STORAGE + PARAMS + UPDATE = 264 bytes. */
+	if (!nvdisp_pb_make_room(ctrl, pb, put, 33U * 8U))
 		return -EBUSY;
 	(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
 	nvdisp_pb_push1(pb, put, 0x0e0U, 0x40000000U);
