@@ -1203,9 +1203,9 @@ class CudaWorkerTest(unittest.TestCase):
 
 
 class CombinedTableTest(unittest.TestCase):
-    def pair(self, stock_persistence, candidate_persistence):
-        def run(module, persistence, startup, warm):
-            driver = {"module": module, "nvrm_version": "580.1", "module_version": None, "kernel": "7.0",
+    def pair(self, stock_persistence, candidate_persistence, candidate_version="580.1"):
+        def run(module, persistence, startup, warm, version="580.1"):
+            driver = {"module": module, "nvrm_version": version, "module_version": None, "kernel": "7.0",
                       "device_name": "Test GPU", "cuda_driver_api": 12090, "persistence_mode": persistence,
                       "nvidia_persistenced": False, "gpu_state": "unknown", "compute_capability": [8, 9]}
             args = argparse.Namespace(repetitions=3, timeout=30)
@@ -1214,7 +1214,8 @@ class CombinedTableTest(unittest.TestCase):
                        for name, value in rows.items()}
             return bench.make_report(args, driver, metrics, [], None)
 
-        runs = [run("nvidia", stock_persistence, 100, 50), run("nvidia_rs", candidate_persistence, 10, 51)]
+        runs = [run("nvidia", stock_persistence, 100, 50),
+                run("nvidia_rs", candidate_persistence, 10, 51, candidate_version)]
         return [(Path("ada/test.json"), runs, 5, None)]
 
     def test_startup_rows_carry_the_persistence_note_only_when_runs_differ(self):
@@ -1228,6 +1229,19 @@ class CombinedTableTest(unittest.TestCase):
                       "disabled", text)
         same = results_table.render_combined(self.pair("enabled", "enabled"))
         self.assertNotIn("Persistence or initialization may differ", same)
+
+    def test_different_driver_versions_qualify_the_comparison(self):
+        mixed = self.pair("enabled", "enabled", "580.2")
+        summary = results_table.render(Path("."), mixed)
+        candidate = next(line for line in summary.splitlines() if "[B](" in line)
+        self.assertTrue(candidate.endswith("[B](ada/test.json) † |"))
+        self.assertIn("† A and B report different NVIDIA driver versions", summary)
+        combined = results_table.render_combined(mixed)
+        self.assertIn("(ada)</a> <sup>[1]</sup></th>", combined)
+        self.assertIn("1. Test GPU: stock and nvidia_rs report different NVIDIA driver versions", combined)
+        for text in (results_table.render(Path("."), self.pair("enabled", "enabled")),
+                     results_table.render_combined(self.pair("enabled", "enabled"))):
+            self.assertNotIn("different NVIDIA driver versions", text)
 
 
 if __name__ == "__main__":

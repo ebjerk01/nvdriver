@@ -6,7 +6,7 @@ Values are medians. Delta is nvidia_rs / stock. Bracketed numbers refer to the n
 <thead>
 <tr><th rowspan="2">Metric</th>
 <th colspan="3"><a href="ada/nvidia-rtx-500-ada-generation-laptop-gpu-20261215.json">NVIDIA RTX 500 Ada Generation Laptop GPU (ada)</a></th>
-<th colspan="3"><a href="pascal/nvidia-geforce-gtx-1060-3gb-20261215.json">NVIDIA GeForce GTX 1060 3GB (pascal)</a></th>
+<th colspan="3"><a href="pascal/nvidia-geforce-gtx-1060-3gb-20261215.json">NVIDIA GeForce GTX 1060 3GB (pascal)</a> <sup>[9]</sup></th>
 <th colspan="3"><a href="turing/nvidia-geforce-gtx-1650-20261215.json">NVIDIA GeForce GTX 1650 (turing)</a></th>
 </tr>
 <tr><th>stock</th><th>nvidia_rs</th><th>delta</th><th>stock</th><th>nvidia_rs</th><th>delta</th><th>stock</th><th>nvidia_rs</th><th>delta</th></tr>
@@ -100,3 +100,4 @@ Values are medians. Delta is nvidia_rs / stock. Bracketed numbers refer to the n
 6. partial 5/10 samples
 7. skipped: BAR1 DMA-BUF mmap not supported by this CUDA/driver
 8. LLM load times are shown but not ranked. The tool reads the model once before the timed load, but the page cache state during that load is unknown.
+9. NVIDIA GeForce GTX 1060 3GB: stock and nvidia_rs report different NVIDIA driver versions, so they used different userspace libraries, and the comparison does not isolate the kernel driver.

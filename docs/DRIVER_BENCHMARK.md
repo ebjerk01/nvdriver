@@ -88,26 +88,39 @@ other GPUs bound to the driver (listed as PCI addresses under
 `/sys/bus/pci/drivers/nvidia_rs/`, or `nvidia/` for a stock run) and open device files (`fuser -v
 /dev/nvidia*`; a `kernel mount` entry there is a bind-mounted node, not a user).
 Stop those processes, write down the PCI address of every GPU the driver holds,
-unbind each of them, then run again:
+unbind each of them, then run again. The run starts only if every unbind
+succeeded; if one fails, the loop stops, the test is not run, and the GPUs
+already unbound need the recovery steps below:
 
 ```sh
 DRV=nvidia_rs   # the driver under test: nvidia_rs, or nvidia for a stock run
 ls /sys/bus/pci/drivers/$DRV/ | grep -E '^[0-9a-f]{4}:' | tee unbound-gpus.txt
-while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/$DRV/unbind; done < unbound-gpus.txt
+(while read -r bdf; do
+   echo "$bdf" > /sys/bus/pci/drivers/$DRV/unbind || { echo "unbind failed: $bdf" >&2; exit 1; }
+ done < unbound-gpus.txt) &&
 python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
 ```
 
 If this second run is refused, nothing was unloaded and every GPU you unbound
 stays unbound. Bind each recorded address back to the same driver (`$DRV` from
-above), then let the device nodes
-follow (`nvdriver-devnodes.service` if you installed it, otherwise
-`tools/bind_dev_nodes.sh --bind`) and check them:
+above):
 
 ```sh
 while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/$DRV/bind; done < unbound-gpus.txt
-systemctl restart nvdriver-devnodes.service
+```
+
+Then check the device nodes. For nvidia_rs, let them follow the bind
+(`nvdriver-devnodes.service` if you installed it, otherwise
+`tools/bind_dev_nodes.sh --bind`):
+
+```sh
+systemctl restart nvdriver-devnodes.service   # or: tools/bind_dev_nodes.sh --bind
 nvidia-smi
 ```
+
+For a stock run (`DRV=nvidia`), the stock driver and `nvidia-modprobe` create
+the `/dev/nvidia*` nodes themselves, and the nvidia_rs node service does not
+apply. Run `nvidia-smi` and check that it lists every GPU you bound back.
 
 The reload probes the GPU again, so the driver normally binds it back; check
 with `nvidia-smi` or `/sys/bus/pci/devices/ADDRESS/driver` afterwards. Because

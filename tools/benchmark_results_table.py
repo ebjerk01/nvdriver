@@ -53,6 +53,15 @@ def read_bundles(root):
         yield path.relative_to(root), runs, effect, context
 
 
+VERSION_NOTE = ("A and B report different NVIDIA driver versions, so they used different userspace "
+                "libraries, and the comparison does not isolate the kernel driver.")
+
+
+def versions_differ(a, b):
+    left, right = (run["driver"].get("nvrm_version") for run in (a, b))
+    return left != right
+
+
 def render(root, bundles=None):
     lines = ["# Community driver benchmark results", "",
              "Each row is one capture. Values are medians. An em dash indicates a missing measurement.",
@@ -60,14 +69,17 @@ def render(root, bundles=None):
              "| GPU | Architecture | Driver | " + " | ".join(HEADLINES) +
              " | Better | Worse | Within noise | Result |",
              "| --- | --- | --- |" + " ---: |" * (len(HEADLINES) + 3) + " --- |"]
-    cache_note = False
+    cache_note = version_note = False
     for path, runs, effect, context in read_bundles(root) if bundles is None else bundles:
         try:
             counts = None
+            mismatch = False
             if len(runs) == 2:
                 rows = bench.metric_comparison(*runs, effect, context)
                 counts = bench.verdict_counts(rows)
                 cache_note |= any(verdict == "not comparable" for _, verdict in rows.values())
+                mismatch = versions_differ(*runs)
+                version_note |= mismatch
             for index, run in enumerate(runs):
                 driver = run["driver"]
                 tag = ("A", "B")[index] if counts is not None else "single"
@@ -80,10 +92,12 @@ def render(root, bundles=None):
                     cells.append(bench.human_value(stats["median"], entry["unit"]) if stats else "—")
                 cells.extend(str(counts[key]) if tag == "B" else "—"
                              for key in ("better", "worse", "within noise"))
-                cells.append(f"[{tag}]({path.as_posix()})")
+                cells.append(f"[{tag}]({path.as_posix()})" + (" †" if tag == "B" and mismatch else ""))
                 lines.append("| " + " | ".join(cells) + " |")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{root / path}: {exc}") from exc
+    if version_note:
+        lines.extend(("", f"† {VERSION_NOTE}"))
     if cache_note:
         lines.extend(("", f"*{bench.escape_md(bench.LLM_LOAD_CACHE_NOTE)}*"))
     return "\n".join(lines) + "\n"
@@ -144,8 +158,8 @@ def render_combined(bundles):
 
     cases = {name: case for group in bench.GROUPS.values() for case in group for name in bench.metric_names(case)}
     lines.extend(("<table>", "<thead>", '<tr><th rowspan="2">Metric</th>'))
-    for arch, model, path, *_ in pairs:
-        lines.append(f'<th colspan="3"><a href="{quote(path.as_posix())}">{escape(model)} ({arch})</a></th>')
+    # Filled in after the rows so the version notes follow the per-cell notes.
+    header = len(lines)
     lines.extend(("</tr>", "<tr>" + "<th>stock</th><th>nvidia_rs</th><th>delta</th>" * len(pairs) + "</tr>",
                   "</thead>"))
     for title, members in bench.group_metrics(names):
@@ -187,6 +201,14 @@ def render_combined(bundles):
             lines.append(f'<tr><td colspan="{1 + 3 * len(pairs)}"><em>{escape(" ".join(DISCLAIMER))}</em></td></tr>')
         lines.append("</tbody>")
     lines.append("</table>")
+    headings = []
+    for arch, model, path, stock, candidate, _ in pairs:
+        marker = ""
+        if versions_differ(stock, candidate):
+            note = f"{model}: " + VERSION_NOTE.replace("A and B", "stock and nvidia_rs")
+            marker = f" <sup>[{notes.setdefault(note, len(notes) + 1)}]</sup>"
+        headings.append(f'<th colspan="3"><a href="{quote(path.as_posix())}">{escape(model)} ({arch})</a>{marker}</th>')
+    lines[header:header] = headings
     if notes:
         lines.extend(("", "## Notes", ""))
         lines.extend(f"{index}. {escape(bench.escape_md(reason))}" for reason, index in notes.items())
