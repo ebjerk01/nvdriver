@@ -536,6 +536,12 @@ class LlmTrustTest(unittest.TestCase):
                 (dest / "bin").mkdir(parents=True, exist_ok=True)
                 (dest / "bin" / name).touch(mode=0o755)
             (dest / "source.json").write_text("{}")
+            # Set the modes explicitly: under umask 002 the tree would be group
+            # writable and rebuilt instead of reused.
+            for path, mode in ((dest, 0o755), (dest / "bin", 0o755), (dest / "source.json", 0o644),
+                               (dest / "bin" / "llama-bench", 0o755),
+                               (dest / "bin" / "llama-completion", 0o755)):
+                path.chmod(mode)
             options = {"cache_dir": cache, "staging_dir": cache, "offline": True}
             self.assertEqual(llm.build_cuda({"compute_capability": (7, 0)}, options, Mock(), Mock()).origin,
                              "cuda-source")
