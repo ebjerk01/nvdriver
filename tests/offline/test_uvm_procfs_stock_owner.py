@@ -94,8 +94,7 @@ static void record(enum call call) { assert(ncalls < 4); calls[ncalls++] = call;
 static int register_module_notifier(struct notifier_block *nb) { assert(nb == &nv_rs_uvm_proc_module_nb); record(REGISTER_NB); return 0; }
 static int unregister_module_notifier(struct notifier_block *nb) { assert(nb == &nv_rs_uvm_proc_module_nb); record(UNREGISTER_NB); return 0; }
 static int misc_register(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); record(MISC_REGISTER); return misc_result; }
-static bool uvm_sysfs_compat, uvm_disable_hmm;
-#define pr_notice(...) ((void)0)
+static bool uvm_sysfs_compat;
 static unsigned nv_rs_device_file_initial_mode(void) { return 0666; }
 static unsigned nv_rs_uvm_module_config(void) { return 0; }
 static void nv_rs_uvm_set_module_config(unsigned bits) { (void)bits; }

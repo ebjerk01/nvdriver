@@ -266,6 +266,7 @@ static struct miscdevice nv_rs_uvm_device;
 static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); }
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
+static void nv_rs_uvm_hmm_orphans_free(void) { }
 /* nv_rs_uvm_node_cleanup releases the GPU in this slot (its last retain). */
 static u32 exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
 static void nv_rs_uvm_node_cleanup(void)
@@ -475,6 +476,11 @@ static void mmput(struct mm_struct *mm) { (void)mm; abort(); }
 static void mmgrab(struct mm_struct *mm) { (void)mm; abort(); }
 static bool nv_rs_uvm_file_is_mm(const void *file) { (void)file; return false; }
 static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return false; }
+/* only a UVM_INITIALIZE that binds an mm gets here */
+#define pr_warn_ratelimited(...) ((void)0)
+static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
+static int nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; abort(); }
+static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
 static void *kvmalloc(size_t size, int flags) { (void)flags; return malloc(size); }
@@ -676,6 +682,11 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
                 "struct rw_semaphore { int unused; };",
+                "struct list_head { struct list_head *next, *prev; };",
+                "typedef struct { int unused; } spinlock_t;",
+                "typedef struct { int unused; } wait_queue_head_t;",
+                "static void spin_lock(spinlock_t *lock) { (void)lock; }",
+                "static void spin_unlock(spinlock_t *lock) { (void)lock; }",
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),
