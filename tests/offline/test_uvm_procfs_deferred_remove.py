@@ -69,6 +69,7 @@ static void atomic64_set(atomic64_t *v, s64 value) { v->counter = value; }
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define EINVAL 22
 #define ENOMEM 12
+#define ERESTARTSYS 512
 #define NUMA_NO_NODE (-1)
 #define NOTIFY_DONE 0
 #define S_IFDIR 0040000
@@ -100,6 +101,14 @@ static void mutex_lock(struct mutex *lock)
     locked = true;
 }
 static int mutex_lock_interruptible(struct mutex *lock) { mutex_lock(lock); return 0; }
+static int mutex_trylock(struct mutex *lock)
+{
+    assert(lock == &nv_rs_uvm_lock && !locked);
+    if (pthread_mutex_trylock(&lock->m))
+        return 0;
+    locked = true;
+    return 1;
+}
 static void mutex_unlock(struct mutex *lock)
 {
     assert(lock == &nv_rs_uvm_lock && locked);
@@ -251,7 +260,7 @@ static int unregister_module_notifier(struct notifier_block *nb)
     return 0;
 }
 static void sysfs_remove_link(struct kobject *dir, const char *name) { (void)dir; (void)name; }
-static void nv_rs_uvm_fault_poll_stop(void) {}
+static void nv_rs_uvm_fault_poll_shutdown(void) {}
 struct miscdevice { int unused; };
 static struct miscdevice nv_rs_uvm_device;
 static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); }
@@ -455,11 +464,17 @@ IOCTL_FIXTURE = r"""
 #define GFP_KERNEL_ACCOUNT 0
 #define EBADFD 77
 #define EFAULT 14
-#define ERESTARTSYS 512
 #define pr_info_ratelimited(...) ((void)0)
 struct file_operations { int unused; };
 static const struct file_operations nv_rs_uvm_fops;
 struct file { void *private_data; const struct file_operations *f_op; };
+struct mm_struct { int unused; };
+static struct { struct mm_struct *mm; } *current = &(__typeof__(*current)){ 0 };
+static bool mmget_not_zero(struct mm_struct *mm) { (void)mm; abort(); }
+static void mmput(struct mm_struct *mm) { (void)mm; abort(); }
+static void mmgrab(struct mm_struct *mm) { (void)mm; abort(); }
+static bool nv_rs_uvm_file_is_mm(const void *file) { (void)file; return false; }
+static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return false; }
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
 static void *kvmalloc(size_t size, int flags) { (void)flags; return malloc(size); }
@@ -502,12 +517,12 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
 static unsigned registrations;
 static int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length, bool mm_same,
-                                void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
-                                bool rm_lock_held)
+                                void *mm_other, bool mm_live,
+                                struct nv_rs_external_map_diagnostic *diagnostic, bool rm_lock_held)
 {
     u32 slot = block[0];
 
-    (void)file; (void)mm_same; (void)mm_other; (void)diagnostic;
+    (void)file; (void)mm_same; (void)mm_other; (void)mm_live; (void)diagnostic;
     assert(command == NV_RS_UVM_REGISTER_GPU && length == REGISTER_PARAMS);
     assert(rm_lock_held && locked && rm_locked);
     registrations++;
@@ -610,6 +625,7 @@ int main(void)
 def procfs_program(source):
     return (
         FIXTURE,
+        function(source, "nv_rs_uvm_lock_with_node"),
         define(source, "NV_RS_UVM_PROCFS_SLOTS"),
         definition(source, r"(?m)^static u32 nv_rs_uvm_proc_deferred_from = .*;$",
                    "nv_rs_uvm_proc_deferred_from"),
@@ -656,8 +672,10 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MAP_EXTERNAL_ALLOCATION"),
                 struct(source, "nv_rs_external_map_diagnostic"),
                 define(source, "NV_RS_UVM_REGISTER_GPU"),
+                define(source, "NV_RS_UVM_INITIALIZE"),
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
+                "struct rw_semaphore { int unused; };",
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),

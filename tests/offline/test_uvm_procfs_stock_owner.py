@@ -88,13 +88,17 @@ static unsigned ncalls;
 static int misc_result;
 struct notifier_block { int unused; };
 static struct notifier_block nv_rs_uvm_proc_module_nb;
-struct miscdevice { int unused; };
+struct miscdevice { unsigned mode; };
 static struct miscdevice nv_rs_uvm_device;
 static void record(enum call call) { assert(ncalls < 4); calls[ncalls++] = call; }
 static int register_module_notifier(struct notifier_block *nb) { assert(nb == &nv_rs_uvm_proc_module_nb); record(REGISTER_NB); return 0; }
 static int unregister_module_notifier(struct notifier_block *nb) { assert(nb == &nv_rs_uvm_proc_module_nb); record(UNREGISTER_NB); return 0; }
 static int misc_register(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); record(MISC_REGISTER); return misc_result; }
-static bool uvm_sysfs_compat;
+static bool uvm_sysfs_compat, uvm_disable_hmm;
+#define pr_notice(...) ((void)0)
+static unsigned nv_rs_device_file_initial_mode(void) { return 0666; }
+static unsigned nv_rs_uvm_module_config(void) { return 0; }
+static void nv_rs_uvm_set_module_config(unsigned bits) { (void)bits; }
 static bool nv_rs_sysfs_nvidia_uvm_linked, nv_rs_uvm_proc_module_nb_registered;
 static bool nv_rs_rmapi_owns_standard_nodes(void) { return true; }
 static int sysfs_create_link_nowarn(struct kobject *dir, struct kobject *target, const char *name)
