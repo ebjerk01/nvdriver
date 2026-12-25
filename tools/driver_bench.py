@@ -666,7 +666,7 @@ def describe_reason(problem):
         "module_params_unverified": "cannot verify the running parameters or modprobe supplies additional options. Skip the module cycle",
         "module_params_changed": "the reloaded module has different parameters than the one unloaded",
         "module_load_blocked": "`modprobe --show-depends` shows that modprobe would run an install command that loads nothing (for example a bring-up `install nvidia_rs /bin/false` block) instead of the module, so neither the reload nor the recovery command could restore the driver. The test needs a configuration in which modprobe inserts the module; otherwise unload and load it by hand",
-        "module_loader_unverified": "cannot confirm that modprobe would insert the module again after the unload: `modprobe --show-depends` failed or did not list the module, or the configuration runs a custom install command in its place. The tool does not time a custom install command; unload and load the module by hand to measure it",
+        "module_loader_unverified": "cannot verify the reload plan. Check `modprobe --show-depends` for a missing target, a dependency that is not already live, or an install command. The tool does not time a custom install command; unload and load the module by hand to measure it",
         "missing_device_node": "no /dev/nvidiactl. Check the loaded driver and GPU device nodes",
         "bar1_unsupported": "BAR1 DMA-BUF mmap not supported by this CUDA/driver",
     }
@@ -1058,12 +1058,18 @@ def module_loader(module):
         action, _, rest = line.strip().partition(" ")
         if action == "insmod" and (fields := rest.split()):
             image = Path(fields[0])
-            stem = re.sub(r"\.ko(\.\w+)?$", "", image.name)
-            if stem.replace("-", "_") == name:
+            match = re.fullmatch(r"([\w-]+)\.ko(?:\.(?:xz|gz|zst))?", image.name)
+            if not image.is_absolute() or not match:
+                return None
+            planned = match[1].replace("-", "_")
+            if planned == name:
                 # Even an unset sysfs value can acquire an override from modprobe.d.
                 if len(fields) != 1:
                     return "options"
                 images.append(image)
+            elif read_optional(MODULE_ROOT / planned / "initstate") != "live":
+                # A new soft dependency can probe devices outside the target's PCI selector.
+                return None
         elif action == "install":
             commands.append(rest)
         elif action != "builtin":
@@ -1071,7 +1077,7 @@ def module_loader(module):
     # An install command anywhere in the plan, for example on a soft
     # dependency, also runs during the reload, so it refuses the cycle too.
     if not commands:
-        return images[0] if len(images) == 1 and images[0].is_absolute() else None
+        return images[0] if len(images) == 1 else None
     for command in commands:
         try:
             words = shlex.split(command)

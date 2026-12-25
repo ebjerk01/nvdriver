@@ -164,9 +164,12 @@ nothing, what the reload would do, so install patterns, soft dependencies and
 aliases resolve the way they will for the reload. It must list an `insmod` of
 the target module without any configured options. Even an unset parameter
 could otherwise acquire a new value at load time. Options on the target's
-`insmod` line stop the unload (`module_params_unverified`). This check
-does not apply to options on dependency lines. Keep the module
-files and configuration unchanged throughout the test.
+`insmod` line stop the unload (`module_params_unverified`). Every other
+`insmod` in the plan must name a module whose `/sys/module/NAME/initstate`
+already reads `live`. A new dependency could probe GPUs outside the target's
+PCI selector, so missing or transitional state stops the cycle
+(`module_loader_unverified`). Keep dependencies loaded and module files and
+configuration unchanged throughout the test.
 If it shows an install command that loads nothing instead, such as
 a bring-up block `install nvidia_rs /bin/false` or `install nvidia* /bin/false`
 (which still lets `insmod` load the module by hand), neither the reload nor the

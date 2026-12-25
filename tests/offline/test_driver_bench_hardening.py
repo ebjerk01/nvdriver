@@ -53,12 +53,15 @@ class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
               ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False,
               installed_id=b"id", enforce="N", lockdown="[none] integrity confidentiality",
-              secure_boot=None, missing_tool=None):
+              secure_boot=None, missing_tool=None, drm_state="live"):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "module"
             (root / "nvidia_rs" / "holders").mkdir(parents=True)
+            if drm_state is not None:
+                (root / "drm").mkdir()
+                (root / "drm/initstate").write_text(drm_state + "\n")
             for path, state in ((root / "module/parameters/sig_enforce", enforce),
                                 (root.parent / "kernel/security/lockdown", lockdown)):
                 if state is not None:
@@ -144,8 +147,10 @@ class ModuleCycleTest(unittest.TestCase):
     def test_build_note_comes_from_the_planned_image(self):
         image = Path("/lib/modules/nvidia_rs.ko.zst")
         plan = f"insmod /lib/modules/drm.ko\ninsmod {image}\n"
-        with patch.object(bench, "command_output", return_value=plan):
+        with (patch.object(bench, "command_output", return_value=plan),
+              patch.object(bench, "read_optional", return_value="live") as read):
             self.assertEqual(bench.module_loader("nvidia_rs"), image)
+            read.assert_called_once_with(bench.MODULE_ROOT / "drm/initstate")
 
         def extract(argv, timeout, *, stdout=None):
             if stdout is not None:
@@ -354,6 +359,16 @@ class ModuleCycleTest(unittest.TestCase):
                                                 show_depends=show_depends)
                 self.assertIsNone(problem)
                 self.assertEqual(run.call_count, 2)
+
+    def test_cycle_cannot_introduce_a_driver_through_a_soft_dependency(self):
+        dependency = "insmod /lib/modules/drm.ko.xz\n"
+        for state in (None, "coming", "going"):
+            for plan in (dependency + INSMOD_NVIDIA_RS, INSMOD_NVIDIA_RS + dependency):
+                with self.subTest(state=state, plan=plan):
+                    trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC"] * 2,
+                                                         show_depends=plan, drm_state=state)
+                    run.assert_not_called()
+                    self.assertEqual((trials, problem["code"]), ([], "module_loader_unverified"))
 
     def test_cycle_reports_loader_refusals_before_the_use_count(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1",
