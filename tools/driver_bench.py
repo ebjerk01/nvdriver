@@ -30,9 +30,11 @@ import cuda_driver_bench as cuda
 import driver_bench_llm as llm
 import driver_bench_share as share
 from evidence_json import loads
+from install_preflight import secure_boot
 
 MODULES = ("nvidia", "nvidia_rs")
 MODULE_ROOT = Path("/sys/module")
+DECOMPRESSORS = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}
 SCRIPT = Path(__file__).resolve()
 SCHEMA = 1
 TOOL_VERSION = "3"
@@ -655,6 +657,7 @@ def describe_reason(problem):
         "cuda_drain_failed": "CUDA context could not drain queued work",
         "module_ambiguous": "the originally selected module is no longer the only active driver",
         "module_identity_unverified": "cannot confirm that the installed module is the running build",
+        "module_signature_policy": "cannot rule out enforced module signatures, lockdown or Secure Boot. Skip the module cycle",
         "module_not_loaded": "modprobe exited successfully but the module is not loaded",
         "module_build_changed": "the reloaded module is a different build than the one unloaded",
         "module_params_unverified": "cannot read the module's current parameters, so it cannot be reloaded with the same ones",
@@ -993,12 +996,29 @@ def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
 
+def permissive_module_policy():
+    # A module can lose its signature without changing the ELF build ID.
+    sys_root = MODULE_ROOT.parent
+    try:
+        if read_optional(MODULE_ROOT / "module/parameters/sig_enforce") != "N":
+            return False
+        if "[none]" not in (read_optional(sys_root / "kernel/security/lockdown") or "").split():
+            return False
+        try:
+            (sys_root / "firmware/efi").stat()
+        except FileNotFoundError:
+            return True
+        return secure_boot(sys_root)["state"] == "disabled"
+    except (OSError, UnicodeError):
+        return False
+
+
 def installed_build_id(image):
     """Read the same raw ELF note that the running kernel exposes in sysfs."""
     try:
         with tempfile.TemporaryDirectory() as directory:
             if image.suffix != ".ko":
-                tool = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}.get(image.suffix)
+                tool = DECOMPRESSORS.get(image.suffix)
                 if not tool:
                     return None
                 raw = Path(directory) / "module.ko"
@@ -1081,8 +1101,9 @@ def module_cycle(args, module):
         return [], error("root_required", "--module-cycle")
     if not getattr(args, "yes", False):
         return [], error("confirmation_required", "--module-cycle")
-    if not all(shutil.which(tool) for tool in ("rmmod", "modprobe", "modinfo")):
-        return [], error("tool_missing", "rmmod/modprobe/modinfo")
+    for tool in ("rmmod", "modprobe", "modinfo", "objcopy"):
+        if not shutil.which(tool):
+            return [], error("tool_missing", tool)
     if loaded_module() != module:
         return [], error("module_ambiguous", "module cycle")
     try:
@@ -1108,8 +1129,13 @@ def module_cycle(args, module):
         return [], error("module_load_blocked", "module cycle")
     if not isinstance(loader, Path):
         return [], error("module_loader_unverified", "module cycle")
+    tool = DECOMPRESSORS.get(loader.suffix)
+    if tool and not shutil.which(tool):
+        return [], error("tool_missing", tool)
     if installed_build_id(loader) != build_id:
         return [], error("module_identity_unverified", "module cycle")
+    if not permissive_module_policy():
+        return [], error("module_signature_policy", "module cycle")
     trials = []
     interrupted = False
 

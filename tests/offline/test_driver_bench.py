@@ -584,6 +584,7 @@ class DriverBenchTest(unittest.TestCase):
                       patch.object(bench, "running_build_id", return_value=b"id"),
                       patch.object(bench, "live_parameters", return_value=[]),
                       patch.object(bench, "module_loader", return_value=Path("/lib/modules/nvidia.ko")),
+                      patch.object(bench, "permissive_module_policy", return_value=True),
                       patch.object(bench, "installed_build_id", return_value=b"id"),
                       patch.object(bench, "health_problem", return_value=None),
                       patch.object(bench, "check_health", side_effect=[None, post_unload]),

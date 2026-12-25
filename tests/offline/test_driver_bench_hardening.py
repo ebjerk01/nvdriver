@@ -52,12 +52,22 @@ def fake_modprobe(directory, show_depends):
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
               ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False,
-              installed_id=b"id"):
+              installed_id=b"id", enforce="N", lockdown="[none] integrity confidentiality",
+              secure_boot=None, missing_tool=None):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "module"
             (root / "nvidia_rs" / "holders").mkdir(parents=True)
+            for path, state in ((root / "module/parameters/sig_enforce", enforce),
+                                (root.parent / "kernel/security/lockdown", lockdown)):
+                if state is not None:
+                    path.parent.mkdir(parents=True)
+                    path.write_text(state + "\n")
+            if secure_boot is not None:
+                efi = root.parent / "firmware/efi/efivars"
+                efi.mkdir(parents=True)
+                (efi / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(secure_boot)
             pci = root / "nvidia_rs/drivers/pci:nvidia_rs"
             if bound is not None:
                 pci.mkdir(parents=True)
@@ -66,7 +76,7 @@ class ModuleCycleTest(unittest.TestCase):
             if refcnt is not None:
                 (root / "nvidia_rs" / "refcnt").write_text(refcnt + "\n")
             with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
-                  patch.object(bench.shutil, "which", return_value=True),
+                  patch.object(bench.shutil, "which", side_effect=lambda name: name != missing_tool),
                   patch.object(bench, "loaded_module", side_effect=loaded),
                   patch.object(bench, "running_build", side_effect=running),
                   patch.object(bench, "installed_build", return_value=installed),
@@ -113,6 +123,23 @@ class ModuleCycleTest(unittest.TestCase):
                                                      installed_id=installed_id)
                 run.assert_not_called()
                 self.assertEqual((trials, problem["code"]), ([], "module_identity_unverified"))
+
+    def test_signature_policy_must_be_known_and_permissive_before_unload(self):
+        for state in (dict(enforce="Y"), dict(enforce=None), dict(lockdown=None),
+                      dict(lockdown="none [integrity] confidentiality"),
+                      dict(secure_boot=bytes(4) + b"\x01"), dict(secure_boot=b"")):
+            with self.subTest(**state):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC"] * 2, **state)
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"]), ([], "module_signature_policy"))
+
+    def test_missing_build_id_tool_is_named_before_unload(self):
+        for tool in ("objcopy", "zstd"):
+            with self.subTest(tool=tool):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC"] * 2,
+                                                     missing_tool=tool, secure_boot=bytes(5))
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"], problem["operation"]), ([], "tool_missing", tool))
 
     def test_build_note_comes_from_the_planned_image(self):
         image = Path("/lib/modules/nvidia_rs.ko.zst")
@@ -465,6 +492,7 @@ class ModuleCycleTest(unittest.TestCase):
             (root / "nvidia/refcnt").write_text("0\n")
             with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
                   patch.object(bench.shutil, "which", return_value=True),
+                  patch.object(bench, "permissive_module_policy", return_value=True),
                   patch.object(bench, "loaded_module", side_effect=["nvidia", None]),
                   patch.object(bench, "running_build", return_value="A"),
                   patch.object(bench, "installed_build", return_value="A"),

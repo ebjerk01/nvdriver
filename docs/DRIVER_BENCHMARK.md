@@ -80,6 +80,13 @@ ls -l "/sys/module/$DRV/holders/"
 fuser -v /dev/nvidia*
 ```
 
+Skip the module test if the guest enforces module signatures, lockdown or
+Secure Boot. A matching build ID cannot prove the signature is trusted or
+even present. The test refuses to unload unless `sig_enforce` reads `N`,
+`/sys/kernel/security/lockdown` selects `[none]` and, on EFI guests, the
+SecureBoot variable is readable and disabled. Other policy or file errors
+can still prevent a reload. Keep a known working module available for recovery.
+
 PCI addresses such as `0000:01:00.0` identify bound devices, even when
 `refcnt` is zero. A `kernel mount` entry from `fuser` can be a bind-mounted
 device node. Skip the test if you cannot account for every device and user.
@@ -228,7 +235,9 @@ files you own. An archive is extracted from a private copy made while it is
 hashed, never by reopening the cache entry after it was verified.
 Both inference commands and any CUDA retry use the same private copy of
 the model. The recorded digest covers that copy, including all shards for
-a local model. The worker's staging directory is removed after the run.
+a local model. The tool attempts to remove the worker's staging directory
+after the run. If it warns of a `cleanup_error`, check for leftover `.worker-*`
+directories and remove them only after the worker has stopped.
 Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
 archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful

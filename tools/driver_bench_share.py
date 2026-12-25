@@ -199,7 +199,7 @@ def scrub(run, cases, names, operations, secrets):
         "bar1_unsupported", "unsupported", "timeout", "interrupted", "libcuda_unavailable",
         "kernel_health", "blocked_driver_task", "health_check_failed", "no_result",
         "llm_failed", "llm_skipped", "suite_stopped", "opt_in_required", "tool_missing",
-        "module_has_holders", "module_in_use", "module_unloaded", "module_identity_unverified",
+        "module_has_holders", "module_in_use", "module_unloaded", "module_identity_unverified", "module_signature_policy",
         "module_not_loaded", "module_build_changed", "module_params_unverified", "module_params_changed", "module_load_blocked", "module_loader_unverified", "cold_tool_target", "cuda_drain_failed", "root_required", "confirmation_required", "module_ambiguous",
         "missing_device_node", "module_unidentified", "module_mismatch", "user_skipped",
         "missing_symbol", "null_pointer", "incorrect_data", "gpu_unavailable",
