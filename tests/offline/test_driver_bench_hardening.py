@@ -381,6 +381,12 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, run, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command)
         self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
                          ("timeout", "unconfirmed", "nvidia_rs"))
+        self.assertEqual(problem["original_srcversion"], "ABC")
+        self.assertEqual(problem["original_build_id_note"], b"id".hex())
+        report = self.module_run(problem)
+        self.assertEqual(report["stop"]["original_build_id_note"], b"id".hex())
+        shared = share.scrub(report, set(), set(), set(), [])
+        self.assertFalse({"original_srcversion", "original_build_id_note", "parameters"} & shared["stop"].keys())
         self.assertEqual(run.call_count, 2)
         for text in (stderr, bench.describe(problem)):
             self.assertNotIn("modprobe nvidia_rs", text)

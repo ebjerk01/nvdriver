@@ -173,6 +173,9 @@ If `rmmod` or `modprobe` times out, the kernel may still be processing the
 request. The recorded driver state is a snapshot. Wait for the original
 operation to finish before attempting recovery. Check which module is loaded,
 its `srcversion`, build-id, parameters and PCI bindings before using it.
+The private failure record includes `original_srcversion` and `original_build_id_note`
+(the complete `/sys/module/MODULE/notes/.note.gnu.build-id` in hex) from before
+the unload. The sharing tool removes both fields and the module parameters.
 Do not start a second load while the first operation might still be running.
 
 For a completed operation that leaves the module absent, the tool prints a

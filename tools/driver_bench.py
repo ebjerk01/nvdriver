@@ -1091,7 +1091,9 @@ def module_cycle(args, module):
         interrupted = True
 
     def failed(problem):
-        return trials, reload_failure(problem, module, parameters)
+        failure = reload_failure(problem, module, parameters)
+        failure.update(original_srcversion=build, original_build_id_note=build_id.hex())
+        return trials, failure
 
     # An interrupt during rmmod must leave time to reload a removed module.
     # A timed-out command or failed health check still ends the cycle.
