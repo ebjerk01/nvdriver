@@ -138,9 +138,10 @@ Before unloading, the test requires that `modinfo` reports the same
 build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
 current parameters under `/sys/module/MODULE/parameters` can be read and passed
 back to `modprobe` (a module with an unreadable or unquotable value is refused,
-unset values are omitted, and empty `pci_target` and `sriov_bdfs` values are
-passed back as `pci_target=` and `sriov_bdfs=` to preserve the disabled
-settings). Status-only parameters such as
+unset values are omitted). Empty `pci_target`, `sriov_bdfs` and `nvidia_rs`
+per-device `*_map` settings are passed back as `name=` so that `modprobe.d`
+cannot restore device bindings or overrides that were disabled at runtime.
+Status-only parameters such as
 `sriov_reveal_armed` are not passed back.
 
 The test also asks `modprobe --show-depends MODULE`, a dry run that loads
