@@ -654,7 +654,7 @@ def describe_reason(problem):
         "tool_missing": f"{problem['operation']} is not installed",
         "module_has_holders": "other kernel modules depend on the active module",
         "module_in_use": "the driver still has a bound device or an active reference. In an idle test guest, stop users and unbind the GPU first",
-        "root_required": "--module-cycle requires root",
+        "root_required": "checking the module reload plan requires root",
         "confirmation_required": "--module-cycle requires --yes",
         "cold_tool_target": "cannot resolve the GPU before timing. Pass --pci-bdf for this cold capture",
         "cuda_drain_failed": "CUDA context could not drain queued work",
@@ -1103,50 +1103,59 @@ def was_interrupted(problem):
     return bool(problem and (problem["code"] == "interrupted" or problem.get("interrupted") is True))
 
 
-def module_cycle(args, module):
-    if not args.module_cycle:
-        return [], error("opt_in_required", "--module-cycle")
+def module_reload_plan(module):
+    """Check the loader while devices can still be bound. Never unload here."""
     if os.geteuid() != 0:
-        return [], error("root_required", "--module-cycle")
-    if not getattr(args, "yes", False):
-        return [], error("confirmation_required", "--module-cycle")
+        return None, error("root_required", "module check")
     for tool in MODULE_TOOLS:
         if not shutil.which(tool):
-            return [], error("tool_missing", tool)
+            return None, error("tool_missing", tool)
     if loaded_module() != module:
-        return [], error("module_ambiguous", "module cycle")
+        return None, error("module_ambiguous", "module cycle")
     try:
         blocked = health_problem()
         if blocked:
-            return [], blocked
+            return None, blocked
         if any((MODULE_ROOT / module / "holders").iterdir()):
-            return [], error("module_has_holders", "module cycle")
+            return None, error("module_has_holders", "module cycle")
     except (OSError, subprocess.TimeoutExpired):
-        return [], error("health_check_failed", "module cycle")
+        return None, error("health_check_failed", "module cycle")
     # modprobe loads by name. Unload only if that name resolves to the running build.
     build = running_build(module)
     build_id = running_build_id(module)
     if not build or not build_id or installed_build(module) != build:
-        return [], error("module_identity_unverified", "module cycle")
+        return None, error("module_identity_unverified", "module cycle")
     parameters = live_parameters(module)
     if parameters is None:
-        return [], error("module_params_unverified", "module cycle")
+        return None, error("module_params_unverified", "module cycle")
     # Unload only if modprobe would insert the module again, not run a command
     # in its place. A custom install command is not timed.
     loader = module_loader(module)
     if loader == "options":
-        return [], error("module_params_unverified", "module cycle")
+        return None, error("module_params_unverified", "module cycle")
     if loader == "blocked":
-        return [], error("module_load_blocked", "module cycle")
+        return None, error("module_load_blocked", "module cycle")
     if not isinstance(loader, Path):
-        return [], error("module_loader_unverified", "module cycle")
+        return None, error("module_loader_unverified", "module cycle")
     tool = DECOMPRESSORS.get(loader.suffix)
     if tool and not shutil.which(tool):
-        return [], error("tool_missing", tool)
+        return None, error("tool_missing", tool)
     if installed_build_id(loader) != build_id:
-        return [], error("module_identity_unverified", "module cycle")
+        return None, error("module_identity_unverified", "module cycle")
     if not permissive_module_policy():
-        return [], error("module_signature_policy", "module cycle")
+        return None, error("module_signature_policy", "module cycle")
+    return (build, build_id, parameters), None
+
+
+def module_cycle(args, module):
+    if not args.module_cycle:
+        return [], error("opt_in_required", "--module-cycle")
+    if not getattr(args, "yes", False):
+        return [], error("confirmation_required", "--module-cycle")
+    plan, problem = module_reload_plan(module)
+    if problem:
+        return [], problem
+    build, build_id, parameters = plan
     print(f"WARNING: {MODULE_SCOPE}", file=sys.stderr, flush=True)
     trials = []
     interrupted = False
@@ -1740,6 +1749,8 @@ def parse_args(argv):
     parser.add_argument("--list", action="store_true", help="list tests and exit without opening a GPU")
     parser.add_argument("--json", action="store_true", help="print the --list catalogue as JSON")
     modes = parser.add_subparsers(dest="mode")
+    check = modes.add_parser("check-module", help="check the reload plan before unbinding, without unloading")
+    check.add_argument("module", choices=MODULES)
     capture = modes.add_parser("run", help="run tests and save a JSON capture",
                                epilog="Tests:\n" + test_list() + "\n\n" + AGENT_HELP,
                                formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1808,7 +1819,7 @@ def parse_args(argv):
     if args.json:
         parser.error("--json requires --list")
     if args.mode is None:
-        parser.error("choose run, compare or report, or use --list")
+        parser.error("choose run, check-module, compare or report, or use --list")
     if args.mode in ("compare", "report") and (not math.isfinite(args.min_effect) or args.min_effect < 0):
         parser.error("--min-effect must be a finite, nonnegative percentage")
     if args.mode == "run":
@@ -1869,6 +1880,13 @@ def main(argv=None):
         print(json.dumps(test_catalogue(), indent=2) if args.json else test_list())
         return 0
     try:
+        if args.mode == "check-module":
+            _, problem = module_reload_plan(args.module)
+            if problem:
+                print(f"driver_bench: {problem['code']}: {describe(problem)}", file=sys.stderr)
+                return 1
+            print("Reload plan checked. PCI bindings and active references are checked separately at unload.")
+            return 0
         if args.mode == "compare":
             print(compare(loads(args.a.read_text()), loads(args.b.read_text()), args.min_effect), end="")
             return 0

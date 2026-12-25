@@ -106,6 +106,17 @@ Keep the record accessible if the guest stops. A timeout, interrupted process
 or full disk can leave you without a final report. Pass `--yes` only once
 you have this record.
 
+With the devices still bound, check the reload plan as root:
+
+```sh
+python3 tools/driver_bench.py check-module "$DRV"
+```
+
+Stop if the check fails. It verifies the module identity, loader configuration,
+parameters and signature policy without unloading the module. A successful
+check cannot guarantee a later reload. The cycle repeats these checks and
+also requires no bound devices and a zero reference count.
+
 Unbind the devices individually. If an unbind fails, stop and
 recover the devices already unbound. For example, in a guest with just one
 GPU at `0000:01:00.0`, as root:
@@ -113,7 +124,7 @@ GPU at `0000:01:00.0`, as root:
 ```sh
 bdf=0000:01:00.0
 echo "$bdf" > "/sys/bus/pci/drivers/$DRV/unbind" &&
-    python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf "$bdf" --out module.json
+    python3 tools/driver_bench.py run --module-cycle --yes --expect-module "$DRV" --pci-bdf "$bdf" --out module.json
 ```
 
 If the test refuses to start before unloading, first confirm the same module

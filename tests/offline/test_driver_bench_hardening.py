@@ -53,7 +53,7 @@ class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
               ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False,
               installed_id=b"id", enforce="N", lockdown="[none] integrity confidentiality",
-              secure_boot=None, missing_tool=None, drm_state="live"):
+              secure_boot=None, missing_tool=None, drm_state="live", check_only=False):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +91,10 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "check_health", side_effect=health, return_value=None),
                   patch.object(bench, "command_sample", side_effect=command or (lambda *a: sample())) as run,
                   redirect_stderr(io.StringIO()) as stderr):
+                if check_only:
+                    with redirect_stdout(io.StringIO()) as stdout:
+                        rc = bench.main(["check-module", "nvidia_rs"])
+                    return rc, stdout.getvalue(), run, stderr.getvalue()
                 trials, problem = bench.module_cycle(args, "nvidia_rs")
         return trials, problem, run, stderr.getvalue()
 
@@ -378,6 +382,18 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
         run.assert_not_called()
         self.assertEqual(problem["code"], "module_in_use")
+
+    def test_check_module_never_unloads_even_if_already_unbound(self):
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                rc, _, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], bound=bound, check_only=True)
+                run.assert_not_called()
+                self.assertEqual(rc, 0)
+        rc, _, run, stderr = self.cycle(loaded=["nvidia_rs"], running=["ABC"], bound=True,
+                                        check_only=True, show_depends="install /bin/false\n")
+        run.assert_not_called()
+        self.assertEqual(rc, 1)
+        self.assertIn("module_load_blocked", stderr)
 
     def test_cycle_runs_once_whatever_the_repetitions(self):
         # The reload binds the GPU again, so a second unload would be refused.
