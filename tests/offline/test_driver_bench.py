@@ -583,7 +583,8 @@ class DriverBenchTest(unittest.TestCase):
                       patch.object(bench, "installed_build", return_value="ABC"),
                       patch.object(bench, "running_build_id", return_value=b"id"),
                       patch.object(bench, "live_parameters", return_value=[]),
-                      patch.object(bench, "module_loader", return_value="insmod"),
+                      patch.object(bench, "module_loader", return_value=Path("/lib/modules/nvidia.ko")),
+                      patch.object(bench, "installed_build_id", return_value=b"id"),
                       patch.object(bench, "health_problem", return_value=None),
                       patch.object(bench, "check_health", side_effect=[None, post_unload]),
                       patch.object(bench.time, "monotonic", side_effect=[0, 40 - remaining]),
@@ -1223,6 +1224,39 @@ class LlamaBenchTest(unittest.TestCase):
                 llm.fetch("model", Path(tmp), True, Mock())
             self.assertIn(llm.MANIFEST["model"].url, str(exc.exception))
             request.assert_not_called()
+
+    def test_inference_uses_the_verified_model_even_if_the_cache_changes(self):
+        content = b"original"
+        pin = llm.Artifact("model.gguf", "https://example.invalid", len(content),
+                           hashlib.sha256(content).hexdigest())
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(llm.MANIFEST, {"model": pin}),
+              patch.dict(os.environ, LLAMA_MODEL=""), patch.object(llm, "local_runtime", return_value=None),
+              patch.object(llm, "release_runtime"),
+              patch.object(llm, "measure") as measure):
+            for key in ("cuda", "cudart"):
+                (Path(tmp) / llm.MANIFEST[key].name).touch()
+            cache = Path(tmp) / pin.name
+            cache.write_bytes(content)
+            cache.chmod(0o664)
+            options = {"cache_dir": tmp, "offline": True, "llama_bin": None, "llm_model": None}
+            gpu = {"free_bytes": 4 * 1024 * llm.MIB, "compute_capability": [8, 6]}
+
+            def emit(event):
+                if "model" in event:
+                    self.assertTrue(event["model"]["verified"])
+                    cache.write_bytes(b"modified")
+
+            def check(runtime, backend, device, model, *args):
+                self.assertEqual(model.read_bytes(), content)
+
+            measure.side_effect = check
+            for source in (None, str(cache)):
+                with self.subTest(source=source):
+                    cache.write_bytes(content)
+                    measure.reset_mock()
+                    llm.run_llm("cuda", gpu, dict(options, llm_model=source), Mock(), emit)
+                    measure.assert_called_once()
+                    self.assertFalse(measure.call_args.args[3].exists())
 
     def test_download_resume_and_hash_failure(self):
         content = b"abcdef"

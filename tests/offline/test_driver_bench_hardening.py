@@ -51,7 +51,8 @@ def fake_modprobe(directory, show_depends):
 
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False):
+              ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False,
+              installed_id=b"id"):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
@@ -69,6 +70,7 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "loaded_module", side_effect=loaded),
                   patch.object(bench, "running_build", side_effect=running),
                   patch.object(bench, "installed_build", return_value=installed),
+                  patch.object(bench, "installed_build_id", return_value=installed_id),
                   fake_modprobe(root / "bin", show_depends),
                   patch.object(bench, "running_build_id", side_effect=ids or (lambda m: b"id")),
                   patch.object(bench, "live_parameters", side_effect=params or (lambda m: ["pci_target=0000:01:00.0"])),
@@ -104,9 +106,39 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertEqual(problem["driver_state"], "loaded")
         self.assertIn("error", trials[0]["module_load_us"])
 
+    def test_same_srcversion_rebuild_is_refused_before_unload(self):
+        for installed_id in (None, b"other"):
+            with self.subTest(installed_id=installed_id):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC"] * 2,
+                                                     installed_id=installed_id)
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"]), ([], "module_identity_unverified"))
+
+    def test_build_note_comes_from_the_planned_image(self):
+        image = Path("/lib/modules/nvidia_rs.ko.zst")
+        plan = f"insmod /lib/modules/drm.ko\ninsmod {image} pci_target=*\n"
+        with patch.object(bench, "command_output", return_value=plan):
+            self.assertEqual(bench.module_loader("nvidia_rs"), image)
+
+        def extract(argv, timeout, *, stdout=None):
+            if stdout is not None:
+                self.assertEqual(argv, ["zstd", "-dc", "--", image])
+                stdout.write(b"module")
+            else:
+                self.assertEqual(argv[:-2], ["objcopy", "-O", "binary", "--only-section=.note.gnu.build-id"])
+                self.assertEqual(argv[-2].read_bytes(), b"module")
+                argv[-1].write_bytes(b"raw\x00note")
+            return 0
+
+        with patch.object(bench, "bounded", side_effect=extract):
+            self.assertEqual(bench.installed_build_id(image), b"raw\x00note")
+        with patch.object(bench, "bounded", return_value=1):
+            self.assertIsNone(bench.installed_build_id(image))
+            self.assertIsNone(bench.installed_build_id(image.with_suffix("")))
+
     def test_same_srcversion_rebuild_is_caught_by_the_build_id(self):
         trials, problem, _, _ = self.cycle(loaded=["nvidia_rs"] * 3, running=["ABC", "ABC"],
-                                           ids=[b"old", b"new"])
+                                          ids=[b"old", b"new"], installed_id=b"old")
         self.assertEqual((problem["code"], problem["driver_state"]), ("module_build_changed", "loaded"))
         self.assertIn("error", trials[0]["module_load_us"])
 
@@ -256,6 +288,7 @@ class ModuleCycleTest(unittest.TestCase):
         for show_depends in ("install /usr/local/sbin/load-nvidia-rs \n",
                              "install /sbin/modprobe --ignore-install nvidia_rs && /usr/bin/logger x\n",
                              None, "", "insmod /lib/modules/7.0.0/kernel/drivers/video/nvidia.ko\n",
+                             "insmod nvidia_rs.ko\n", INSMOD_NVIDIA_RS * 2,
                              # A soft dependency's install command runs during the reload too.
                              "install /bin/sleep 60 \n" + INSMOD_NVIDIA_RS):
             with self.subTest(show_depends=show_depends):
@@ -437,7 +470,8 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "installed_build", return_value="A"),
                   patch.object(bench, "running_build_id", return_value=b"id"),
                   patch.object(bench, "live_parameters", return_value=[]),
-                  patch.object(bench, "module_loader", return_value="insmod"),
+                  patch.object(bench, "module_loader", return_value=Path("/lib/modules/nvidia.ko")),
+                  patch.object(bench, "installed_build_id", return_value=b"id"),
                   patch.object(bench, "health_problem", return_value=None),
                   patch.object(bench, "check_health", side_effect=lambda: next(calls)),
                   patch.object(bench, "command_sample", return_value=sample()),

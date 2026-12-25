@@ -204,7 +204,7 @@ def open_owned(path, flags):
     return fd
 
 
-def read_owned(path, copy=None):
+def read_owned(path, copy=None, limit=None):
     """Hash a cached file through one descriptor that did not follow a symlink.
 
     With copy, the same bytes are written there, so a caller can use exactly
@@ -220,7 +220,7 @@ def read_owned(path, copy=None):
         while chunk := stream.read(MIB):
             digest.update(chunk)
             size += len(chunk)
-            if copy is not None:
+            if copy is not None and (limit is None or size <= limit):
                 copy.write(chunk)
     return size, digest.hexdigest()
 
@@ -293,7 +293,7 @@ def fetch_into(pin, part, stream, offset):
             raise HTTPException(f"short download ({offset}/{total} bytes). Partial file kept for retry")
 
 
-def fetch(key, cache, offline, report_artifact):
+def fetch(key, cache, offline, report_artifact, snapshot=None):
     pin = MANIFEST[key]
     final = cache / pin.name
     part = final.with_name(final.name + ".part")
@@ -312,7 +312,7 @@ def fetch(key, cache, offline, report_artifact):
             except (OSError, HTTPException) as exc:
                 raise Skip(f"could not download {pin.name} from {pin.url}: {exc}") from exc
         candidate = final if os.path.lexists(final) else part
-        size, computed = read_owned(candidate)
+        size, computed = read_owned(candidate, snapshot, pin.size)
         verified = computed == pin.sha256 and (pin.size is None or size == pin.size)
         record = {"name": pin.name, "size": size, "sha256": computed, "verified": verified}
         report_artifact(key, record)
@@ -683,17 +683,28 @@ def run_llm(backend, device, options, command, emit):
                                   "sha256": sha256(path), "verified": False})
     else:
         runtime = release_runtime(backend, options, report_artifact)
-    if model_path:
-        identities = [{"name": path.name, "sha256": sha256(path)} for path in shards]
-        verified = len(shards) == 1 and identities[0]["sha256"] == pin.sha256 and weights == pin.size
-        digest = identities[0]["sha256"] if len(shards) == 1 else greedy_output_digest(
-            "\n".join(row["sha256"] for row in identities))
-        model, record = shards[0], {"name": shards[0].name, "size": weights, "sha256": digest,
-                                    "verified": verified, "shards": identities}
-        report_artifact("model", record)
-    else:
-        model, record = fetch("model", cache, offline, report_artifact)
-    emit({"model": record})
+    # Both llama.cpp programs and the optional CUDA retry reopen the model by name.
+    with tempfile.TemporaryDirectory(dir=options.get("staging_dir")) as directory:
+        if model_path:
+            copies = [shutil.copyfile(path, Path(directory) / path.name) for path in shards]
+            if sum(path.stat().st_size for path in copies) != weights:
+                raise Skip("local model size changed during staging")
+            identities = [{"name": path.name, "sha256": sha256(path)} for path in copies]
+            verified = len(copies) == 1 and identities[0]["sha256"] == pin.sha256 and weights == pin.size
+            digest = identities[0]["sha256"] if len(copies) == 1 else greedy_output_digest(
+                "\n".join(row["sha256"] for row in identities))
+            model, record = copies[0], {"name": copies[0].name, "size": weights, "sha256": digest,
+                                       "verified": verified, "shards": identities}
+            report_artifact("model", record)
+        else:
+            model = Path(directory) / pin.name
+            with model.open("xb") as snapshot:
+                _, record = fetch("model", cache, offline, report_artifact, snapshot)
+        emit({"model": record})
+        measure_with_fallback(runtime, backend, device, model, weights, options, command, emit, report_artifact)
+
+
+def measure_with_fallback(runtime, backend, device, model, weights, options, command, emit, report_artifact):
     try:
         measure(runtime, backend, device, model, weights, options, command, emit)
     except NoCudaKernel as exc:

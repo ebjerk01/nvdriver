@@ -133,12 +133,14 @@ separate invocation. The module test is admitted on module-level checks only
 device identification. Pass `--pci-bdf` to record which GPU the capture
 belongs to.
 
-Before unloading, the test requires that `modinfo` reports the same
-`srcversion` as the running module, that the running module exposes a GNU
-build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
-current parameters under `/sys/module/MODULE/parameters` can be read and passed
-back to `modprobe` (a module with an unreadable or unquotable value is refused,
-unset values are omitted). Empty `pci_target`, `sriov_bdfs` and `nvidia_rs`
+Before unloading, the test checks that `modinfo` reports the running module's
+`srcversion`. It also requires the GNU build-id note in the image selected by
+`modprobe --show-depends` to match `/sys/module/MODULE/notes/.note.gnu.build-id`
+byte for byte. This requires `objcopy` and, for compressed modules, `zstd`,
+`xz` or `gzip`. A missing tool, unreadable note or mismatch stops the cycle
+before `rmmod`. The current parameters under `/sys/module/MODULE/parameters`
+must be readable and safe to pass back to `modprobe`. Unset values are
+omitted. Empty `pci_target`, `sriov_bdfs` and `nvidia_rs`
 per-device `*_map` settings are passed back as `name=` so that `modprobe.d`
 cannot restore device bindings or overrides that were disabled at runtime.
 Status-only parameters such as
@@ -162,12 +164,10 @@ nonzero count gives `module_in_use`. Unreadable state gives `health_check_failed
 The checks cannot prevent a concurrent bind after inspection. A failed reload is not
 retried: a plain `modprobe` would apply only the modprobe.d configuration and
 could bind GPUs outside the recorded `pci_target`, so the module is left as the
-failed reload left it and the recovery advice below names the parameters. This narrows the chance that `modprobe` loads a
-different build under the same name. It does not prevent it:
-`srcversion` alone cannot
-tell two builds of the same source apart. The tool cannot read the build-id
-of the installed file, so the build-id is compared only between the unloaded
-and the reloaded module.
+failed reload left it and the recovery advice below names the parameters.
+Keep the module files and configuration unchanged throughout the run.
+`modprobe` resolves the name again at reload time, so a concurrent update
+after preflight can still load a different build before the postcheck.
 
 The reload runs `modprobe` with the same parameters, so a device restriction
 such as `pci_target` is kept instead of silently widened. After a reload that
@@ -208,8 +208,8 @@ inference, or use `run --only llm` to run inference alone. Allow several
 minutes and roughly 2 GB of downloads on the first run. On Linux x86-64
 the benchmark fetches llama.cpp b13304, its
 CUDA 12.8 runtime libraries, and Qwen2.5-1.5B-Instruct Q4_K_M (Apache-2.0,
-1.12 GB). Allow extra disk space for the extracted libraries and any fallback
-build. The default model is sized for 3 GB and
+1.12 GB). Allow extra disk space for the extracted libraries, any fallback
+build and one private copy of the model per worker. The default model is sized for 3 GB and
 4 GB cards. The test skips when free GPU memory is below its estimate for
 the weights, KV cache and working buffers.
 
@@ -226,6 +226,9 @@ or a link that leaves the tree is refused. The lock, partial-download and
 downloaded files are opened without following symlinks and must be regular
 files you own. An archive is extracted from a private copy made while it is
 hashed, never by reopening the cache entry after it was verified.
+Both inference commands and any CUDA retry use the same private copy of
+the model. The recorded digest covers that copy, including all shards for
+a local model. The worker's staging directory is removed after the run.
 Downloads can resume and are checked against the size
 and SHA-256 in [the manifest](../tools/driver_bench_llm.py). The source fallback
 archive is pinned by size and SHA-256 too: a mismatch fails the fetch, and a successful

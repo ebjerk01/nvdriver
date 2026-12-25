@@ -993,15 +993,34 @@ def installed_build(module):
     return command_output(["modinfo", "-F", "srcversion", module], 5)
 
 
+def installed_build_id(image):
+    """Read the same raw ELF note that the running kernel exposes in sysfs."""
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            if image.suffix != ".ko":
+                tool = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}.get(image.suffix)
+                if not tool:
+                    return None
+                raw = Path(directory) / "module.ko"
+                with raw.open("xb") as output:
+                    if bounded([tool, "-dc", "--", image], 10, stdout=output):
+                        return None
+                image = raw
+            note = Path(directory) / "note"
+            if bounded(["objcopy", "-O", "binary", "--only-section=.note.gnu.build-id", image, note], 10):
+                return None
+            return note.read_bytes() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 # Install commands that only exit, such as a bring-up block
 # `install nvidia_rs /bin/false`: modprobe then loads nothing.
 BLOCKING_INSTALL_COMMANDS = frozenset({"false", "true", "exit", ":"})
 
 
 def module_loader(module):
-    """How modprobe would load module by name: "insmod", "blocked", "custom" or None if unknown.
-
-    "insmod" means the plan inserts the module and runs no install command.
+    """Return the planned image path, "blocked", "custom" or None if unknown.
 
     `modprobe --show-depends` resolves the configuration the way the reload
     would (install patterns such as `install nvidia* ...`, soft dependencies,
@@ -1016,18 +1035,20 @@ def module_loader(module):
         return None
     name = module.replace("-", "_")
     commands = []
-    inserted = False
+    images = []
     for line in output.splitlines():
         action, _, rest = line.strip().partition(" ")
         if action == "insmod" and (fields := rest.split()):
-            stem = re.sub(r"\.ko(\.\w+)?$", "", Path(fields[0]).name)
-            inserted = inserted or stem.replace("-", "_") == name
+            image = Path(fields[0])
+            stem = re.sub(r"\.ko(\.\w+)?$", "", image.name)
+            if stem.replace("-", "_") == name:
+                images.append(image)
         elif action == "install":
             commands.append(rest)
     # An install command anywhere in the plan, for example on a soft
     # dependency, also runs during the reload, so it refuses the cycle too.
     if not commands:
-        return "insmod" if inserted else None
+        return images[0] if len(images) == 1 and images[0].is_absolute() else None
     for command in commands:
         try:
             words = shlex.split(command)
@@ -1085,8 +1106,10 @@ def module_cycle(args, module):
     loader = module_loader(module)
     if loader == "blocked":
         return [], error("module_load_blocked", "module cycle")
-    if loader != "insmod":
+    if not isinstance(loader, Path):
         return [], error("module_loader_unverified", "module cycle")
+    if installed_build_id(loader) != build_id:
+        return [], error("module_identity_unverified", "module cycle")
     trials = []
     interrupted = False
 
