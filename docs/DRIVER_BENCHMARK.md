@@ -130,8 +130,9 @@ Before unloading, the test requires that `modinfo` reports the same
 build-id note (`/sys/module/MODULE/notes/.note.gnu.build-id`), and that its
 current parameters under `/sys/module/MODULE/parameters` can be read and passed
 back to `modprobe` (a module with an unreadable or unquotable value is refused,
-unset values are omitted, and an empty `pci_target`, which acquires no GPU, is
-passed back as `pci_target=`). Status-only parameters such as
+unset values are omitted, and empty `pci_target` and `sriov_bdfs` values are
+passed back as `pci_target=` and `sriov_bdfs=` to preserve the disabled
+settings). Status-only parameters such as
 `sriov_reveal_armed` are not passed back.
 
 The test also asks `modprobe --show-depends MODULE`, a dry run that loads
@@ -166,9 +167,16 @@ exits with status zero, the test checks that the module is loaded, that
 same. A zero exit status from `modprobe` alone is not accepted. A mismatch is
 recorded as a failed reload. The module stays loaded then, so no recovery
 command is printed for it. If `modprobe` exits nonzero, those checks are
-skipped. The same applies to an `rmmod` that times out: the module may or may
-not be gone, so the capture records the observed driver state. In every failure
-the tool prints recovery advice only when the module is not confirmed loaded.
+skipped.
+
+If `rmmod` or `modprobe` times out, the kernel may still be processing the
+request. The recorded driver state is a snapshot. Wait for the original
+operation to finish before attempting recovery. Check which module is loaded,
+its `srcversion`, build-id, parameters and PCI bindings before using it.
+Do not start a second load while the first operation might still be running.
+
+For a completed operation that leaves the module absent, the tool prints a
+recovery command if it cannot confirm the module is loaded.
 It names the parameters the module had before the cycle, for example
 `modprobe nvidia_rs pci_target=0000:01:00.0`, and the capture records them.
 Load the module as root with those parameters (or with your `modprobe.d`

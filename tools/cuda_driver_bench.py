@@ -9,6 +9,7 @@ import mmap
 import multiprocessing
 import os
 import struct
+import sys
 import time
 
 from cuda_driver_api import CudaError, DEVICE_PTR, HOST_PTR, MEMORY_SIGNATURES, SIZE, bind, call
@@ -127,9 +128,10 @@ PTX = b"""
 
 
 class ProbeError(RuntimeError):
-    def __init__(self, code, operation):
+    def __init__(self, code, operation, *, cause=None):
         self.code = code
         self.operation = operation
+        self.cause = cause
         super().__init__(f"{operation}: {code}")
 
 
@@ -140,7 +142,10 @@ def error_record(exc):
     if isinstance(exc, CudaError):
         return {"source": "cuda", "code": exc.status, "operation": exc.operation}
     if isinstance(exc, ProbeError):
-        return {"source": "probe", "code": exc.code, "operation": exc.operation}
+        record = {"source": "probe", "code": exc.code, "operation": exc.operation}
+        if exc.cause is not None:
+            record["cause"] = exc.cause
+        return record
     if isinstance(exc, OSError):
         return {"source": "os", "code": exc.errno or "unavailable", "operation": "system call"}
     # Avoid copying raw library/tool error text and paths into reports.
@@ -228,10 +233,13 @@ class Cuda:
     @contextmanager
     def synchronized(self, *owners, stream=None):
         def drain():
+            # The fallback runs while unwinding the failed launch or synchronization.
+            primary = sys.exc_info()[1]
             try:
                 self("cuCtxSynchronize")
             except PROBE_ERRORS as exc:
-                raise ProbeError("cuda_drain_failed", "cuCtxSynchronize") from exc
+                cause = error_record(primary) if isinstance(primary, PROBE_ERRORS) else None
+                raise ProbeError("cuda_drain_failed", "cuCtxSynchronize", cause=cause) from exc
 
         with drained_scope(drain, *owners) as (_, pending):
             pending(True)

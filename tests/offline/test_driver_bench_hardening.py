@@ -73,7 +73,7 @@ class ModuleCycleTest(unittest.TestCase):
                   patch.object(bench, "running_build_id", side_effect=ids or (lambda m: b"id")),
                   patch.object(bench, "live_parameters", side_effect=params or (lambda m: ["pci_target=0000:01:00.0"])),
                   patch.object(bench, "health_problem", return_value=None),
-                  patch.object(bench, "check_health", return_value=health),
+                  patch.object(bench, "check_health", side_effect=health, return_value=None),
                   patch.object(bench, "command_sample", side_effect=command or (lambda *a: sample())) as run,
                   redirect_stderr(io.StringIO()) as stderr):
                 trials, problem = bench.module_cycle(args, "nvidia_rs")
@@ -149,18 +149,20 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertIn("error", trials[0]["module_load_us"])
         self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", stderr)
 
-    def test_empty_pci_target_is_passed_back_not_dropped(self):
+    def test_empty_device_selectors_are_passed_back_not_dropped(self):
         # An empty pci_target acquires no GPU. Dropping it would reload with "*".
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
             params = Path(tmp) / "m" / "parameters"
             params.mkdir(parents=True)
             (params / "pci_target").write_text("\n")
+            (params / "sriov_bdfs").write_text("\n")
             (params / "blank").write_text("\n")
-            self.assertEqual(bench.live_parameters("m"), ["pci_target="])
+            selectors = bench.live_parameters("m")
+            self.assertEqual(selectors, ["pci_target=", "sriov_bdfs="])
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
-                                        params=lambda m: ["pci_target="])
+                                        params=lambda m: selectors)
         self.assertIsNone(problem)
-        self.assertEqual(run.call_args_list[1].args[0], ["modprobe", "--first-time", "nvidia_rs", "pci_target="])
+        self.assertEqual(run.call_args_list[1].args[0], ["modprobe", "--first-time", "nvidia_rs", *selectors])
         self.assertIn("`modprobe nvidia_rs pci_target=`", bench.recovery_advice("nvidia_rs", ["pci_target="]))
 
     def test_recovery_command_is_quoted_for_a_shell(self):
@@ -183,6 +185,15 @@ class ModuleCycleTest(unittest.TestCase):
             report = bench.run(args)
         bench.validate(report)
         return report
+
+    def test_ctrl_c_before_unload_survives_an_early_refusal(self):
+        def interrupt():
+            bench.signal.getsignal(bench.signal.SIGINT)(bench.signal.SIGINT, None)
+
+        _, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1", health=interrupt)
+        run.assert_not_called()
+        self.assertEqual(problem["code"], "module_in_use")
+        self.assertTrue(bench.was_interrupted(problem))
 
     def test_ctrl_c_during_a_failed_reload_still_reports_the_interrupt(self):
         def command(argv, name, timeout):
@@ -343,18 +354,19 @@ class ModuleCycleTest(unittest.TestCase):
             (params / "bin").write_bytes(b"\xff\xfe")
             self.assertIsNone(bench.live_parameters("m"))
 
-    def test_unload_timeout_reports_driver_state_and_recovery(self):
+    def test_unload_timeout_withholds_recovery_command(self):
         def command(argv, name, timeout):
             return {"error": bench.error("timeout", name)} if argv[0] == "rmmod" else sample()
 
-        for loaded, state, warns in ((["nvidia_rs", None], "unconfirmed", True),
-                                     (["nvidia_rs", "nvidia_rs"], "loaded", False)):
+        for loaded, state in ((["nvidia_rs", None], "unconfirmed"),
+                              (["nvidia_rs", "nvidia_rs"], "loaded")):
             with self.subTest(state=state):
                 trials, problem, run, stderr = self.cycle(loaded=loaded, running=["ABC"], command=command)
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
                                  ("timeout", state, "nvidia_rs"))
-                self.assertEqual("modprobe nvidia_rs" in stderr, warns)
+                self.assertNotIn("modprobe nvidia_rs", stderr)
+                self.assertIn("Wait for the module operation", stderr)
                 self.assertIn("error", trials[0]["module_unload_us"])
 
     def test_matching_build_after_reload_is_accepted(self):
@@ -362,7 +374,7 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(trials[0]["module_load_us"], sample())
 
-    def test_failed_reload_reports_observed_state_and_recovery(self):
+    def test_reload_timeout_withholds_recovery_command(self):
         def command(argv, name, timeout):
             return {"error": bench.error("timeout", name)} if argv[0] == "modprobe" else sample()
 
@@ -370,11 +382,14 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertEqual((problem["code"], problem["driver_state"], problem["module"]),
                          ("timeout", "unconfirmed", "nvidia_rs"))
         self.assertEqual(run.call_count, 2)
-        self.assertIn("load it as root with the parameters it had before the cycle", stderr)
+        for text in (stderr, bench.describe(problem)):
+            self.assertNotIn("modprobe nvidia_rs", text)
+            self.assertIn("Wait for the module operation", text)
+            self.assertIn("PCI bindings", text)
 
     def test_recovery_advice_reloads_with_the_parameters_seen_before_the_cycle(self):
         def command(argv, name, timeout):
-            return {"error": bench.error("timeout", name)} if argv[0] == "modprobe" else sample()
+            return {"error": bench.error(1, name, "exit")} if argv[0] == "modprobe" else sample()
 
         _, problem, _, stderr = self.cycle(loaded=["nvidia_rs", None, None], running=["ABC"], command=command,
                                            params=lambda m: ["enable=Y", "pci_target=0000:01:00.0"])
@@ -1235,6 +1250,12 @@ class CombinedTableTest(unittest.TestCase):
         runs = [run("nvidia", stock_persistence, 100, 50),
                 run("nvidia_rs", candidate_persistence, 10, 51, candidate_version)]
         return [(Path("ada/test.json"), runs, 5, None)]
+
+    def test_result_links_encode_reserved_characters(self):
+        _, *data = self.pair("enabled", "enabled")[0]
+        bundles = [(Path("ada/capture #1(2).json"), *data)]
+        for table in (results_table.render(Path("."), bundles), results_table.render_combined(bundles)):
+            self.assertIn("ada/capture%20%231%282%29.json", table)
 
     def test_startup_rows_carry_the_persistence_note_only_when_runs_differ(self):
         text = results_table.render_combined(self.pair("enabled", "disabled"))

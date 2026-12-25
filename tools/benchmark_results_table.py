@@ -92,7 +92,7 @@ def render(root, bundles=None):
                     cells.append(bench.human_value(stats["median"], entry["unit"]) if stats else "—")
                 cells.extend(str(counts[key]) if tag == "B" else "—"
                              for key in ("better", "worse", "within noise"))
-                cells.append(f"[{tag}]({path.as_posix()})" + (" †" if tag == "B" and mismatch else ""))
+                cells.append(f"[{tag}]({quote(path.as_posix())})" + (" †" if tag == "B" and mismatch else ""))
                 lines.append("| " + " | ".join(cells) + " |")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{root / path}: {exc}") from exc

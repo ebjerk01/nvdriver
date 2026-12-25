@@ -596,7 +596,10 @@ def make_report(args, identity, results, issues, stop, tests=None, inference=Non
 
 def describe(problem):
     text = describe_reason(problem)
-    if problem.get("driver_state") == "unconfirmed" and problem.get("module") in MODULES:
+    if problem.get("driver_state") and problem["code"] == "timeout":
+        text += (". Wait for the module operation to finish. Verify the loaded build, parameters "
+                 "and PCI bindings before recovery or GPU use")
+    elif problem.get("driver_state") == "unconfirmed" and problem.get("module") in MODULES:
         text += f". The driver may not be loaded: {recovery_advice(problem['module'], problem.get('parameters'))}"
     return text
 
@@ -957,9 +960,8 @@ def live_parameters(module):
     """The module's current parameters as modprobe arguments, or None if unknown.
 
     modprobe loads by name, so a bare reload would drop options such as
-    pci_target and could bind devices beyond this trial's scope. Unset values
-    are omitted, except an empty pci_target: it acquires no GPU, and leaving
-    it out would load with the default "*" (kernel-open/nvidia/pci_driver.c).
+    pci_target and could bind devices beyond this trial's scope. Preserve
+    empty device selectors so modprobe.d cannot re-enable binding or SR-IOV.
     Anything that cannot be read or passed back safely refuses the cycle.
     """
     directory = MODULE_ROOT / module / "parameters"
@@ -971,7 +973,7 @@ def live_parameters(module):
             if entry.name in STATUS_ONLY_PARAMETERS:
                 continue
             value = entry.read_text().strip()
-            if value == "(null)" or (value == "" and entry.name != "pci_target"):
+            if value == "(null)" or (value == "" and entry.name not in ("pci_target", "sriov_bdfs")):
                 continue
             # "*" is nvidia_rs's default pci_target (all GPUs). modprobe gets
             # each argument as is, without a shell.
@@ -1036,11 +1038,10 @@ def reload_failure(problem, module, parameters):
     # Record what is actually loaded so the user knows whether to recover by
     # hand, and with which parameters.
     state = "loaded" if loaded_module() == module else "unconfirmed"
-    if state != "loaded":
-        print(f"WARNING: the {module} driver is not confirmed loaded after the reload attempt. "
-              f"To recover, {recovery_advice(module, parameters)}.",
-              file=sys.stderr, flush=True)
-    return {**problem, "driver_state": state, "module": module, "parameters": parameters}
+    failure = {**problem, "driver_state": state, "module": module, "parameters": parameters}
+    if state != "loaded" or problem["code"] == "timeout":
+        print(f"WARNING: {module}: {describe(failure)}.", file=sys.stderr, flush=True)
+    return failure
 
 
 def was_interrupted(problem):
@@ -1090,17 +1091,15 @@ def module_cycle(args, module):
         interrupted = True
 
     def failed(problem):
-        failure = reload_failure(problem, module, parameters)
-        return trials, {**failure, "interrupted": True} if interrupted else failure
+        return trials, reload_failure(problem, module, parameters)
 
     # An interrupt during rmmod must leave time to reload a removed module.
     # A timed-out command or failed health check still ends the cycle.
-    handler = signal.signal(signal.SIGINT, defer_interrupt)
-    try:
+    def measure():
         # A reload can bind the GPU again.
         for _ in range(samples_requested(MODULE_METRICS[0], args.repetitions)):
             if interrupted:
-                return trials, error("interrupted", "module")
+                break
             if problem := check_health():
                 return trials, problem
             # A newly bound device can still have a zero module use count.
@@ -1119,6 +1118,8 @@ def module_cycle(args, module):
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
                 return trials, error("timeout", "module_unload_us")
+            if interrupted:
+                break
             unload = command_sample(["rmmod", module], MODULE_METRICS[0], budget / 2)
             row = {MODULE_METRICS[0]: unload}
             trials.append(row)
@@ -1150,9 +1151,16 @@ def module_cycle(args, module):
             row[MODULE_METRICS[1]] = reload
             if "error" in reload:
                 return failed(reload["error"])
-        return trials, error("interrupted", "module") if interrupted else None
+        return trials, None
+
+    handler = signal.signal(signal.SIGINT, defer_interrupt)
+    try:
+        rows, problem = measure()
     finally:
         signal.signal(signal.SIGINT, handler)
+    if interrupted:
+        problem = {**problem, "interrupted": True} if problem else error("interrupted", "module")
+    return rows, problem
 
 
 def check_error(problem):

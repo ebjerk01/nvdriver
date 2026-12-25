@@ -5,6 +5,7 @@ Summaries of independent installs on real hardware. Each heading links the full 
 ## Contributing a report
 
 Add your report as `docs/FIELD-REPORT-<gpu>-<environment>.md`.
+Under [Reports](#reports), add a heading, a short summary and a link to the report.
 Use the [RTX 500 Ada Laptop VFIO report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 as an example of how to record an installation and its observed results.
 

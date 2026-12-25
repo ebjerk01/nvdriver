@@ -724,6 +724,8 @@ class DriverBenchTest(unittest.TestCase):
         trial, failure = (json.loads(line) for line in output.getvalue().splitlines())
         self.assertIn("value", trial["trial"]["empty_kernel_submit_us"])
         self.assertEqual(failure["error"]["code"], "cuda_drain_failed")
+        self.assertEqual(failure["error"]["cause"],
+                         {"source": "cuda", "operation": "cuStreamSynchronize", "code": 999})
 
     def test_cuda_setup_failure_is_actionable(self):
         for failure, message in ((bench.error("libcuda_unavailable", "load libcuda.so.1"),
