@@ -135,22 +135,23 @@ back to the same driver (`$DRV` from above):
 echo "$bdf" > "/sys/bus/pci/drivers/$DRV/bind"
 ```
 
-Then check the device nodes. For nvidia_rs, let them follow the bind
-(`nvdriver-devnodes.service` if you installed it, otherwise
-`tools/bind_dev_nodes.sh --bind`):
+After a successful reload, a manual recovery or a rebind, compare each
+`/sys/bus/pci/devices/ADDRESS/driver` link with the saved bindings. Stop on
+any mismatch. A successful module test alone does not establish client access.
+For `nvidia_rs`, refresh the bind-mounted `/dev/nvidia*` aliases as root:
+an alias can still point to a removed node with the old device number.
 
 ```sh
 systemctl restart nvdriver-devnodes.service   # or: tools/bind_dev_nodes.sh --bind
-nvidia-smi
 ```
 
-For a stock run (`DRV=nvidia`), the stock driver and `nvidia-modprobe` create
-the `/dev/nvidia*` nodes themselves, and the nvidia_rs node service does not
-apply. Run `nvidia-smi` and check that it lists every GPU you bound back.
+Skip the alias refresh for `DRV=nvidia`: the stock driver and `nvidia-modprobe`
+create the nodes. For either driver, run `nvidia-smi` as the intended client
+user and check that it lists every expected GPU before resuming workloads.
+Stop if the refresh or the client check fails.
 
-The reload probes the GPU again, so the driver normally binds it back; check
-with `nvidia-smi` or `/sys/bus/pci/devices/ADDRESS/driver` afterwards. Because
-the reload binds the GPU again, a second unload in the same run would be
+The reload probes the GPU again and normally binds it back.
+A second unload in the same run would be
 refused, so the test records one cycle whatever `--reps` says. For more
 samples, unbind and run again. The CUDA tests need the bound GPU and run in a
 separate invocation. The module test is admitted on module-level checks only
@@ -225,7 +226,8 @@ It names the parameters the module had before the cycle, for example
 `modprobe nvidia_rs pci_target=0000:01:00.0`, and the capture records them.
 Load the module as root with those parameters (or with your `modprobe.d`
 configuration if it holds them), then check `/sys/module/MODULE/parameters`
-before using the GPU. A bare `modprobe MODULE` or a reboot applies only the
+and repeat the binding, device node and client checks above before using the
+GPU. A bare `modprobe MODULE` or a reboot applies only the
 `modprobe.d` configuration: if a restriction such as `pci_target` was set only
 for the running load (for example after installing with `CONFIGURE_MODPROBE=0`),
 it is lost and the driver can claim other GPUs.
