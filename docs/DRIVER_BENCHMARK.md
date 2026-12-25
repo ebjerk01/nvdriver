@@ -83,8 +83,16 @@ fuser -v /dev/nvidia*
 PCI addresses such as `0000:01:00.0` identify bound devices, even when
 `refcnt` is zero. A `kernel mount` entry from `fuser` can be a bind-mounted
 device node. Skip the test if you cannot account for every device and user.
-Stop the users and prevent new opens or binds in the guest. Record each PCI
-address, then unbind the devices individually. If an unbind fails, stop and
+Stop the users and prevent new opens or binds in the guest. **Before unbinding,
+save and verify a private recovery record** outside the benchmark output. Include
+the module name, each bound PCI address, `/sys/module/$DRV/srcversion`, the
+complete `/sys/module/$DRV/notes/.note.gnu.build-id` in hex, and the names and
+values under `/sys/module/$DRV/parameters`, including empty device selectors.
+Keep the record accessible if the guest stops. A timeout, interrupted process
+or full disk can leave you without a final report. Pass `--yes` only once
+you have this record.
+
+Unbind the devices individually. If an unbind fails, stop and
 recover the devices already unbound. For example, in a guest with just one
 GPU at `0000:01:00.0`, as root:
 
@@ -323,7 +331,8 @@ GPU bring-up issue form, or include the result in a field report PR.
   Ask for each one separately and add its flag only if the user agrees.
 - Never combine `--module-cycle` with `--llm`. They need separate invocations.
   A `--module-cycle` run contains only the module test and needs the user to
-  unbind all GPUs first; ask the user to do that, do not do it for them.
+  save the recovery record and unbind all GPUs first; ask the user to do
+  that, do not do it for them.
   Use the read-only checks above before any module test.
 - The benchmark runs without prompts, including when stdin has no TTY.
   LLM inference requires `--llm` or `--only llm`. A driver unload/reload

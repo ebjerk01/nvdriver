@@ -140,7 +140,8 @@ def test_catalogue():
     questions = {
         "llm": "The LLM test downloads about 2 GB once and adds several minutes. Include it?",
         "module": ("This unloads and reloads the GPU driver once, runs no other test, and needs the GPU "
-                   "unbound from the driver first. It can disrupt GPU workloads. Allow it?"),
+                   "unbound from the driver first. It can disrupt GPU workloads. Have you saved the PCI "
+                   "bindings, module name, srcversion, build ID and parameters privately and approved the cycle?"),
     }
     extra_opt_ins = {
         "llm": [
@@ -1706,7 +1707,9 @@ def parse_args(argv):
     capture.add_argument("--module-cycle", action="store_true",
                          help="measure one unload and reload of the driver in a disposable guest, alone and "
                               "with the GPU unbound first (root and --yes)")
-    capture.add_argument("--yes", action="store_true", help="confirm the requested unload/reload cycle")
+    capture.add_argument("--yes", action="store_true",
+                         help="confirm you saved the PCI bindings, module name, srcversion, build ID and "
+                              "parameters privately and approve the unload/reload cycle")
     capture.add_argument("--llm", action="store_true", help=f"opt in to llama.cpp inference ({llm.OPT_IN_COST})")
     capture.add_argument("--llama-bin", type=Path, metavar="DIR",
                          help="use llama-bench and llama-completion or llama-cli from this directory. "
