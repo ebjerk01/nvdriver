@@ -567,6 +567,8 @@ class DriverBenchTest(unittest.TestCase):
             with self.subTest(post_unload=post_unload, remaining=remaining), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "nvidia" / "holders").mkdir(parents=True)
+                (root / "nvidia/drivers/pci:nvidia").mkdir(parents=True)
+                (root / "nvidia/refcnt").write_text("0\n")
                 args = argparse.Namespace(module_cycle=True, yes=True, repetitions=1, deadline=40, timeout=40)
 
                 def command_sample(argv, name, timeout):
@@ -1017,6 +1019,21 @@ class DriverBenchTest(unittest.TestCase):
             self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
+
+    def test_sharing_report_replaces_links_without_truncating_their_targets(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            source = root / "input.json"
+            original = json.dumps(capture("nvidia", {"init_us": samples([100] * 5)}))
+            source.write_text(original)
+            other = root / "other"
+            other.write_text("unchanged")
+            (root / "report.md").symlink_to(other)
+            os.link(source, root / "field-report-benchmark.md")
+            self.assertEqual(bench.main(["report", str(source), "--field-report", "--out-dir", tmp]), 0)
+            self.assertEqual(source.read_text(), original)
+            self.assertEqual(other.read_text(), "unchanged")
+            self.assertFalse((root / "report.md").is_symlink())
 
     def test_field_report_without_llm(self):
         measurements = {"init_us": samples([100] * 5)}

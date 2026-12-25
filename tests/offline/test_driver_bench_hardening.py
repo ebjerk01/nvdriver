@@ -51,12 +51,17 @@ def fake_modprobe(directory, show_depends):
 
 class ModuleCycleTest(unittest.TestCase):
     def cycle(self, *, loaded, running, installed="ABC", command=None, health=None,
-              ids=None, params=None, refcnt=None, reps=1, show_depends=INSMOD_NVIDIA_RS):
+              ids=None, params=None, refcnt="0", reps=1, show_depends=INSMOD_NVIDIA_RS, bound=False):
         """Run one module cycle against fake module state and return trials, problem."""
         args = argparse.Namespace(module_cycle=True, yes=True, repetitions=reps, deadline=bench.time.monotonic() + 40, timeout=40)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "nvidia_rs" / "holders").mkdir(parents=True)
+            pci = root / "nvidia_rs/drivers/pci:nvidia_rs"
+            if bound is not None:
+                pci.mkdir(parents=True)
+                if bound:
+                    (pci / "0000:01:00.0").symlink_to(root / "device")
             if refcnt is not None:
                 (root / "nvidia_rs" / "refcnt").write_text(refcnt + "\n")
             with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
@@ -201,6 +206,14 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertTrue(bench.pci_addresses_differ(first, second))
         self.assertNotIn("pci_bdf", self.module_run()["driver"])
 
+    def test_cycle_requires_an_empty_pci_driver_and_readable_zero_refcount(self):
+        for case in (dict(bound=True), dict(bound=None), dict(refcnt=None), dict(refcnt="")):
+            with self.subTest(case=case):
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC"] * 2, **case)
+                run.assert_not_called()
+                self.assertEqual(trials, [])
+                self.assertEqual(problem["code"], "module_in_use" if case.get("bound") else "health_check_failed")
+
     def test_cycle_refuses_a_module_in_use_before_rmmod(self):
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
         run.assert_not_called()
@@ -251,8 +264,6 @@ class ModuleCycleTest(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
 
     def test_cycle_reports_loader_refusals_before_the_use_count(self):
-        # The use count is the only check an unbind changes, so it comes last:
-        # a run with the GPU still bound names any other refusal first.
         trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1",
                                              show_depends="install /bin/false\n")
         run.assert_not_called()
@@ -260,7 +271,6 @@ class ModuleCycleTest(unittest.TestCase):
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"], running=["ABC"], refcnt="1")
         run.assert_not_called()
         self.assertEqual(problem["code"], "module_in_use")
-        self.assertIn("Every other check before the unload passed", bench.describe(problem))
 
     def test_cycle_runs_once_whatever_the_repetitions(self):
         # The reload binds the GPU again, so a second unload would be refused.
@@ -393,6 +403,8 @@ class ModuleCycleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "nvidia" / "holders").mkdir(parents=True)
+            (root / "nvidia/drivers/pci:nvidia").mkdir(parents=True)
+            (root / "nvidia/refcnt").write_text("0\n")
             with (patch.object(bench, "MODULE_ROOT", root), patch.object(bench.os, "geteuid", return_value=0),
                   patch.object(bench.shutil, "which", return_value=True),
                   patch.object(bench, "loaded_module", side_effect=["nvidia", None]),

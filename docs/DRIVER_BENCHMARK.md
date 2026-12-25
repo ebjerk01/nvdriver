@@ -68,45 +68,38 @@ Regular runs need no root and leave module management to you. The separate
 root and both `--module-cycle` and `--yes`. Use it only in an idle, disposable
 GPU guest. Switch between drivers using the installation workflow above.
 
-With `--module-cycle` the run contains only the module test, and you unbind
-the GPU from the driver before starting it. The tool never unbinds, rebinds or
-resets a GPU itself. Run the same command once before unbinding. The use count
-(below) is the last check before the unload, and on nvidia_rs a bound GPU holds
-it once it has been opened (run `nvidia-smi` first; right after a bind the count
-can still be 0, and the run then performs the cycle). With the GPU still bound
-the test is refused as `module_in_use` only when every other check passed, and
-otherwise names the check that failed. For example, as root, first with the GPU
-still bound:
+With `--module-cycle` the run contains only the module test. The tool never
+unbinds or resets a GPU. A reload can bind devices again. Inspect the active
+driver and its users **without running the module test**:
 
 ```sh
-python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
+DRV=nvidia_rs   # or nvidia for a stock run
+ls -l "/sys/module/$DRV/drivers/pci:$DRV/"
+cat "/sys/module/$DRV/refcnt"
+ls -l "/sys/module/$DRV/holders/"
+fuser -v /dev/nvidia*
 ```
 
-Continue only if that run was refused as `module_in_use`. Otherwise fix what it
-names, or leave the GPU bound and skip the module test. The count also covers
-other GPUs bound to the driver (listed as PCI addresses under
-`/sys/bus/pci/drivers/nvidia_rs/`, or `nvidia/` for a stock run) and open device files (`fuser -v
-/dev/nvidia*`; a `kernel mount` entry there is a bind-mounted node, not a user).
-Stop those processes, write down the PCI address of every GPU the driver holds,
-unbind each of them, then run again. The run starts only if every unbind
-succeeded; if one fails, the loop stops, the test is not run, and the GPUs
-already unbound need the recovery steps below:
+PCI addresses such as `0000:01:00.0` identify bound devices, even when
+`refcnt` is zero. A `kernel mount` entry from `fuser` can be a bind-mounted
+device node. Skip the test if you cannot account for every device and user.
+Stop the users and prevent new opens or binds in the guest. Record each PCI
+address, then unbind the devices individually. If an unbind fails, stop and
+recover the devices already unbound. For example, in a guest with just one
+GPU at `0000:01:00.0`, as root:
 
 ```sh
-DRV=nvidia_rs   # the driver under test: nvidia_rs, or nvidia for a stock run
-ls /sys/bus/pci/drivers/$DRV/ | grep -E '^[0-9a-f]{4}:' | tee unbound-gpus.txt
-(while read -r bdf; do
-   echo "$bdf" > /sys/bus/pci/drivers/$DRV/unbind || { echo "unbind failed: $bdf" >&2; exit 1; }
- done < unbound-gpus.txt) &&
-python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf 0000:01:00.0 --out module.json
+bdf=0000:01:00.0
+echo "$bdf" > "/sys/bus/pci/drivers/$DRV/unbind" &&
+    python3 tools/driver_bench.py run --module-cycle --yes --pci-bdf "$bdf" --out module.json
 ```
 
-If this second run is refused, nothing was unloaded and every GPU you unbound
-stays unbound. Bind each recorded address back to the same driver (`$DRV` from
-above):
+If the test refuses to start before unloading, first confirm the same module
+is loaded and each recorded device is still unbound. Bind each such address
+back to the same driver (`$DRV` from above):
 
 ```sh
-while read -r bdf; do echo "$bdf" > /sys/bus/pci/drivers/$DRV/bind; done < unbound-gpus.txt
+echo "$bdf" > "/sys/bus/pci/drivers/$DRV/bind"
 ```
 
 Then check the device nodes. For nvidia_rs, let them follow the bind
@@ -153,11 +146,10 @@ soft dependency, or a dry run that fails, is refused as
 `module_loader_unverified`: the tool does not time a custom install command. In both cases unload and load the module by hand to measure it. A
 `blacklist` entry only affects loads by alias and does not change the result.
 
-Last, the test requires a use count of 0 (`/sys/module/MODULE/refcnt`): a GPU
-still bound to the driver or an open device file keeps the count above 0,
-`rmmod` would refuse with "in use", and the test is refused as `module_in_use`
-instead. On nvidia_rs a bound GPU holds the count, which is why the GPU must be
-unbound first. A failed reload is not
+Before unloading, the test checks the module's PCI driver directory for
+bound devices and requires a readable zero use count. A bound device or a
+nonzero count gives `module_in_use`. Unreadable state gives `health_check_failed`.
+The checks cannot prevent a concurrent bind after inspection. A failed reload is not
 retried: a plain `modprobe` would apply only the modprobe.d configuration and
 could bind GPUs outside the recorded `pci_target`, so the module is left as the
 failed reload left it and the recovery advice below names the parameters. This narrows the chance that `modprobe` loads a
@@ -320,9 +312,8 @@ GPU bring-up issue form, or include the result in a field report PR.
   Ask for each one separately and add its flag only if the user agrees.
 - Never combine `--module-cycle` with `--llm`. They need separate invocations.
   A `--module-cycle` run contains only the module test and needs the user to
-  unbind the GPU first; ask the user to do that, do not do it for them. Run it
-  once with the GPU still bound first: ask for the unbind only if that run is
-  refused as `module_in_use`.
+  unbind all GPUs first; ask the user to do that, do not do it for them.
+  Use the read-only checks above before any module test.
 - The benchmark runs without prompts, including when stdin has no TTY.
   LLM inference requires `--llm` or `--only llm`. A driver unload/reload
   requires `--module-cycle --yes` and root.

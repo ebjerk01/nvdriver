@@ -225,9 +225,9 @@ def main(argv=None):
         summary = render(args.results_dir, bundles)
         if args.combined:
             combined = render_combined(bundles)
-        (args.results_dir / "SUMMARY.md").write_text(summary, encoding="utf-8")
+        bench.save_text(args.results_dir / "SUMMARY.md", summary)
         if args.combined:
-            (args.results_dir / "COMBINED.md").write_text(combined, encoding="utf-8")
+            bench.save_text(args.results_dir / "COMBINED.md", combined)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"benchmark_results_table: {exc}\n")
     return 0

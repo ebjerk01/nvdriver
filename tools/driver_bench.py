@@ -644,7 +644,7 @@ def describe_reason(problem):
         "opt_in_required": "requires --module-cycle --yes as root",
         "tool_missing": f"{problem['operation']} is not installed",
         "module_has_holders": "other kernel modules depend on the active module",
-        "module_in_use": "the module's use count is not 0 (a bound GPU or an open device file), so rmmod would refuse it. Every other check before the unload passed; unbind the GPU first, as tools/dev_reload.sh does, and run again",
+        "module_in_use": "the driver still has a bound device or an active reference. In an idle test guest, stop users and unbind the GPU first",
         "root_required": "--module-cycle requires root",
         "confirmation_required": "--module-cycle requires --yes",
         "cold_tool_target": "cannot resolve the GPU before timing. Pass --pci-bdf for this cold capture",
@@ -1082,14 +1082,6 @@ def module_cycle(args, module):
         return [], error("module_load_blocked", "module cycle")
     if loader != "insmod":
         return [], error("module_loader_unverified", "module cycle")
-    # rmmod needs a use count of 0. A device still bound to the driver or an
-    # open device file keeps it above 0, and rmmod then only says "in use".
-    # This is the last check, so a run with the GPU still bound reports every
-    # other refusal before the user unbinds anything.
-    refcnt = read_optional(MODULE_ROOT / module / "refcnt")
-    if refcnt not in (None, "0"):
-        return [], {**error("module_in_use", "module cycle"), "refcnt": refcnt}
-
     trials = []
     interrupted = False
 
@@ -1105,13 +1097,24 @@ def module_cycle(args, module):
     # A timed-out command or failed health check still ends the cycle.
     handler = signal.signal(signal.SIGINT, defer_interrupt)
     try:
-        # One cycle per run, whatever --reps says: the reload binds the GPU
-        # again, which raises the use count that rmmod needs at 0.
+        # A reload can bind the GPU again.
         for _ in range(samples_requested(MODULE_METRICS[0], args.repetitions)):
             if interrupted:
                 return trials, error("interrupted", "module")
             if problem := check_health():
                 return trials, problem
+            # A newly bound device can still have a zero module use count.
+            driver = MODULE_ROOT / module / "drivers" / f"pci:{module}"
+            try:
+                if any(":" in entry.name for entry in driver.iterdir()):
+                    return [], error("module_in_use", "module cycle")
+                refcnt = (MODULE_ROOT / module / "refcnt").read_text().strip()
+            except (OSError, UnicodeError):
+                return [], error("health_check_failed", "module cycle")
+            if not refcnt.isdecimal():
+                return [], error("health_check_failed", "module cycle")
+            if refcnt != "0":
+                return [], {**error("module_in_use", "module cycle"), "refcnt": refcnt}
             try:
                 budget = remaining(args)
             except subprocess.TimeoutExpired:
@@ -1621,14 +1624,14 @@ def write_sharing_report(args):
     if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
         raise ValueError("--out-dir would overwrite an input capture")
     output.mkdir(parents=True, exist_ok=True)
-    outputs[0].write_text(f"# Driver benchmark report\n\n{header}{comparison}", encoding="utf-8")
+    save_text(outputs[0], f"# Driver benchmark report\n\n{header}{comparison}")
     save_report(outputs[1], bundle)
     if args.field_report:
         tables, llm_note = field_report_tables(original, runs, args.min_effect, context, comparison)
         result_link = args.result_link if args.result_link is not None else f"../{destination.as_posix()}"
         field_report = (f"## Benchmark\n\n{header}{tables}\n{llm_note}"
                         f"[Benchmark result.json]({result_link})\n")
-        outputs[2].write_text(field_report, encoding="utf-8")
+        save_text(outputs[2], field_report)
     print(f"Saved {', '.join(str(path) for path in outputs)}. Suggested repository path: {destination}.")
     print("Removed UUIDs, serials, PCI addresses, host and user identifiers, local paths, "
           "MAC/IP addresses and raw diagnostics. Unrecognized kernel release suffixes are shown "
@@ -1761,11 +1764,15 @@ def parse_args(argv):
 
 
 def save_report(path, report):
+    save_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+
+
+def save_text(path, text):
+    # Replace the directory entry so an existing link cannot truncate another file.
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as stream:
         pending = Path(stream.name)
         try:
-            json.dump(report, stream, indent=2, allow_nan=False)
-            stream.write("\n")
+            stream.write(text)
             stream.close()
             pending.replace(path)
         finally:
