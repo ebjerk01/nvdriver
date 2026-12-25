@@ -120,6 +120,8 @@ TEST_HELP = {
 }
 
 LLM_NOT_SELECTED = f"not selected (opt-in: add --llm; {llm.OPT_IN_COST})"
+MODULE_SCOPE = ("Reload can bind every matching GPU, including previously unbound devices. "
+                "--pci-bdf only labels this test. Exclude GPUs that must stay unbound before proceeding.")
 LLM_WITH_MODULE_CYCLE = ("not run with --module-cycle, which needs root. "
                          "Run the LLM test separately as a normal user")
 MODULE_CYCLE_ONLY = ("not run with --module-cycle, which runs the module test alone "
@@ -142,9 +144,9 @@ def test_catalogue():
               for title, cases in GROUPS.items() for case in cases}
     questions = {
         "llm": "The LLM test downloads about 2 GB once and adds several minutes. Include it?",
-        "module": ("This unloads and reloads the GPU driver once, runs no other test, and needs the GPU "
-                   "unbound from the driver first. It can disrupt GPU workloads. Have you saved the PCI "
-                   "bindings, module name, srcversion, build ID and parameters privately and approved the cycle?"),
+        "module": (f"This unloads and reloads the GPU driver once, with all its GPUs unbound first. {MODULE_SCOPE} "
+                   "Have you excluded those GPUs, saved the PCI bindings, module name, srcversion, build ID "
+                   "and parameters privately and approved the cycle?"),
     }
     extra_opt_ins = {
         "llm": [
@@ -1139,6 +1141,7 @@ def module_cycle(args, module):
         return [], error("module_identity_unverified", "module cycle")
     if not permissive_module_policy():
         return [], error("module_signature_policy", "module cycle")
+    print(f"WARNING: {MODULE_SCOPE}", file=sys.stderr, flush=True)
     trials = []
     interrupted = False
 
@@ -1753,7 +1756,8 @@ def parse_args(argv):
     selection = capture.add_mutually_exclusive_group()
     selection.add_argument("--device", type=int, default=0, metavar="N",
                            help="CUDA device index among visible GPUs (default: 0)")
-    selection.add_argument("--pci-bdf", metavar="ID", help="select a PCI GPU by address, e.g. 0000:01:00.0")
+    selection.add_argument("--pci-bdf", metavar="ID", help="select a PCI GPU by address, e.g. 0000:01:00.0 "
+                           "(label only for --module-cycle)")
     capture.add_argument("--gpu-state", choices=("cold", "initialized", "unknown"), default="unknown",
                          help="record the known GPU state before the run (default: unknown)")
     capture.add_argument("--libcuda", type=Path, metavar="PATH",
@@ -1761,10 +1765,10 @@ def parse_args(argv):
     capture.add_argument("--expect-module", choices=MODULES, help="stop if a different driver is loaded")
     capture.add_argument("--module-cycle", action="store_true",
                          help="measure one unload and reload of the driver in a disposable guest, alone and "
-                              "with the GPU unbound first (root and --yes)")
+                         f"with all its GPUs unbound first (root and --yes). {MODULE_SCOPE}")
     capture.add_argument("--yes", action="store_true",
                          help="confirm you saved the PCI bindings, module name, srcversion, build ID and "
-                              "parameters privately and approve the unload/reload cycle")
+                         "parameters privately, excluded GPUs that must stay unbound and approve the cycle")
     capture.add_argument("--llm", action="store_true", help=f"opt in to llama.cpp inference ({llm.OPT_IN_COST})")
     capture.add_argument("--llama-bin", type=Path, metavar="DIR",
                          help="use llama-bench and llama-completion or llama-cli from this directory. "

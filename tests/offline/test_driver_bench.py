@@ -319,6 +319,8 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(by_name["llm"]["default"], "opt-in")
             self.assertGreater(by_name["llm"]["downloads_bytes"], 0)
             self.assertTrue(by_name["module"]["unloads_driver"])
+            self.assertIn("--pci-bdf only labels", by_name["module"]["ask_user"])
+            self.assertIn("previously unbound", by_name["module"]["ask_user"])
 
     def test_noninteractive_capture_never_prompts(self):
         result = capture("nvidia", {"init_us": samples([100] * 5)})

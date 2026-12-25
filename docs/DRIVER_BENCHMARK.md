@@ -69,8 +69,15 @@ root and both `--module-cycle` and `--yes`. Use it only in an idle, disposable
 GPU guest. Switch between drivers using the installation workflow above.
 
 With `--module-cycle` the run contains only the module test. The tool never
-unbinds or resets a GPU. A reload can bind devices again. Inspect the active
-driver and its users **without running the module test**:
+unbinds or resets a GPU. **Reload applies to the whole module.** `--pci-bdf`
+only labels the capture. The driver can claim any matching GPU, even one
+that was unbound before the test. For example, `nvidia_rs` with `pci_target=*`
+can probe every compatible GPU in the guest. The recovery record does not
+restrict probing. Before passing `--yes`, exclude every GPU that must stay
+unbound from the guest or the driver's existing selector. If you cannot
+guarantee that, skip the test.
+
+Inspect the active driver and its users **without running the module test**:
 
 ```sh
 DRV=nvidia_rs   # or nvidia for a stock run
@@ -147,8 +154,9 @@ byte for byte. This requires `objcopy` and, for compressed modules, `zstd`,
 `xz` or `gzip`. A missing tool, unreadable note or mismatch stops the cycle
 before `rmmod`. The current parameters under `/sys/module/MODULE/parameters`
 must be readable and safe to pass back to `modprobe`. The test passes empty
-strings as `name=`. Omitting an empty `pci_target` or `ga10x_gsp_rm` would
-restore the built-in default (`*` or `580`). The test skips values shown as
+strings as `name=`. In `nvidia_rs`, `pci_target` defaults to `*` in a normal
+build and to the empty string with `NV_RS_PCI_TEST_EDU`. The default for
+`ga10x_gsp_rm` is `580`. The test skips values shown as
 `(null)` and status-only parameters such as `sriov_reveal_armed`.
 
 The test also asks `modprobe --show-depends MODULE`, a dry run that loads
