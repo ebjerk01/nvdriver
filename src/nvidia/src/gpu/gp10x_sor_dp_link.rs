@@ -45,6 +45,7 @@ use crate::gpu::dp_link_train::{
 };
 use crate::gpu::gp10x_aux::{self, wire, AuxError, AUX_MAX_BYTES, REPLY_ACK};
 use crate::gpu::gp10x_dp_drive::DpDriveLuts;
+use crate::gpu::gp10x_dp_script::ScriptIo;
 use crate::gpu::gp10x_sor_bringup::{
     check_indices, linkctl_reg, padctl_default, set_lane_count, set_link_bw, soff, sublink_off,
     Poll, LANE_MASK_MIRROR, LINKCTL_ENABLE,
@@ -77,6 +78,8 @@ pub const LANE_PREEMPH_HI: u32 = 0x0061_c124;
 /// for the GOP's trained levels). One field for all lanes: stock writes it once per lane, so
 /// the last lane's value stays.
 const TX_PU_SHIFT: u32 = 8;
+/// Lane power, bits 3:0 of the same register `[S]`.
+const LANE_POWER_MASK: u32 = 0xf;
 const TX_PU_MASK: u32 = 0xf << TX_PU_SHIFT;
 
 /// Pad calibration op, `+ soff` `[S]` (`_nv057062rm`): bit 31 go / busy (self-clearing), bits
@@ -179,6 +182,71 @@ const fn aux_status(e: AuxError) -> NvStatus {
     NvStatus(e.nv_status())
 }
 
+/// DPCD access of the sink on one AUX port, with no link behind it. The pad must be powered
+/// (`gp10x_aux::AuxPad`).
+pub struct PortDpcd<'a, R: RegisterIo, D: FnMut(u32)> {
+    pub regs: &'a mut R,
+    pub port: u32,
+    pub delay: &'a mut D,
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> PortDpcd<'_, R, D> {
+    fn dpcd_status(done: Result<gp10x_aux::AuxDone, AuxError>, len: usize) -> Result<(), NvStatus> {
+        let d = done.map_err(aux_status)?;
+        if d.reply != REPLY_ACK || d.count != len {
+            return Err(INVALID_DATA);
+        }
+        Ok(())
+    }
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> DpcdAux for PortDpcd<'_, R, D> {
+    /// Native reads of at most 16 bytes each; a NACK or a short reply fails.
+    fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NvStatus> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(AUX_MAX_BYTES);
+            let mut chunk = [0u8; AUX_MAX_BYTES];
+            let done = gp10x_aux::aux_read(
+                self.regs,
+                self.port,
+                wire::NATIVE_READ,
+                addr + off as u32,
+                n,
+                &mut chunk,
+                &mut *self.delay,
+            );
+            Self::dpcd_status(done, n)?;
+            idx::copy(&mut buf[off..off + n], &chunk[..n]);
+            off += n;
+        }
+        Ok(())
+    }
+
+    /// Native writes of at most 16 bytes each; a NACK fails.
+    fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), NvStatus> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = (data.len() - off).min(AUX_MAX_BYTES);
+            let done = gp10x_aux::aux_write(
+                self.regs,
+                self.port,
+                wire::NATIVE_WRITE,
+                addr + off as u32,
+                &data[off..off + n],
+                false,
+                &mut *self.delay,
+            );
+            let d = done.map_err(aux_status)?;
+            if d.reply != REPLY_ACK {
+                return Err(INVALID_DATA);
+            }
+            off += n;
+        }
+        Ok(())
+    }
+}
+
 /// One DP link of a GP10x SOR, with its AUX port and the board's drive table.
 pub struct Gp10xDpLink<'a, R: RegisterIo, D: FnMut(u32)> {
     regs: &'a mut R,
@@ -230,7 +298,8 @@ impl<'a, R: RegisterIo, D: FnMut(u32)> Gp10xDpLink<'a, R, D> {
         Ok(self.regs.read32(DP_TRAIN_BLOCK + soff(self.sor))? & DP_TRAIN_BLOCKED == 0)
     }
 
-    const fn linkctl(&self) -> u32 {
+    /// The link's LINKCTL register.
+    pub const fn linkctl(&self) -> u32 {
         linkctl_reg(self.sor, self.sublink)
     }
 
@@ -272,59 +341,54 @@ impl<'a, R: RegisterIo, D: FnMut(u32)> Gp10xDpLink<'a, R, D> {
         Ok(())
     }
 
-    fn dpcd_status(done: Result<gp10x_aux::AuxDone, AuxError>, len: usize) -> Result<(), NvStatus> {
-        let d = done.map_err(aux_status)?;
-        if d.reply != REPLY_ACK || d.count != len {
-            return Err(INVALID_DATA);
+    /// `[S]` `_nv056908rm`, which stock's `_nv026557rm` runs between the lane count and clock
+    /// recovery: the power bits (`0x61c130` bits 3:0) of the lanes above `lanes` off, then the
+    /// pad calibration op. `[R]` on a GTX 1070, `0x3` / `0x1` on a two- / one-lane link.
+    ///
+    /// `[G]` Stock keeps lanes 1 and 2 instead of 0 and 1 when a per-SOR flag (`_nv056901rm`)
+    /// says so; its source is not resolved, and it is clear on that GTX 1070.
+    pub fn power_down_unused_lanes(&mut self, lanes: u8) -> Result<(), NvStatus> {
+        let used = u32::from(lanes_mask(lanes).ok_or(NOT_SUPPORTED)?);
+        rmw(
+            self.regs,
+            LANE_MASK_MIRROR + sublink_off(self.sor, self.sublink),
+            LANE_POWER_MASK & !used,
+            0,
+        )?;
+        self.pad_calibrate()
+    }
+
+    fn port_dpcd(&mut self) -> PortDpcd<'_, R, D> {
+        PortDpcd {
+            regs: &mut *self.regs,
+            port: self.aux_port,
+            delay: &mut self.delay,
         }
-        Ok(())
+    }
+}
+
+impl<R: RegisterIo, D: FnMut(u32)> RegisterIo for Gp10xDpLink<'_, R, D> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.regs.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.regs.write32(offset, value)
+    }
+}
+
+/// VBIOS scripts run on the link's registers and its AUX port.
+impl<R: RegisterIo, D: FnMut(u32)> ScriptIo for Gp10xDpLink<'_, R, D> {
+    fn script_delay_us(&mut self, us: u32) {
+        (self.delay)(us)
     }
 }
 
 impl<R: RegisterIo, D: FnMut(u32)> DpcdAux for Gp10xDpLink<'_, R, D> {
-    /// Native reads of at most 16 bytes each; a NACK or a short reply fails.
     fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NvStatus> {
-        let mut off = 0usize;
-        while off < buf.len() {
-            let n = (buf.len() - off).min(AUX_MAX_BYTES);
-            let mut chunk = [0u8; AUX_MAX_BYTES];
-            let done = gp10x_aux::aux_read(
-                self.regs,
-                self.aux_port,
-                wire::NATIVE_READ,
-                addr + off as u32,
-                n,
-                &mut chunk,
-                &mut self.delay,
-            );
-            Self::dpcd_status(done, n)?;
-            idx::copy(&mut buf[off..off + n], &chunk[..n]);
-            off += n;
-        }
-        Ok(())
+        self.port_dpcd().dpcd_read(addr, buf)
     }
-
-    /// Native writes of at most 16 bytes each; a NACK fails.
     fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), NvStatus> {
-        let mut off = 0usize;
-        while off < data.len() {
-            let n = (data.len() - off).min(AUX_MAX_BYTES);
-            let done = gp10x_aux::aux_write(
-                self.regs,
-                self.aux_port,
-                wire::NATIVE_WRITE,
-                addr + off as u32,
-                &data[off..off + n],
-                false,
-                &mut self.delay,
-            );
-            let d = done.map_err(aux_status)?;
-            if d.reply != REPLY_ACK {
-                return Err(INVALID_DATA);
-            }
-            off += n;
-        }
-        Ok(())
+        self.port_dpcd().dpcd_write(addr, data)
     }
 }
 
