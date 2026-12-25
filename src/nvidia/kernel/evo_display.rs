@@ -34,6 +34,7 @@ use nv_rs_core::gpu::evo_v0205::{
 use nv_rs_core::gpu::evo_v0205::{
     gp10x_sv3_dp_route, gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs,
 };
+use nv_rs_core::gpu::gp10x_pad_link::power_down_unused;
 use nv_rs_core::gpu::gp10x_sor_bringup::{sor_power_up, G_POWER_POLL};
 use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -768,27 +769,11 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
             h += 1;
         }
         wr32(pci, 0x619494, 8);
-        // Stock display state load also brings up two PLLs at 0xe808/0xe828 in steps and
-        // sets the pad block 0xe600..0xe61c / 0xe1b8 / 0xe2f0..f4 (P400 trace).
+        // Stock display state load also powers down the pad links nothing uses (a DP link powers
+        // its own up again) and sets the pad block 0xe600..0xe61c / 0xe1b8 / 0xe2f0..f4 (P400
+        // trace).
         wr32(pci, 0xe1b4, 0);
-        let mut v = rd32(pci, 0xe808);
-        if v != u32::MAX && v >> 20 != 0xbad {
-            v |= 0x0080_0000;
-            wr32(pci, 0xe808, v);
-            v |= 0x0040_0000;
-            wr32(pci, 0xe808, v);
-            delay_us(20);
-            v |= 0x0200_0000;
-            wr32(pci, 0xe808, v);
-            v |= 0x0100_0000;
-            wr32(pci, 0xe808, v);
-            delay_us(20);
-            let mut w = rd32(pci, 0xe828) | 0x0080_0000;
-            wr32(pci, 0xe828, w);
-            w |= 0x0040_0000;
-            wr32(pci, 0xe828, w);
-            delay_us(20);
-            wr32(pci, 0xe828, rd32(pci, 0xe828) | 0x0100_0000);
+        if power_down_unused(&mut EvoPciBar0 { pci }).is_ok() {
             pascal_pad_cycle(pci);
         }
         // Stock (P400 trace, display state load and again before its modeset) switches a

@@ -1,11 +1,12 @@
 //! Lighting a dark DisplayPort link on a Pascal (GP10x) SOR, and turning it off again.
 //!
-//! `[S]` (580.178.04) The order is that of `_nv026557rm`, the body of the DP link control:
-//! spread on / off script, crossbar route (`_nv022900rm`), "before training" script, then per
+//! `[S]` (580.178.04) The order is that of `_nv026557rm`, the body of the DP link control: pad
+//! link power (`gp10x_pad_link`), spread on / off script, crossbar route (`_nv022900rm`), "before training" script, then per
 //! link configuration the link-rate script, rate and lane count, unused lanes off
 //! (`_nv056908rm`), enhanced framing (`_nv026559rm`), clock recovery and channel equalisation
 //! (`dp_link_train`), and the "after training" script. A request for no lanes runs
-//! the "link disable" script instead, and only on a link that is on. All of it happens before
+//! the "link disable" script instead, and only on a link that is on, then powers the pad link
+//! down. All of it happens before
 //! the Core channel update attaches the head; what belongs to the head is [`HeadTransport`]
 //! before that update, and the clock script (`gp10x_dp_script`) in supervisor 2.
 //!
@@ -20,6 +21,7 @@ use crate::gpu::dp_link_train::{
 use crate::gpu::evo_v0205::gp10x_tmds_link_route;
 use crate::gpu::gp10x_dp_drive::DpOutput;
 use crate::gpu::gp10x_dp_script::{check, run, ScriptError, ScriptTables, Target};
+use crate::gpu::gp10x_pad_link::{pad_link, power_down, power_up};
 use crate::gpu::gp10x_sor_bringup::{Poll, LINKCTL_ENABLE};
 use crate::gpu::gp10x_sor_dp_link::{Gp10xDpLink, GP10X_SOURCE};
 use crate::gpu::registers::{rmw32, RegisterIo};
@@ -201,7 +203,7 @@ impl<R: RegisterIo, D: FnMut(u32)> DpSorLink for ScriptedLink<'_, '_, R, D> {
 
 /// Lights the dark link `link` (on `target`, wired to pad macro `pad_macro`) for a mode of
 /// `pclk_khz`. The SOR must be powered and the AUX pad on. Everything that can be refused is
-/// refused before the first write; a later failure ends with the disable script.
+/// refused before the first write; a later failure ends with the link and its pad link off.
 pub fn light<R: RegisterIo, D: FnMut(u32)>(
     link: &mut Gp10xDpLink<'_, R, D>,
     rom: &[u8],
@@ -221,7 +223,7 @@ pub fn light<R: RegisterIo, D: FnMut(u32)>(
     link.pad_cal_poll = PAD_CAL_POLL;
     let trained = sequence(link, rom, scripts, target, pad_macro, pclk_khz);
     if trained.is_err() {
-        let _ = run(link, rom, &scripts.tables, scripts.disable, target);
+        let _ = turn_off(link, rom, scripts, target, pad_macro);
     }
     trained
 }
@@ -234,6 +236,7 @@ fn sequence<R: RegisterIo, D: FnMut(u32)>(
     pad_macro: u32,
     pclk_khz: u32,
 ) -> Result<Trained, LightError> {
+    power_up(link, pad_link(pad_macro, target.link_b))?;
     run(link, rom, &scripts.tables, scripts.spread_off, target)?;
     route(link, target, pad_macro)?;
     run(link, rom, &scripts.tables, scripts.before, target)?;
@@ -256,7 +259,19 @@ fn route<R: RegisterIo>(regs: &mut R, target: &Target, pad_macro: u32) -> Result
     rmw32(regs, reg, FIELD, word & FIELD)
 }
 
-/// Turns the link off with the board's disable script when it is on, and the head's copy of its
+fn turn_off<R: RegisterIo, D: FnMut(u32)>(
+    link: &mut Gp10xDpLink<'_, R, D>,
+    rom: &[u8],
+    scripts: &DpScripts,
+    target: &Target,
+    pad_macro: u32,
+) -> Result<(), LightError> {
+    run(link, rom, &scripts.tables, scripts.disable, target)?;
+    power_down(link, pad_link(pad_macro, target.link_b))?;
+    Ok(())
+}
+
+/// Turns the link and its pad link off when the link is on, and the head's copy of its
 /// link enable (`0x616600`, which the display script table's "off" script clears `[S]`).
 /// `Ok(false)` when the link was off already.
 pub fn extinguish<R: RegisterIo, D: FnMut(u32)>(
@@ -264,13 +279,14 @@ pub fn extinguish<R: RegisterIo, D: FnMut(u32)>(
     rom: &[u8],
     scripts: &DpScripts,
     target: &Target,
+    pad_macro: u32,
 ) -> Result<bool, LightError> {
     check(rom, &scripts.tables, scripts.disable, target, true)?;
     let linkctl = link.linkctl();
     if link.read32(linkctl)? & LINKCTL_ENABLE == 0 {
         return Ok(false);
     }
-    run(link, rom, &scripts.tables, scripts.disable, target)?;
+    turn_off(link, rom, scripts, target, pad_macro)?;
     rmw32(
         link,
         HEAD_LINKCTL + target.head * HEAD_STRIDE,

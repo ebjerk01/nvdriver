@@ -103,6 +103,7 @@ pub mod gp10x_aux;
 pub mod gp10x_dp_bringup;
 pub mod gp10x_dp_drive;
 pub mod gp10x_dp_script;
+pub mod gp10x_pad_link;
 pub mod gp10x_sor_bringup;
 pub mod gp10x_sor_dp_link;
 pub mod gr_fecs_start;

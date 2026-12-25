@@ -21,9 +21,12 @@ const T: Target = Target {
 const PAD_MACRO: u32 = 1;
 const ROUTE: u32 = 0x61_2488;
 const PAD_CAL: u32 = 0x61_c034;
+/// Pad link power-down bits; this output is pad link 3, bit 25.
+const PAD_POWER: u32 = 0xe808;
 
 /// The SOR and AUX registers with a sink behind them. The sink sees a training pattern only
-/// from a link that is routed, enabled and running at the rate and lane count it was told.
+/// from a link that is routed, enabled, has a powered pad link and runs at the rate and lane
+/// count it was told.
 struct Card {
     bar: MockBar0,
     dpcd: [u8; 0x700],
@@ -38,6 +41,8 @@ impl Card {
         let mut bar = MockBar0::new();
         for (reg, v) in [
             (0x61_2300, 0x0098_7080),
+            (PAD_POWER, 0x93c0_0000),
+            (ROUTE - 0x80, 0x800),
             (ROUTE, 0x800),
             (0x61_c004, 1),
             (0x61_c00c, 0x0505_03f0),
@@ -67,6 +72,7 @@ impl Card {
         let get = |r| self.bar.get(r);
         let linkctl = get(0x61_c18c);
         let lit = get(ROUTE) & 0x1f == 0x11
+            && get(PAD_POWER) & 1 << 25 == 0
             && linkctl & 1 != 0
             && linkctl >> 16 & 1 << lane != 0
             && get(0x61_c1b0) & 1 << lane != 0
@@ -281,6 +287,7 @@ fn light_card(card: &mut Card, r: &Rom, s: &DpScripts, pclk: u32) -> Result<Trai
 fn assert_lit(card: &Card, linkctl: u32, lane_power: u32) {
     for (reg, want) in [
         (ROUTE, 0x731),
+        (PAD_POWER, 0x90c0_0000),
         (0x61_c00c, 0x0505_0310),
         (0x61_c010, 0x12f),
         (0x61_c014, 0x0002_0000),
@@ -356,6 +363,7 @@ fn a_bad_cable_falls_back_and_then_fails_with_the_link_off() {
     let e = light_card(&mut card, &r, &s, 65_000);
     assert_eq!(e, Err(LightError::Train(TrainError::Exhausted)));
     assert_eq!(card.bar.get(0x61_c18c) & 1, 0);
+    assert_eq!(card.bar.get(PAD_POWER), 0x93c0_0000);
     assert_eq!(card.bar.get(0x61_c1b0) & 0xf, 0);
     assert_eq!(card.bar.get(0x61_c0e8), 0x8d11_1a21);
 }
@@ -402,7 +410,7 @@ fn extinguish_runs_the_disable_script_on_a_lit_link_only() {
     let luts = luts();
     let off = |card: &mut Card| {
         let mut link = Gp10xDpLink::new(card, T.sor, 1, PORT, &luts, |_| {}).unwrap();
-        extinguish(&mut link, &r.bytes, &s, &T)
+        extinguish(&mut link, &r.bytes, &s, &T, PAD_MACRO)
     };
     assert_eq!(off(&mut card), Ok(false));
     assert!(card.bar.writes.is_empty());
@@ -410,6 +418,7 @@ fn extinguish_runs_the_disable_script_on_a_lit_link_only() {
     card.bar.set(HEAD_LINKCTL + 0x1800, 0x0003_4101);
     assert_eq!(off(&mut card), Ok(true));
     assert_eq!(card.bar.get(0x61_c18c), 0x0003_4000);
+    assert_eq!(card.bar.get(PAD_POWER), 0x93c0_0000);
     // Stock's blanked head keeps the rest of its copy.
     assert_eq!(card.bar.get(HEAD_LINKCTL + 0x1800), 0x0003_4100);
     // Lighting it again works.

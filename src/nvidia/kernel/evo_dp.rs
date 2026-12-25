@@ -324,7 +324,7 @@ pub(crate) unsafe fn bring_up(
             match head_side.and_then(|h| h.program(&mut link, head).map_err(LightError::from)) {
                 Ok(()) => Ok(t),
                 Err(e) => {
-                    let _ = extinguish(&mut link, rom.bytes(), &scripts, &target);
+                    let _ = extinguish(&mut link, rom.bytes(), &scripts, &target, out.pad_macro);
                     Err(e)
                 }
             }
@@ -379,7 +379,7 @@ pub(crate) unsafe fn shut_down(
         return;
     };
     let was_on = match Gp10xDpLink::new(&mut io, sor, sublink, out.port, luts, delay_us) {
-        Ok(mut link) => extinguish(&mut link, rom.bytes(), &scripts, &target),
+        Ok(mut link) => extinguish(&mut link, rom.bytes(), &scripts, &target, out.pad_macro),
         Err(s) => Err(s.into()),
     };
     pad.restore(&mut io, false);
