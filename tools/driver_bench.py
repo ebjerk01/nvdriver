@@ -34,6 +34,7 @@ from install_preflight import secure_boot
 
 MODULES = ("nvidia", "nvidia_rs")
 MODULE_ROOT = Path("/sys/module")
+MODULE_TOOLS = ("rmmod", "modprobe", "modinfo", "objcopy")
 DECOMPRESSORS = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}
 SCRIPT = Path(__file__).resolve()
 SCHEMA = 1
@@ -660,7 +661,7 @@ def describe_reason(problem):
         "module_signature_policy": "cannot rule out enforced module signatures, lockdown or Secure Boot. Skip the module cycle",
         "module_not_loaded": "modprobe exited successfully but the module is not loaded",
         "module_build_changed": "the reloaded module is a different build than the one unloaded",
-        "module_params_unverified": "cannot read the module's current parameters, so it cannot be reloaded with the same ones",
+        "module_params_unverified": "cannot verify the running parameters or modprobe supplies additional options. Skip the module cycle",
         "module_params_changed": "the reloaded module has different parameters than the one unloaded",
         "module_load_blocked": "`modprobe --show-depends` shows that modprobe would run an install command that loads nothing (for example a bring-up `install nvidia_rs /bin/false` block) instead of the module, so neither the reload nor the recovery command could restore the driver. The test needs a configuration in which modprobe inserts the module; otherwise unload and load it by hand",
         "module_loader_unverified": "cannot confirm that modprobe would insert the module again after the unload: `modprobe --show-depends` failed or did not list the module, or the configuration runs a custom install command in its place. The tool does not time a custom install command; unload and load the module by hand to measure it",
@@ -1040,7 +1041,7 @@ BLOCKING_INSTALL_COMMANDS = frozenset({"false", "true", "exit", ":"})
 
 
 def module_loader(module):
-    """Return the planned image path, "blocked", "custom" or None if unknown.
+    """Return the image path, "options", "blocked", "custom" or None if unknown.
 
     `modprobe --show-depends` resolves the configuration the way the reload
     would (install patterns such as `install nvidia* ...`, soft dependencies,
@@ -1062,9 +1063,14 @@ def module_loader(module):
             image = Path(fields[0])
             stem = re.sub(r"\.ko(\.\w+)?$", "", image.name)
             if stem.replace("-", "_") == name:
+                # Even an unset sysfs value can acquire an override from modprobe.d.
+                if len(fields) != 1:
+                    return "options"
                 images.append(image)
         elif action == "install":
             commands.append(rest)
+        elif action != "builtin":
+            return None
     # An install command anywhere in the plan, for example on a soft
     # dependency, also runs during the reload, so it refuses the cycle too.
     if not commands:
@@ -1101,7 +1107,7 @@ def module_cycle(args, module):
         return [], error("root_required", "--module-cycle")
     if not getattr(args, "yes", False):
         return [], error("confirmation_required", "--module-cycle")
-    for tool in ("rmmod", "modprobe", "modinfo", "objcopy"):
+    for tool in MODULE_TOOLS:
         if not shutil.which(tool):
             return [], error("tool_missing", tool)
     if loaded_module() != module:
@@ -1125,6 +1131,8 @@ def module_cycle(args, module):
     # Unload only if modprobe would insert the module again, not run a command
     # in its place. A custom install command is not timed.
     loader = module_loader(module)
+    if loader == "options":
+        return [], error("module_params_unverified", "module cycle")
     if loader == "blocked":
         return [], error("module_load_blocked", "module cycle")
     if not isinstance(loader, Path):
@@ -1666,7 +1674,7 @@ def write_sharing_report(args):
         validate(run)
     cases = {*TEST_HELP, "identity", "llm_cuda", "llm_vulkan"}
     names = {name for group in GROUPS.values() for case in group for name in metric_names(case)}
-    operations = (cases | names | cuda.SIGNATURES.keys() |
+    operations = (cases | names | cuda.SIGNATURES.keys() | {*MODULE_TOOLS, *DECOMPRESSORS.values()} |
                   {"nvidia-smi", "vulkaninfo", "BAR1 DMA-BUF mmap", "module cycle", "system call",
                    "kernel taint check", "ps kernel task check", "kernel task check", "worker",
                    LLM_NOT_SELECTED})

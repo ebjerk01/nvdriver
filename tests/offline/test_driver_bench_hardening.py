@@ -29,7 +29,7 @@ def sample(value=20):
     return {"value": value, "bytes": None}
 
 
-INSMOD_NVIDIA_RS = "insmod /lib/modules/7.0.0/updates/dkms/nvidia_rs.ko.zst pci_target=*\n"
+INSMOD_NVIDIA_RS = "insmod /lib/modules/7.0.0/updates/dkms/nvidia_rs.ko.zst\n"
 
 
 def fake_modprobe(directory, show_depends):
@@ -143,7 +143,7 @@ class ModuleCycleTest(unittest.TestCase):
 
     def test_build_note_comes_from_the_planned_image(self):
         image = Path("/lib/modules/nvidia_rs.ko.zst")
-        plan = f"insmod /lib/modules/drm.ko\ninsmod {image} pci_target=*\n"
+        plan = f"insmod /lib/modules/drm.ko\ninsmod {image}\n"
         with patch.object(bench, "command_output", return_value=plan):
             self.assertEqual(bench.module_loader("nvidia_rs"), image)
 
@@ -181,6 +181,15 @@ class ModuleCycleTest(unittest.TestCase):
             self.assertIsNone(bench.running_build_id("m"))
             (notes / ".note.gnu.build-id").write_bytes(b"\x04\0\0\0abcd")
             self.assertEqual(bench.running_build_id("m"), b"\x04\0\0\0abcd")
+
+    def test_configured_module_options_refuse_before_unload(self):
+        for option in ("NVreg_RegistryDwordsPerDevice=override", "pci_target=*", "foo="):
+            with self.subTest(option=option):
+                plan = INSMOD_NVIDIA_RS.rstrip() + " " + option + "\n"
+                trials, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC"] * 2,
+                                                     show_depends=plan)
+                run.assert_not_called()
+                self.assertEqual((trials, problem["code"]), ([], "module_params_unverified"))
 
     def test_reload_passes_the_live_parameters_and_verifies_them_afterwards(self):
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"])
@@ -248,6 +257,16 @@ class ModuleCycleTest(unittest.TestCase):
             report = bench.run(args)
         bench.validate(report)
         return report
+
+    def test_shared_missing_tools_keep_only_known_executable_names(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            for name in ("objcopy", "zstd", "/private/missing"):
+                capture = self.module_run(bench.error("tool_missing", name))
+                (root / "a.json").write_text(json.dumps(capture))
+                self.assertEqual(bench.main(["report", str(root / "a.json"), "--out-dir", str(root)]), 0)
+                run = json.loads((root / "result.json").read_text())["runs"][0]
+                self.assertEqual(run["worker_errors"][0]["operation"], name if "/" not in name else "details removed")
 
     def test_ctrl_c_before_unload_survives_an_early_refusal(self):
         def interrupt():
@@ -1070,6 +1089,7 @@ class CaptureHandlingTest(unittest.TestCase):
                   "distro_version": "24.04", "device_name": "GPU", "distro": "Ubuntu"}
         cleaned = share.identity(driver, [])
         self.assertEqual((cleaned["kernel"], cleaned["distro_version"]), ("6.8.0", "24.04"))
+        self.assertIsNone(share.identity(driver, ["24.04"])["distro_version"])
         wsl = share.identity({**driver, "kernel": "6.6.87.2-microsoft-standard-WSL2"}, [])
         self.assertEqual(wsl["kernel"], "6.6.87.2-microsoft-standard-WSL2")
         for key in ("nvrm_version", "module_version"):
@@ -1094,6 +1114,7 @@ class CaptureHandlingTest(unittest.TestCase):
             root = Path(tmp)
             capture = self.report()
             capture["driver"]["kernel"] = "6.12.0-labhost01"
+            capture["driver"]["distro_version"] = "24.04-labhost02"
             (root / "a.json").write_text(json.dumps(capture))
             self.assertEqual(bench.main(["report", str(root / "a.json"), "--field-report",
                                          "--out-dir", str(root / "share")]), 0)

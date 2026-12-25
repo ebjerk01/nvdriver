@@ -156,7 +156,11 @@ Status-only parameters such as
 The test also asks `modprobe --show-depends MODULE`, a dry run that loads
 nothing, what the reload would do, so install patterns, soft dependencies and
 aliases resolve the way they will for the reload. It must list an `insmod` of
-the module. If it shows an install command that loads nothing instead, such as
+the module without any configured options. Even an unset parameter could
+otherwise acquire a new value at load time. If the plan supplies options,
+the test refuses to unload (`module_params_unverified`). Keep the module
+files and configuration unchanged throughout the test.
+If it shows an install command that loads nothing instead, such as
 a bring-up block `install nvidia_rs /bin/false` or `install nvidia* /bin/false`
 (which still lets `insmod` load the module by hand), neither the reload nor the
 printed recovery command could bring the driver back, and the test is refused
@@ -318,7 +322,8 @@ posting. The report command also accepts a single capture. The raw capture
 keeps the full kernel release (`uname -r`). The sharing files keep its numeric
 release and known distribution suffix parts, such as `-155-generic`, `-pve`,
 `.fc41.x86_64` or `-microsoft-standard-WSL2`, and show any other suffix part,
-for example a local version naming the machine, as `redacted`.
+for example a local version naming the machine, as `redacted`. Distribution
+versions are shared only for one to three numeric components (e.g. `24.04`).
 
 ```sh
 python3 tools/driver_bench.py report stock.json nvdriver.json --out-dir share

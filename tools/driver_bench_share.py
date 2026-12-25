@@ -132,8 +132,9 @@ def kernel_release(value):
 def identity(driver, secrets):
     cleaned = {key: public_label(driver.get(key), secrets) for key in ("device_name", "distro")}
     cleaned.update({key: (kernel_release if key == "kernel" else version)(driver.get(key))
-                    for key in ("kernel", "nvrm_version", "module_version", "distro_version")})
-    for key in ("kernel", "module_version"):
+                    for key in ("kernel", "nvrm_version", "module_version")})
+    cleaned["distro_version"] = match(driver.get("distro_version"), r"[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}")
+    for key in ("kernel", "module_version", "distro_version"):
         if cleaned[key] and any(re.search(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
                                           cleaned[key], re.I) for secret in secrets):
             cleaned[key] = None
