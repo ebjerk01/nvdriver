@@ -336,8 +336,9 @@ posting. The report command also accepts a single capture. The raw capture
 keeps the full kernel release (`uname -r`). The sharing files keep its numeric
 release and known distribution suffix parts, such as `-155-generic`, `-pve`,
 `.fc41.x86_64` or `-microsoft-standard-WSL2`, and show any other suffix part,
-for example a local version naming the machine, as `redacted`. Distribution
-versions are shared only for one to three numeric components (e.g. `24.04`).
+for example a local version naming the machine, as `redacted`. The sharing
+files keep only recognized public distribution names and versions with one
+to three numeric components (e.g. `24.04`). Custom image names stay local.
 
 ```sh
 python3 tools/driver_bench.py report stock.json nvdriver.json --out-dir share

@@ -72,7 +72,7 @@ def public_label(value, secrets):
     for secret in secrets:
         value = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)", "", value, flags=re.I)
     value = " ".join(value.split())
-    # Product and distro names use plain text. Drop paths, URLs, markup,
+    # Product names use plain text. Drop paths, URLs, markup,
     # shell fragments and identifiers embedded in unsupported label formats.
     return match(value, r"[\w .()+®™-]{1,120}")
 
@@ -130,11 +130,15 @@ def kernel_release(value):
 
 
 def identity(driver, secrets):
-    cleaned = {key: public_label(driver.get(key), secrets) for key in ("device_name", "distro")}
+    cleaned = {"device_name": public_label(driver.get("device_name"), secrets)}
+    # os-release NAME can identify a private image even when it contains only plain words.
+    cleaned["distro"] = match(driver.get("distro"), r"Ubuntu|Debian GNU/Linux|Fedora Linux|Arch Linux|"
+                              r"Linux Mint|Pop!_OS|NixOS|Gentoo|Alpine Linux|openSUSE (?:Leap|Tumbleweed)|"
+                              r"Red Hat Enterprise Linux|Rocky Linux|AlmaLinux|CentOS Stream|Nobara Linux")
     cleaned.update({key: (kernel_release if key == "kernel" else version)(driver.get(key))
                     for key in ("kernel", "nvrm_version", "module_version")})
     cleaned["distro_version"] = match(driver.get("distro_version"), r"[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}")
-    for key in ("kernel", "module_version", "distro_version"):
+    for key in ("kernel", "module_version", "distro", "distro_version"):
         if cleaned[key] and any(re.search(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
                                           cleaned[key], re.I) for secret in secrets):
             cleaned[key] = None

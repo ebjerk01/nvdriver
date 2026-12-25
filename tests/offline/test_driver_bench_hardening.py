@@ -1125,6 +1125,8 @@ class CaptureHandlingTest(unittest.TestCase):
                   "distro_version": "24.04", "device_name": "GPU", "distro": "Ubuntu"}
         cleaned = share.identity(driver, [])
         self.assertEqual((cleaned["kernel"], cleaned["distro_version"]), ("6.8.0", "24.04"))
+        self.assertEqual(cleaned["distro"], "Ubuntu")
+        self.assertIsNone(share.identity(driver, ["Ubuntu"])["distro"])
         self.assertIsNone(share.identity(driver, ["24.04"])["distro_version"])
         wsl = share.identity({**driver, "kernel": "6.6.87.2-microsoft-standard-WSL2"}, [])
         self.assertEqual(wsl["kernel"], "6.6.87.2-microsoft-standard-WSL2")
@@ -1150,6 +1152,7 @@ class CaptureHandlingTest(unittest.TestCase):
             root = Path(tmp)
             capture = self.report()
             capture["driver"]["kernel"] = "6.12.0-labhost01"
+            capture["driver"]["distro"] = "Ubuntu labhost-private"
             capture["driver"]["distro_version"] = "24.04-labhost02"
             (root / "a.json").write_text(json.dumps(capture))
             self.assertEqual(bench.main(["report", str(root / "a.json"), "--field-report",
