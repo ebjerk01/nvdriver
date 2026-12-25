@@ -265,11 +265,10 @@ manifest URL when a needed file is missing. Copy manually fetched files into
 the cache under their manifest names.
 
 Use `--llama-bin DIR` for a local build and `--llm-model PATH` for a local
-GGUF. The benchmark also recognizes `LLAMA_BENCH`, `LLAMA_COMPLETION`,
-`LLAMA_MODEL`, and `CUDA_LIB_DIR`. A local llama.cpp is used only when you
-name it with `--llama-bin`, `LLAMA_BENCH` or `LLAMA_COMPLETION`. A build under
-`target/llama.cpp/build/bin` is not picked up automatically, and the pinned,
-hash-checked downloads are used otherwise. Run only a local build you trust:
+GGUF. The benchmark reads `LLAMA_MODEL` and `CUDA_LIB_DIR`. It ignores
+`LLAMA_BENCH` and `LLAMA_COMPLETION` inherited from other tools. Without
+`--llama-bin` it uses the pinned, hash-checked downloads.
+Run only a local build you trust:
 it is recorded as unverified. Use the same build and GGUF on both drivers.
 Model paths with a comma are linked under a comma-free name in a temporary
 folder, because `llama-bench` splits `-m` at commas.

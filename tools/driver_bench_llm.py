@@ -391,22 +391,12 @@ def runtime_in(directory, tag, origin):
 
 
 def local_runtime(options):
-    if options["llama_bin"]:
-        runtime = runtime_in(Path(options["llama_bin"]), "external", "local")
-        if runtime:
-            return runtime
-        raise Skip("--llama-bin must contain executable llama-bench and llama-completion or llama-cli")
-    # A build left in the checkout is never used implicitly. A local runtime
-    # needs --llama-bin or an explicit LLAMA_BENCH or LLAMA_COMPLETION.
-    bench_env, completion_env = (os.environ.get(name) for name in ("LLAMA_BENCH", "LLAMA_COMPLETION"))
-    if not (bench_env or completion_env):
+    if not options["llama_bin"]:
         return None
-    bench = Path(bench_env or Path(completion_env).parent / "llama-bench").resolve()
-    completion = (Path(completion_env).resolve() if completion_env else
-                  executable(bench.parent / "llama-completion", bench.parent / "llama-cli"))
-    if executable(bench) and completion and executable(completion):
-        return Runtime(bench, completion, (bench.parent, completion.parent), "external", "local")
-    raise Skip("LLAMA_BENCH or LLAMA_COMPLETION points to an incomplete llama.cpp build")
+    runtime = runtime_in(Path(options["llama_bin"]), "external", "local")
+    if not runtime:
+        raise Skip("--llama-bin must contain executable llama-bench and llama-completion or llama-cli")
+    return runtime
 
 
 def cached_archive(key, cache, offline, report_artifact, staging_root):

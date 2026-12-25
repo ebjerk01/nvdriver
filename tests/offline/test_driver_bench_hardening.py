@@ -580,14 +580,15 @@ class LlmTrustTest(unittest.TestCase):
                 self.assertIsNone(llm.local_runtime({"llama_bin": None}))
             finally:
                 os.chdir(cwd)
-            with patch.dict(os.environ, {"LLAMA_BENCH": str(checkout / "llama-bench")}):
-                runtime = llm.local_runtime({"llama_bin": None})
-                self.assertEqual((runtime.bench.name, runtime.completion.name, runtime.origin),
-                                 ("llama-bench", "llama-completion", "local"))
-            with patch.dict(os.environ, {"LLAMA_COMPLETION": str(checkout / "missing")}):
-                with self.assertRaisesRegex(llm.Skip, "incomplete"):
-                    llm.local_runtime({"llama_bin": None})
-            self.assertEqual(llm.local_runtime({"llama_bin": str(checkout)}).bench, checkout / "llama-bench")
+            for name in ("LLAMA_BENCH", "LLAMA_COMPLETION"):
+                with self.subTest(name=name), patch.dict(os.environ, {name: str(checkout / name.lower().replace("_", "-"))}):
+                    self.assertIsNone(llm.local_runtime({"llama_bin": None}))
+            runtime = llm.local_runtime({"llama_bin": str(checkout)})
+            self.assertEqual((runtime.bench, runtime.completion, runtime.origin),
+                             (checkout / "llama-bench", checkout / "llama-completion", "local"))
+            (checkout / "llama-completion").unlink()
+            with self.assertRaisesRegex(llm.Skip, "--llama-bin"):
+                llm.local_runtime({"llama_bin": str(checkout)})
 
     def test_cache_must_be_private_to_this_user(self):
         with tempfile.TemporaryDirectory() as tmp:

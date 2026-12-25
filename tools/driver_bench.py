@@ -1777,8 +1777,7 @@ def parse_args(argv):
                          "parameters privately, excluded GPUs that must stay unbound and approve the cycle")
     capture.add_argument("--llm", action="store_true", help=f"opt in to llama.cpp inference ({llm.OPT_IN_COST})")
     capture.add_argument("--llama-bin", type=Path, metavar="DIR",
-                         help="use llama-bench and llama-completion or llama-cli from this directory. "
-                              "A local build is only used when named here or by LLAMA_BENCH or LLAMA_COMPLETION")
+                         help="run an unverified local llama-bench and llama-completion or llama-cli from this directory")
     capture.add_argument("--allow-source-build", action="store_true",
                          help="with --llm, compile the pinned llama.cpp source (nvcc, CMake, several minutes) "
                               "if the downloaded CUDA binary does not support this GPU")
