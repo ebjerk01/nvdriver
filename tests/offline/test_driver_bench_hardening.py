@@ -614,6 +614,28 @@ class LlmTrustTest(unittest.TestCase):
             with self.assertRaisesRegex(llm.Skip, "real directory"):
                 llm.private_dir(link)
 
+    def test_replaceable_ancestor_stops_cache_setup_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / "shared"
+            shared.mkdir()
+            shared.chmod(0o777)
+            link = root / "alias"
+            link.symlink_to(shared)
+            for parent in (shared, link):
+                with self.subTest(parent=parent), self.assertRaisesRegex(llm.Skip, "parent"):
+                    llm.private_dir(parent / "new" / "cache")
+                self.assertFalse((shared / "new").exists())
+            shared.chmod(0o1777)
+            with self.assertRaises(llm.Skip):
+                llm.private_dir(shared)
+            self.assertEqual(shared.stat().st_mode & 0o1777, 0o1777)
+            llm.private_dir(shared / "new" / "cache")
+            self.assertEqual((shared / "new").stat().st_mode & 0o777, 0o700)
+            for path in (link / "new" / "cache", shared / "new" / ".."):
+                with self.subTest(path=path), self.assertRaisesRegex(llm.Skip, "parent"):
+                    llm.private_dir(path)
+
     def test_extracted_tree_is_reused_only_when_private(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)

@@ -235,7 +235,11 @@ build and one private copy of the model per worker. The default model is sized f
 the weights, KV cache and working buffers.
 
 Files are cached in `${XDG_CACHE_HOME:-~/.cache}/nvdriver-bench` or the folder
-given by `--cache-dir`. The tool creates the cache and everything it extracts
+given by `--cache-dir`. Use a dedicated folder without symlinks or `..` in its
+path. Each parent must belong to you or root. A group- or world-writable
+parent is allowed only with the sticky bit (as on `/tmp`), so other users
+cannot replace your cache after verification. A sticky directory itself
+cannot serve as the cache. The tool creates the cache and everything it extracts
 or builds owner-only. An existing cache folder that you own is tightened in
 place (group/other write removed, with a one-line notice). Extracted llama.cpp
 programs and libraries are different: a cached tree is reused only if it is

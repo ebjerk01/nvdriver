@@ -115,9 +115,23 @@ def private_dir(path):
     are reused and executed, so nobody else may be able to change them. A
     directory that another user owns, or a symlink, is refused.
     """
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = path.absolute()
+    if ".." in path.parts or path == path.parent:
+        raise Skip("Choose a dedicated --cache-dir without parent references")
+    # Check from the root down: a replaceable parent defeats every check on a cached binary.
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            parent.mkdir(mode=0o700, exist_ok=True)
+            info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()) or
+                (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+            raise Skip(f"Unsafe cache parent {parent}. Choose a real directory owned by this user "
+                       "or root that others cannot write, or a sticky temporary directory")
+    path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & stat.S_ISVTX:
         raise Skip(f"{path} must be a real directory owned by this user that others cannot write. "
                    "Fix its owner and permissions or choose another --cache-dir")
     if info.st_mode & 0o022:
