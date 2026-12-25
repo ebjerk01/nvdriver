@@ -965,23 +965,18 @@ def live_parameters(module):
     """The module's current parameters as modprobe arguments, or None if unknown.
 
     modprobe loads by name, so a bare reload would drop options such as
-    pci_target and could bind devices beyond this trial's scope. Preserve
-    empty device selectors and per-device maps so modprobe.d cannot
-    re-enable binding, SR-IOV or hardware overrides.
+    pci_target and could bind devices beyond this trial's scope. An explicit
+    empty value can override a nonempty module default.
     Anything that cannot be read or passed back safely refuses the cycle.
     """
     directory = MODULE_ROOT / module / "parameters"
-    if not directory.is_dir():
-        return []
     arguments = []
     try:
         for entry in sorted(directory.iterdir()):
             if entry.name in STATUS_ONLY_PARAMETERS:
                 continue
             value = entry.read_text().removesuffix("\n")
-            preserve_empty = entry.name in ("pci_target", "sriov_bdfs") or (
-                module == "nvidia_rs" and entry.name.endswith("_map"))
-            if value == "(null)" or (value == "" and not preserve_empty):
+            if value == "(null)":
                 continue
             # "*" is nvidia_rs's default pci_target (all GPUs). modprobe gets
             # each argument as is, without a shell.

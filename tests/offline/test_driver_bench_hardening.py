@@ -217,18 +217,16 @@ class ModuleCycleTest(unittest.TestCase):
         self.assertIn("error", trials[0]["module_load_us"])
         self.assertIn("`modprobe nvidia_rs pci_target=0000:01:00.0`", stderr)
 
-    def test_empty_device_selectors_and_maps_are_passed_back_not_dropped(self):
-        # An empty pci_target acquires no GPU. Dropping it would reload with "*".
+    def test_explicit_empty_parameters_override_nonempty_defaults(self):
+        # Omitting these would restore "*" for pci_target and "580" for ga10x_gsp_rm.
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
             params = Path(tmp) / "nvidia_rs" / "parameters"
             params.mkdir(parents=True)
-            (params / "pci_target").write_text("\n")
-            (params / "sriov_bdfs").write_text("\n")
-            (params / "gpc_clk_offset_map").write_text("\n")
-            (params / "vram_limit_mb_map").write_text("\n")
-            (params / "blank").write_text("\n")
+            names = ["ga10x_gsp_rm", "gpc_clk_offset_map", "pci_target", "sriov_bdfs", "vram_limit_mb_map"]
+            for name in names:
+                (params / name).write_text("\n")
             selectors = bench.live_parameters("nvidia_rs")
-            self.assertEqual(selectors, ["gpc_clk_offset_map=", "pci_target=", "sriov_bdfs=", "vram_limit_mb_map="])
+            self.assertEqual(selectors, [f"{name}=" for name in names])
             (params / "pci_target").write_text(" * \n")
             self.assertIsNone(bench.live_parameters("nvidia_rs"))
         _, problem, run, _ = self.cycle(loaded=["nvidia_rs"] * 2, running=["ABC", "ABC"],
@@ -419,18 +417,19 @@ class ModuleCycleTest(unittest.TestCase):
 
     def test_live_parameters_come_from_sysfs_and_unsafe_values_refuse(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
-            self.assertEqual(bench.live_parameters("m"), [])
+            self.assertIsNone(bench.live_parameters("m"))
             params = Path(tmp) / "m" / "parameters"
             params.mkdir(parents=True)
+            self.assertEqual(bench.live_parameters("m"), [])
             (params / "pci_target").write_text("0000:01:00.0\n")
             (params / "enable").write_text("Y\n")
             (params / "unset").write_text("(null)\n")
             (params / "blank").write_text("\n")
-            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=0000:01:00.0"])
+            self.assertEqual(bench.live_parameters("m"), ["blank=", "enable=Y", "pci_target=0000:01:00.0"])
             (params / "pci_target").write_text("*\n")
-            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=*"])
+            self.assertEqual(bench.live_parameters("m"), ["blank=", "enable=Y", "pci_target=*"])
             (params / "sriov_reveal_armed").write_text("N\n")
-            self.assertEqual(bench.live_parameters("m"), ["enable=Y", "pci_target=*"])
+            self.assertEqual(bench.live_parameters("m"), ["blank=", "enable=Y", "pci_target=*"])
             (params / "name").write_text("has space\n")
             self.assertIsNone(bench.live_parameters("m"))
             (params / "name").write_text("\n")

@@ -146,19 +146,18 @@ Before unloading, the test checks that `modinfo` reports the running module's
 byte for byte. This requires `objcopy` and, for compressed modules, `zstd`,
 `xz` or `gzip`. A missing tool, unreadable note or mismatch stops the cycle
 before `rmmod`. The current parameters under `/sys/module/MODULE/parameters`
-must be readable and safe to pass back to `modprobe`. Unset values are
-omitted. Empty `pci_target`, `sriov_bdfs` and `nvidia_rs`
-per-device `*_map` settings are passed back as `name=` so that `modprobe.d`
-cannot restore device bindings or overrides that were disabled at runtime.
-Status-only parameters such as
-`sriov_reveal_armed` are not passed back.
+must be readable and safe to pass back to `modprobe`. The test passes empty
+strings as `name=`. Omitting an empty `pci_target` or `ga10x_gsp_rm` would
+restore the built-in default (`*` or `580`). The test skips values shown as
+`(null)` and status-only parameters such as `sriov_reveal_armed`.
 
 The test also asks `modprobe --show-depends MODULE`, a dry run that loads
 nothing, what the reload would do, so install patterns, soft dependencies and
 aliases resolve the way they will for the reload. It must list an `insmod` of
-the module without any configured options. Even an unset parameter could
-otherwise acquire a new value at load time. If the plan supplies options,
-the test refuses to unload (`module_params_unverified`). Keep the module
+the target module without any configured options. Even an unset parameter
+could otherwise acquire a new value at load time. Options on the target's
+`insmod` line stop the unload (`module_params_unverified`). This check
+does not apply to options on dependency lines. Keep the module
 files and configuration unchanged throughout the test.
 If it shows an install command that loads nothing instead, such as
 a bring-up block `install nvidia_rs /bin/false` or `install nvidia* /bin/false`
