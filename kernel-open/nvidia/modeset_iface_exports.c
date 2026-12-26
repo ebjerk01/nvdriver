@@ -89,6 +89,9 @@ extern u32 nv_rs_modeset_evo_gop_handback(u32 gpu_id, u32 enable);
 extern int nv_rs_modeset_evo_dp_link_test(u32 gpu_id, u32 mode, u32 arg, u32 pclk_khz,
 					  u32 *out, u32 words);
 extern u32 nv_rs_modeset_evo_gop_retire_head(u32 gpu_id, u32 head);
+extern int nv_rs_modeset_evo_dp_train(u32 gpu_id, u32 head, u32 sor, u32 dpy_id,
+				      u32 pclk_khz, u32 raster);
+extern u32 nv_rs_modeset_evo_dp_mode_fits(u32 gpu_id, u32 dpy_id, u32 pclk_khz);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
                                      const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
                                      const void *mode, void *out_plan);
@@ -864,6 +867,8 @@ EXPORT_SYMBOL(nv_rs_modeset_evo_gop_dpys);
 EXPORT_SYMBOL(nv_rs_modeset_evo_gop_handback);
 EXPORT_SYMBOL(nv_rs_modeset_evo_dp_link_test);
 EXPORT_SYMBOL(nv_rs_modeset_evo_gop_retire_head);
+EXPORT_SYMBOL(nv_rs_modeset_evo_dp_train);
+EXPORT_SYMBOL(nv_rs_modeset_evo_dp_mode_fits);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);

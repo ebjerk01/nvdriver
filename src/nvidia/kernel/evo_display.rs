@@ -31,7 +31,10 @@ use nv_rs_core::gpu::evo_v0205::{
     REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL, REG_PFB_PRI_MMU_INVALIDATE,
     REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
 };
-use nv_rs_core::gpu::evo_v0205::{gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs};
+use nv_rs_core::gpu::evo_v0205::{
+    gp10x_sv3_dp_route, gp10x_sv3_or_route, gp10x_tmds_link_route, gp10x_vpll_coeffs,
+};
+use nv_rs_core::gpu::gp10x_pad_link::power_down_unused;
 use nv_rs_core::gpu::gp10x_sor_bringup::{sor_power_up, G_POWER_POLL};
 use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -144,8 +147,8 @@ unsafe fn alloc_slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot>
     }
 }
 
-struct EvoPciBar0 {
-    pci: *mut c_void,
+pub(crate) struct EvoPciBar0 {
+    pub(crate) pci: *mut c_void,
 }
 
 impl RegisterIo for EvoPciBar0 {
@@ -172,14 +175,14 @@ impl RegisterIo for EvoPciBar0 {
 }
 
 #[inline(always)]
-unsafe fn rd32(pci: *mut c_void, off: u32) -> u32 {
+pub(crate) unsafe fn rd32(pci: *mut c_void, off: u32) -> u32 {
     let mut val = 0u32;
     let _ = unsafe { nv_rs_pci_read32(pci, u64::from(off), &mut val) };
     val
 }
 
 #[inline(always)]
-unsafe fn wr32(pci: *mut c_void, off: u32, val: u32) {
+pub(crate) unsafe fn wr32(pci: *mut c_void, off: u32, val: u32) {
     let _ = unsafe { nv_rs_pci_write32(pci, u64::from(off), val) };
 }
 
@@ -203,7 +206,7 @@ unsafe fn wr32_checked(pci: *mut c_void, off: u32, val: u32) -> Result<(), u32> 
 }
 
 #[inline(always)]
-fn delay_us(us: u32) {
+pub(crate) fn delay_us(us: u32) {
     let _ = crate::scheduling::LinuxScheduling.delay_us(us);
 }
 
@@ -766,27 +769,11 @@ unsafe fn init_pascal_sw_caps(pci: *mut c_void, gop_takeover: bool) {
             h += 1;
         }
         wr32(pci, 0x619494, 8);
-        // Stock display state load also brings up two PLLs at 0xe808/0xe828 in steps and
-        // sets the pad block 0xe600..0xe61c / 0xe1b8 / 0xe2f0..f4 (P400 trace).
+        // Stock display state load also powers down the pad links nothing uses (a DP link powers
+        // its own up again) and sets the pad block 0xe600..0xe61c / 0xe1b8 / 0xe2f0..f4 (P400
+        // trace).
         wr32(pci, 0xe1b4, 0);
-        let mut v = rd32(pci, 0xe808);
-        if v != u32::MAX && v >> 20 != 0xbad {
-            v |= 0x0080_0000;
-            wr32(pci, 0xe808, v);
-            v |= 0x0040_0000;
-            wr32(pci, 0xe808, v);
-            delay_us(20);
-            v |= 0x0200_0000;
-            wr32(pci, 0xe808, v);
-            v |= 0x0100_0000;
-            wr32(pci, 0xe808, v);
-            delay_us(20);
-            let mut w = rd32(pci, 0xe828) | 0x0080_0000;
-            wr32(pci, 0xe828, w);
-            w |= 0x0040_0000;
-            wr32(pci, 0xe828, w);
-            delay_us(20);
-            wr32(pci, 0xe828, rd32(pci, 0xe828) | 0x0100_0000);
+        if power_down_unused(&mut EvoPciBar0 { pci }).is_ok() {
             pascal_pad_cycle(pci);
         }
         // Stock (P400 trace, display state load and again before its modeset) switches a
@@ -1034,7 +1021,7 @@ unsafe fn pascal_ack_disp_intr(pci: *mut c_void) -> (u32, u32) {
     }
 }
 
-unsafe fn display_note(pci: *mut c_void, code: u32, value: u32) {
+pub(crate) unsafe fn display_note(pci: *mut c_void, code: u32, value: u32) {
     unsafe extern "C" {
         fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     }
@@ -1686,6 +1673,8 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 let gop_dpys = pascal_gop_dp_outputs(&slot.rt, &slot.topo);
                 slot.topo.gop_dp_mask = gop_dpys;
                 slot.rt.gop.dpys = gop_dpys;
+                slot.topo.native_dp_mask =
+                    crate::evo_dp::lightable_outputs(pci, &slot.topo.board);
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
@@ -2693,18 +2682,8 @@ unsafe fn pascal_sv2_tmds(
     unsafe {
         let hb = head * 0x800;
         let sb = sor * 0x800;
-        let (coeff, sdm) = gp10x_vpll_coeffs(pclk_khz).ok_or(-22)?;
-        wr32(pci, 0x6100bc + hb, 0x0033_3f85);
-        wr32(pci, 0x6100c0 + hb, rd32(pci, 0x6100c0 + hb) | 0x5);
-        // 0x610044 + head, 0x62c03c + head, 0x62c064 + head and 0x62502c are NOT written: stock
-        // programs mode-dependent isochronous/fetch values there (P400: 0x47/0x287/0x17 at 148.5 MHz,
-        // 0x3a/0x1fe/0x15 at 135 MHz, ...). Copying the 1080p constants made 119/135/146.25 MHz
-        // flicker; nouveau leaves them at their reset values.
-        wr32(pci, 0xe90c, rd32(pci, 0xe90c) | 0x0800_0000);
-        // VPLL (head): SDM, coefficients, then CFG2 SDM enables.
-        wr32(pci, 0x614150 + hb, sdm);
-        wr32(pci, 0x614144 + hb, coeff);
-        wr32(pci, 0x61414c + hb, rd32(pci, 0x61414c + hb) | 0x900);
+        let coeffs = gp10x_vpll_coeffs(pclk_khz).ok_or(-22)?;
+        crate::evo_dp::program_pascal_vpll(pci, head, coeffs);
         // SOR TMDS drive current of the ACTIVE sublink only (A: 0x61c118.., B: 0x61c198..),
         // stock leaves the other sublink's registers alone (P400 traces: DFP-1/A, DFP-3/B on
         // SOR0, DFP-5/B on SOR1). Stock (static analysis, `_nv057143rm`) writes the per-lane
@@ -2812,7 +2791,9 @@ unsafe fn pascal_sv2_tmds(
 /// `0x619494` and every head's `0x610798`, restart; SV2 = ack, program VPLL/SOR, *no* restart;
 /// SV3 = ack, OnInt3 clears, per-head/SOR state, restart, `0x619494 = 8`.
 ///
-/// `gop`: this GPU's Core was taken over from the GOP (`pascal_sv2_tmds`).
+/// `gop`: this GPU's Core was taken over from the GOP (`pascal_sv2_tmds`). `dp`: the head's SOR
+/// drives a DP link that is trained already; supervisor 2 runs its clock work instead of the
+/// TMDS setup.
 #[allow(clippy::too_many_arguments)]
 unsafe fn service_supervisor_pascal(
     pci: *mut c_void,
@@ -2823,6 +2804,7 @@ unsafe fn service_supervisor_pascal(
     enable_mode: u32,
     pclk_khz: u32,
     gop: bool,
+    dp: Option<&crate::evo_dp::ClockWork>,
 ) -> i32 {
     unsafe {
         let program = enable_mode == 1 && pclk_khz != 0;
@@ -2853,8 +2835,13 @@ unsafe fn service_supervisor_pascal(
                 seen |= 2;
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
                 if program {
-                    let tmds = pascal_sv2_tmds(pci, head, sor, pad_macro, sublink_b, pclk_khz, gop);
-                    if let Err(e) = tmds {
+                    let done = match dp {
+                        Some(work) => work.run(pci),
+                        None => {
+                            pascal_sv2_tmds(pci, head, sor, pad_macro, sublink_b, pclk_khz, gop)
+                        }
+                    };
+                    if let Err(e) = done {
                         sv2_err = e;
                     }
                 }
@@ -2872,7 +2859,10 @@ unsafe fn service_supervisor_pascal(
                         wr32(pci, 0x619e0c + i * 0x10, 0);
                         // SOR/sublink bitmask: bit 4 * SOR + (B ? 1 : 3) (stock: SOR0/A 0x8,
                         // SOR0/B 0x2, SOR1/B 0x20).
-                        let route = gp10x_sv3_or_route(sor, sublink_b);
+                        let route = match dp {
+                            Some(_) => gp10x_sv3_dp_route(pad_macro, sublink_b),
+                            None => gp10x_sv3_or_route(sor, sublink_b),
+                        };
                         wr32(pci, 0x619e08 + i * 0x10, if i == head { route } else { 0 });
                         i += 1;
                     }
@@ -3005,8 +2995,25 @@ pub(crate) unsafe fn service_supervisor(
         let has_sor_crossbar = slot.topo.has_sor_crossbar();
         let pci = slot.pci;
         if slot.rt.pascal {
-            // DCB link field 2 = sublink B (SOR protocol SINGLE_TMDS_B = 2).
-            let sublink_b = sor_proto == 2;
+            let is_dp = crate::evo_dp::is_dp_proto(sor_proto);
+            // DCB link field 2 = sublink B (SOR protocols SINGLE_TMDS_B = 2, DP_B = 9).
+            let sublink_b = matches!(sor_proto, 2 | 9);
+            let dp_idx = target_dpy.trailing_zeros() as usize;
+            let dp_work = if is_dp && enable_mode == 1 {
+                match crate::evo_dp::ClockWork::prepare(
+                    pci,
+                    &slot.topo.board,
+                    dp_idx,
+                    head,
+                    sor,
+                    pclk_khz,
+                ) {
+                    Ok(w) => Some(w),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
             if enable_mode == 1 && !pascal_sor_power_up(pci, &slot.rt, sor) {
                 // Trigger bit 31 still set after the poll: note `0x4556_0064 + sor` = `0x61c004`.
                 display_note(pci, 0x4556_0064 + sor, rd32(pci, 0x61c004 + sor * 0x800));
@@ -3021,8 +3028,12 @@ pub(crate) unsafe fn service_supervisor(
                 enable_mode,
                 pclk_khz,
                 gop,
+                dp_work.as_ref(),
             );
             if rc == 0 {
+                if enable_mode == 2 && slot.topo.native_dp_mask & target_dpy != 0 {
+                    crate::evo_dp::shut_down(pci, &slot.topo.board, dp_idx, head, sor);
+                }
                 if enable_mode == 1 {
                     slot.topo.set_head_active(
                         head,
@@ -3170,6 +3181,45 @@ pub(crate) unsafe fn service_supervisor(
     }
 }
 
+/// Trains the link of the native DP output `dpy_id` on `sor` for a mode on `head`, before the
+/// Core update that attaches the head (`evo_dp::bring_up`). Returns 0 or a negative errno.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`.
+#[inline(never)]
+pub(crate) unsafe fn dp_bring_up(
+    gpu_id: u32,
+    head: u32,
+    sor: u32,
+    dpy_id: u32,
+    mode: crate::evo_dp::Mode,
+) -> i32 {
+    // SAFETY: the caller's lock covers the slot and its device.
+    unsafe {
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return -19;
+        };
+        if !slot.rt.active || slot.pci.is_null() || head >= 4 || sor >= 4 {
+            return -19;
+        }
+        if dpy_id.count_ones() != 1 || slot.topo.native_dp_mask & dpy_id == 0 {
+            return -95;
+        }
+        let idx = dpy_id.trailing_zeros() as usize;
+        crate::evo_dp::bring_up(slot.pci, &slot.topo.board, idx, head, sor, mode)
+    }
+}
+
+/// Whether the sink last probed on the native DP output `dpy_id` takes a mode of `pclk_khz`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`.
+pub(crate) unsafe fn dp_mode_fits(gpu_id: u32, dpy_id: u32, pclk_khz: u32) -> bool {
+    // SAFETY: the caller's lock covers the slot.
+    unsafe { slot_for_gpu_mut(gpu_id) }
+        .is_some_and(|slot| slot.topo.initialized && slot.topo.dp_mode_fits(dpy_id, pclk_khz))
+}
+
 /// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`): bits `[31:16]`
 /// frame counter, bits `[15:0]` current scanline.
 #[inline(never)]
@@ -3238,8 +3288,6 @@ pub(crate) const DP_TEST_WORDS: usize = 160;
 const DP_TEST_TRACE_AT: usize = 64;
 /// Words per trace entry.
 const DP_TEST_TRACE_ENTRY: usize = 4;
-/// VBIOS bytes read for the DP info table: its BIT token and record pointers are 16-bit.
-const DP_TEST_ROM_BYTES: usize = 0x1_0000;
 
 /// The GOP's DP output: `(output index, SOR, sublink, AUX port)`.
 fn pascal_gop_dp_link(
@@ -3270,29 +3318,15 @@ unsafe fn pascal_dp_drive_luts(
     luts: &mut nv_rs_core::gpu::gp10x_dp_drive::DpDriveLuts,
     report: &mut [u32; 3],
 ) -> bool {
-    use nv_rs_core::gpu::gp10x_dp_drive::DpInfoTable;
     luts.valid = 0;
-    let Some(mut rom) = crate::devinit_bringup::HeapBuf::alloc(DP_TEST_ROM_BYTES) else {
+    // SAFETY: `pci` is the live device whose GOP link is tested.
+    let Some(rom) = (unsafe { crate::evo_dp::Rom::read(pci) }) else {
         return false;
     };
-    let buf = rom.as_mut_slice();
-    let mut i = 0usize;
-    while i + 4 <= buf.len() {
-        let w = unsafe { rd32(pci, 0x30_0000 + i as u32) };
-        let mut k = 0usize;
-        while k < 4 {
-            buf[i + k] = (w >> (8 * k)) as u8;
-            k += 1;
-        }
-        i += 4;
-    }
-    let rom = rom.as_slice();
-    let Some(bit) = nv_rs_core::gpu::rom_bit::locate_validated(rom) else {
+    let Some(table) = rom.dp_table() else {
         return false;
     };
-    let Ok(Some(table)) = DpInfoTable::find(rom, bit as u32) else {
-        return false;
-    };
+    let rom = rom.bytes();
     report[0] = u32::from(table.version) | (u32::from(table.output_count) << 8) | 0xffff_0000;
     let Some((n, o)) = table.find_output(rom, type_hash, mask_hash) else {
         return false;

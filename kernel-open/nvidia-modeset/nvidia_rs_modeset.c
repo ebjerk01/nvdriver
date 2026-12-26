@@ -126,6 +126,9 @@ extern int nv_rs_modeset_evo_dp_link_test(u32 gpu_id, u32 mode, u32 arg, u32 pcl
 					  u32 *out, u32 words);
 extern u32 nv_rs_modeset_evo_gop_retire_head(u32 gpu_id, u32 head);
 extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
+extern int nv_rs_modeset_evo_dp_train(u32 gpu_id, u32 head, u32 sor, u32 dpy_id,
+				      u32 pclk_khz, u32 raster);
+extern u32 nv_rs_modeset_evo_dp_mode_fits(u32 gpu_id, u32 dpy_id, u32 pclk_khz);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -1078,8 +1081,13 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
 static int kms_gop_restore_console(struct nv_rs_kms_device *dev, u32 head,
 				   struct nv_rs_kms_head_state *hs);
-static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
-				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
+static int kms_query_evo_sor_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
+				   u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
+
+static inline bool kms_sor_proto_is_dp(u32 sor_proto)
+{
+	return sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B;
+}
 
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev)
 {
@@ -6814,10 +6822,14 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 		if (mode->pixel_clock_khz < 20000U || mode->pixel_clock_khz > 600000U)
 			return -EINVAL;
-		rc = kms_query_evo_tmds_proto(dev, dpy_id, mode->pixel_clock_khz,
-					      &evo_proto, &evo_or_idx);
+		rc = kms_query_evo_sor_proto(dev, dpy_id, mode->pixel_clock_khz,
+					     &evo_proto, &evo_or_idx);
 		if (rc != 0)
 			return rc;
+		if (kms_sor_proto_is_dp(evo_proto))
+			return nv_rs_modeset_evo_dp_mode_fits(dev->gpu_id, dpy_id,
+							      mode->pixel_clock_khz) ?
+			       0 : -EINVAL;
 		if (connector_type == NV_RS_KMS_CONN_DVI &&
 		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
 		    mode->pixel_clock_khz > 165000U)
@@ -6831,7 +6843,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
-	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
+	if (!kms_sor_proto_is_dp(sor_proto))
 		return 0;
 
 	rx_caps[0] = 0U;
@@ -7054,10 +7066,11 @@ static u32 evo_head_storage(const struct nv_rs_kms_head_commit *commit)
 	return 0x01000000U | (((commit->fb_pitch >> 8) & 0x1fffU) << 8);
 }
 
-/* Verifies the board-wired EVO output resource is a TMDS SOR and selects single vs dual link.
- * Rejects unimplemented protocols (DisplayPort, analog DAC/CRT) with -EOPNOTSUPP. */
-static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
-				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index)
+/* Verifies the board-wired EVO output resource is a SOR this path can drive and selects single
+ * vs dual link for TMDS. DisplayPort exists on NV987D only (nv_rs_modeset_evo_dp_train);
+ * unimplemented protocols (analog DAC/CRT, LVDS) are rejected with -EOPNOTSUPP. */
+static int kms_query_evo_sor_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
+				   u32 pclk_khz, u32 *out_proto, u32 *out_or_index)
 {
 	u8 params[56];
 	u32 or_index = 0, or_type = 0, or_proto = 0;
@@ -7083,6 +7096,12 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return 0;
 	case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
 	case NVDISP_SOR_PROTO_SINGLE_TMDS_B:
+		*out_proto = or_proto;
+		return 0;
+	case NVDISP_SOR_PROTO_DP_A:
+	case NVDISP_SOR_PROTO_DP_B:
+		if (dev->caps.core_channel_class != 0x987dU)
+			return -EOPNOTSUPP;
 		*out_proto = or_proto;
 		return 0;
 	default:
@@ -7705,8 +7724,8 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 
 		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
 			return -EINVAL;
-		proto_rc = kms_query_evo_tmds_proto(dev, commit->dpy_id,
-						    m->pixel_clock_khz, &sor_proto, &or_index);
+		proto_rc = kms_query_evo_sor_proto(dev, commit->dpy_id,
+						   m->pixel_clock_khz, &sor_proto, &or_index);
 		if (proto_rc != 0)
 			return proto_rc;
 		assign_st = kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor);
@@ -7718,6 +7737,35 @@ static int kms_hw_commit_head_evo_at(struct nv_rs_kms_device *dev,
 		}
 		if (sor >= 4U)
 			return -EOPNOTSUPP;
+
+		if (kms_sor_proto_is_dp(sor_proto)) {
+			int dp_rc;
+
+			/* A DP link is trained dark, before the head is attached to it, as stock
+			 * does. A head still running on it is detached first, which also turns
+			 * the old link off. */
+			if (hs->hw_active || hs->hw_detach_pending) {
+				if (!kms_hw_detach_head_core(dev, head)) {
+					hs->hw_detach_pending = true;
+					return -EBUSY;
+				}
+				hs->hw_active = false;
+				hs->hw_detach_pending = false;
+				/* The detach released the SOR. */
+				if (kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor) != 0U ||
+				    sor >= 4U)
+					return -EBUSY;
+			}
+			dp_rc = nv_rs_modeset_evo_dp_train(dev->gpu_id, head, sor, commit->dpy_id,
+							   m->pixel_clock_khz,
+							   (m->hdisplay << 16) |
+							   (m->htotal & 0xffffU));
+			if (dp_rc != 0) {
+				pr_warn("nvidia_rs_modeset: DP link training failed (%d) head=%u sor=%u pclk=%u\n",
+					dp_rc, head, sor, m->pixel_clock_khz);
+				return dp_rc;
+			}
+		}
 
 		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 640U)) {
@@ -8278,7 +8326,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				link_ok = false;
 		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
 			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
-			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
+			   kms_sor_proto_is_dp(sor_proto)) {
 			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							sor_proto, m, pclk_hz, is_10bpc,
@@ -8296,7 +8344,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return -EIO;
 		}
 		if (!hs->pending_dsc_plan.dsc_enabled &&
-		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
+		    !kms_sor_proto_is_dp(sor_proto) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
 				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
@@ -8405,8 +8453,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * DP_A/DP_B use PRIMARY_CRC_SF (0x30), while TMDS/HDMI_FRL use
 			 * PRIMARY_CRC_SOR(sor) (0x50 + sor) (EvoStartHeadCRC32CaptureC3).
 			 * CONTROLLING_CHANNEL bits [4:0] = head's Window channel index. */
-			u32 crc_src = (sor_proto == NVDISP_SOR_PROTO_DP_A ||
-				       sor_proto == NVDISP_SOR_PROTO_DP_B) ?
+			u32 crc_src = kms_sor_proto_is_dp(sor_proto) ?
 				      0x30U : (0x50U + (sor & 0x7U));
 
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,

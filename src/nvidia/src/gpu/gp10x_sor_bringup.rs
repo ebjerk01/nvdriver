@@ -75,18 +75,25 @@ const PWR_TRIGGER: u32 = 0x8000_0000;
 const PWR_ON: u32 = 1 << 0;
 const PWR_CLEAR: u32 = 1 << 16;
 
-/// A read-modify-write that refuses a bus-loss or PRI-error read-back (`RESOURCE_LOST`) instead
-/// of composing a write from it.
+/// A read that refuses a bus-loss or PRI-error word (`RESOURCE_LOST`).
+pub(crate) fn read_unfaulted<R: RegisterIo + ?Sized>(
+    regs: &mut R,
+    reg: u32,
+) -> Result<u32, NvStatus> {
+    match regs.read32(reg)? {
+        v if is_pri_fault_word(v) => Err(RESOURCE_LOST),
+        v => Ok(v),
+    }
+}
+
+/// A read-modify-write that never composes a write from a faulted read-back.
 fn rmw_unfaulted<R: RegisterIo + ?Sized>(
     regs: &mut R,
     reg: u32,
     clear: u32,
     set: u32,
 ) -> Result<(), NvStatus> {
-    let cur = regs.read32(reg)?;
-    if is_pri_fault_word(cur) {
-        return Err(RESOURCE_LOST);
-    }
+    let cur = read_unfaulted(regs, reg)?;
     regs.write32(reg, (cur & !clear) | set)
 }
 
@@ -112,10 +119,7 @@ where
     poll_until_checked(
         poll.iters,
         poll.step_us,
-        || match regs.read32(REG_PDISP_SOR0_PWR + s)? {
-            v if is_pri_fault_word(v) => Err(RESOURCE_LOST),
-            v => Ok(v),
-        },
+        || read_unfaulted(regs, REG_PDISP_SOR0_PWR + s),
         |v| v & PWR_TRIGGER == 0,
         delay,
     )

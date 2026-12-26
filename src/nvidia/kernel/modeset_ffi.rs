@@ -1630,6 +1630,59 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     }
 }
 
+/// Pascal: trains the native DP output `dpy_id` on `sor` for the mode KMS is about to set on
+/// `head`; the Core update that attaches the head follows. `raster` = active width in bits
+/// 31:16, total width in 15:0. Returns 0 or a negative errno (the link is off then).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_dp_train(
+    gpu_id: u32,
+    head: u32,
+    sor: u32,
+    dpy_id: u32,
+    pclk_khz: u32,
+    raster: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the guard holds the RM API lock for the whole call.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let mode = crate::evo_dp::Mode {
+            pclk_khz,
+            hactive: raster >> 16,
+            htotal: raster & 0xffff,
+        };
+        crate::evo_display::dp_bring_up(gpu_id, head, sor, dpy_id, mode)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head, sor, dpy_id, pclk_khz, raster);
+        -19
+    }
+}
+
+/// Pascal: 1 when the sink last probed on the native DP output `dpy_id` takes a mode of
+/// `pclk_khz`, else 0.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_dp_mode_fits(
+    gpu_id: u32,
+    dpy_id: u32,
+    pclk_khz: u32,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the guard holds the RM API lock for the whole call.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        u32::from(crate::evo_display::dp_mode_fits(gpu_id, dpy_id, pclk_khz))
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, dpy_id, pclk_khz);
+        0
+    }
+}
+
 /// Pascal GOP takeover: heads (bit per head) the UEFI GOP drives and this driver leaves alone;
 /// KMS removes them from every connector's possible heads. 0 without a takeover on `gpu_id`:
 /// the takeover state is per GPU (`EvoRuntimeState::gop`), set at that GPU's display init.

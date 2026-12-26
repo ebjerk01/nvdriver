@@ -125,23 +125,30 @@ pub struct DpOutput {
 }
 
 impl DpOutput {
-    /// `[S]` stock's record test (`_nv049179rm`), with the output's hashes as one dword
-    /// `type_hash | mask_hash << 16` (`_nv021843rm` builds it from the DCB entry): bits
-    /// 3:0, 5:4 and 15:8 equal, OR bits 19:16 overlapping, and link bits 23:22 overlapping
-    /// (versions above `0x40`) or equal (`0x40`) unless the location bits 5:4 are non-zero.
-    /// Bits 7:6 and 31:24 (heads) are not compared.
+    /// [`hashes_match`] for this record.
     pub const fn matches(&self, type_hash: u16, mask_hash: u16) -> bool {
-        let d = (type_hash as u32) | ((mask_hash as u32) << 16);
-        let r = (self.type_hash as u32) | ((self.mask_hash as u32) << 16);
-        let x = d ^ r;
-        if (x & 0xff3f) != 0 || (((d & r) >> 16) & 0xf) == 0 {
-            return false;
-        }
-        if self.version > 0x40 {
-            ((((d & r) >> 22) | (d >> 4)) & 3) != 0
-        } else {
-            ((d >> 4) & 3) != 0 || (x & 0xc0_0000) == 0
-        }
+        hashes_match(
+            (self.type_hash as u32) | ((self.mask_hash as u32) << 16),
+            (type_hash as u32) | ((mask_hash as u32) << 16),
+            self.version > 0x40,
+        )
+    }
+}
+
+/// `[S]` stock's record test (`_nv049179rm`) on a record's and an output's hashes, each as one
+/// dword `type_hash | mask_hash << 16` (`_nv021843rm` builds the output's from the DCB entry):
+/// bits 3:0, 5:4 and 15:8 equal, OR bits 19:16 overlapping, and link bits 23:22 overlapping
+/// (`any_link`, versions above `0x40`) or equal (`0x40`) unless the location bits 5:4 are
+/// non-zero. Bits 7:6 and 31:24 (heads) are not compared.
+pub const fn hashes_match(record: u32, output: u32, any_link: bool) -> bool {
+    let x = output ^ record;
+    if (x & 0xff3f) != 0 || (((output & record) >> 16) & 0xf) == 0 {
+        return false;
+    }
+    if any_link {
+        ((((output & record) >> 22) | (output >> 4)) & 3) != 0
+    } else {
+        ((output >> 4) & 3) != 0 || (x & 0xc0_0000) == 0
     }
 }
 

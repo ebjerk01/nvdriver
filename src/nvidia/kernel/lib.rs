@@ -20,6 +20,8 @@ mod devinit_bringup;
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
 mod evo_display;
+#[cfg(not(nv_rs_edu_guest))]
+mod evo_dp;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]

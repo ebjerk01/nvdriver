@@ -13,6 +13,10 @@ use crate::gpu::display::display_channels::{
 };
 use crate::gpu::display::DisplayProfile;
 use crate::gpu::display_outputs::{BoardDisplayInfo, DisplayOutput, MAX_BOARD_OUTPUTS};
+use crate::gpu::dp_link_train::{initial_config, read_sink_caps, SinkCaps};
+use crate::gpu::gp10x_aux::{read_edid_block, sink_present, AuxPad};
+use crate::gpu::gp10x_dp_bringup::BPP;
+use crate::gpu::gp10x_sor_dp_link::{PortDpcd, GP10X_SOURCE};
 use crate::gpu::pmgr_i2c::{self, EDID_BLOCK_BYTES, PMGR_I2C_MAX_PORTS};
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx;
@@ -37,6 +41,11 @@ pub fn validate_edid_block0(block: &[u8]) -> bool {
     if !idx::eq(&block[..8], &EDID_HEADER) {
         return false;
     }
+    edid_checksum_ok(block)
+}
+
+/// The mod-256 checksum of the 128-byte EDID block at the start of `block`.
+fn edid_checksum_ok(block: &[u8]) -> bool {
     let mut sum = 0u8;
     let mut i = 0usize;
     while i < EDID_BLOCK_BYTES {
@@ -47,7 +56,9 @@ pub fn validate_edid_block0(block: &[u8]) -> bool {
 }
 
 /// Returns `true` if a validated EDID block 0 belongs to `out` (digital video input bit 7 of
-/// byte 20 distinguishes DVI-D/HDMI/DP digital DFPs from analog CRT on shared DVI-I DDC buses).
+/// byte 20 distinguishes DVI-D/HDMI digital DFPs from analog CRT on shared DVI-I DDC buses).
+/// A DP output takes either: a DP to VGA converter passes on the EDID of the analog monitor
+/// behind it (observed: Acer AL1716 behind an active adapter, byte 20 = `0x08`).
 pub fn edid_matches_output(out: &DisplayOutput, edid_block0: &[u8]) -> bool {
     if !validate_edid_block0(edid_block0) {
         return false;
@@ -55,7 +66,9 @@ pub fn edid_matches_output(out: &DisplayOutput, edid_block0: &[u8]) -> bool {
     let is_digital = (edid_block0[20] & 0x80) != 0;
     if out.is_crt() {
         !is_digital
-    } else if out.is_tmds() || out.is_dp() || out.is_lvds() {
+    } else if out.is_dp() {
+        true
+    } else if out.is_tmds() || out.is_lvds() {
         is_digital
     } else {
         false
@@ -96,6 +109,11 @@ pub struct PreGspDisplayTopology {
     /// advertised and reported connected without an AUX probe; the kernel drives them in place
     /// on the GOP's head, link and mode.
     pub gop_dp_mask: u32,
+    /// Pascal: native DP outputs (bit per output) whose link the kernel can light from dark with
+    /// the board's VBIOS scripts. They are advertised and probed over their AUX port.
+    pub native_dp_mask: u32,
+    /// The sink of each native DP output, as last probed.
+    dp_sinks: [Option<SinkCaps>; MAX_BOARD_OUTPUTS],
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
     probe_buf: [u8; MAX_CACHED_EDID_BYTES],
 }
@@ -117,6 +135,8 @@ impl PreGspDisplayTopology {
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
             gop_dp_mask: 0,
+            native_dp_mask: 0,
+            dp_sinks: [None; MAX_BOARD_OUTPUTS],
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
         }
@@ -142,6 +162,12 @@ impl PreGspDisplayTopology {
         self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
         self.gop_dp_mask = 0;
+        self.native_dp_mask = 0;
+        let mut d = 0usize;
+        while d < self.dp_sinks.len() {
+            self.dp_sinks[d] = None;
+            d += 1;
+        }
         let mut s = 0usize;
         while s < self.sor_assign.len() {
             self.sor_assign[s] = 0;
@@ -260,15 +286,16 @@ impl PreGspDisplayTopology {
     /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
     /// Only TMDS outputs (DVI/HDMI and TMDS siblings of DP++) are advertised so KMS never
     /// exposes native DP, analog CRT/DAC, LVDS, or WFD outputs that EVO TMDS modeset rejects.
-    /// On Pascal, the native DP outputs a GOP takeover found lit (`gop_dp_mask`) are added.
+    /// On Pascal, the native DP outputs a GOP takeover found lit (`gop_dp_mask`) and those the
+    /// kernel can light itself (`native_dp_mask`) are added.
     pub fn supported_display_mask(&self) -> u32 {
         let pascal = matches!(self.family, ArchFamily::Pascal);
         let mut mask = 0u32;
         let mut i = 0usize;
         while i < self.board.outputs.output_count() && i < 32 {
             if let Some(out) = self.board.outputs.get(i) {
-                let gop = pascal && (self.gop_dp_mask >> i) & 1 != 0;
-                if out.is_tmds() || (gop && out.is_dp()) {
+                let dp = pascal && ((self.gop_dp_mask | self.native_dp_mask) >> i) & 1 != 0;
+                if out.is_tmds() || (dp && out.is_dp()) {
                     mask |= 1u32 << i;
                 }
             }
@@ -312,6 +339,114 @@ impl PreGspDisplayTopology {
         None
     }
 
+    /// The AUX port of output `idx` when it is a DP output this driver lights itself; `None` for
+    /// one the GOP lit, which is left alone.
+    fn native_dp_port(&self, idx: usize) -> Option<u32> {
+        if !matches!(self.family, ArchFamily::Pascal)
+            || ((self.native_dp_mask & !self.gop_dp_mask) >> idx) & 1 == 0
+            || !self.board.outputs.get(idx)?.is_dp()
+        {
+            return None;
+        }
+        self.board.aux_port_for_output(idx).map(u32::from)
+    }
+
+    /// `true` when the sink last probed on DP output `display_id` takes a mode of `pclk_khz`
+    /// uncompressed on some link this SOR and the sink both support.
+    pub fn dp_mode_fits(&self, display_id: u32, pclk_khz: u32) -> bool {
+        self.board
+            .output_for_dpy_id(display_id)
+            .is_some_and(|(i, _)| {
+                self.dp_sinks[i]
+                    .is_some_and(|s| initial_config(&GP10X_SOURCE, &s, pclk_khz, BPP).is_some())
+            })
+    }
+
+    /// Reads the sink of native DP output `idx` over AUX `port` into the caches: receiver
+    /// capabilities, EDID block 0 and its first extension. `true` with a usable display there.
+    /// With `live` (a head drives the output) the pad stays on, and a sink whose hot-plug line
+    /// is still up stays connected when it does not answer.
+    #[inline(never)]
+    fn probe_native_dp<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        delay_us: &mut D,
+        idx: usize,
+        port: u32,
+        live: bool,
+    ) -> bool {
+        /// `[G]` Reads tried before a plugged sink counts as absent.
+        const TRIES: u32 = 3;
+        let mut found = None;
+        let plugged = sink_present(regs, port);
+        if plugged {
+            if let Ok(pad) = AuxPad::power_up(regs, port) {
+                let mut t = 0u32;
+                while t < TRIES && found.is_none() {
+                    t += 1;
+                    let mut dpcd = PortDpcd {
+                        regs: &mut *regs,
+                        port,
+                        delay: &mut *delay_us,
+                    };
+                    let Ok(sink) = read_sink_caps(&mut dpcd) else {
+                        continue;
+                    };
+                    let len = self.read_aux_edid(regs, delay_us, port);
+                    if len != 0 {
+                        found = Some((sink, len));
+                    }
+                }
+                pad.restore(regs, live);
+            }
+        }
+        if let Some((sink, len)) = found {
+            self.dp_sinks[idx] = Some(sink);
+            self.store_edid(idx, len);
+            true
+        } else if live && plugged && self.edids[idx].len != 0 {
+            true
+        } else {
+            self.dp_sinks[idx] = None;
+            self.edids[idx].len = 0;
+            false
+        }
+    }
+
+    /// EDID over AUX `port` into `probe_buf`: the length of the valid part, 0 without block 0.
+    fn read_aux_edid<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        delay_us: &mut D,
+        port: u32,
+    ) -> usize {
+        /// Block 0's count of extension blocks.
+        const EXTENSIONS: usize = 126;
+        const TWO_BLOCKS: usize = 2 * EDID_BLOCK_BYTES;
+        idx::zero(&mut self.probe_buf);
+        let (block0, ext) = self.probe_buf.split_at_mut(EDID_BLOCK_BYTES);
+        if read_edid_block(regs, port, 0, block0, &mut *delay_us).is_err()
+            || !validate_edid_block0(block0)
+        {
+            return 0;
+        }
+        if block0[EXTENSIONS] != 0
+            && read_edid_block(regs, port, EDID_BLOCK_BYTES as u8, ext, &mut *delay_us).is_ok()
+            && edid_checksum_ok(ext)
+        {
+            TWO_BLOCKS
+        } else {
+            EDID_BLOCK_BYTES
+        }
+    }
+
+    /// Caches the first `len` bytes of `probe_buf` as the EDID of output `idx`.
+    fn store_edid(&mut self, idx: usize, len: usize) {
+        idx::zero(&mut self.edids[idx].data);
+        idx::copy(&mut self.edids[idx].data[..len], &self.probe_buf[..len]);
+        self.edids[idx].len = len as u16;
+    }
+
     /// Probes live PMGR DDC I2C for every queried physical display bit in `query_mask`,
     /// deduplicating reads per physical PMGR I2C port (`0..10`) so shared-connector pairs
     /// (e.g., DVI-I TMDS + CRT or DP++ DP + TMDS) only issue one DDC transfer per port.
@@ -331,6 +466,30 @@ impl PreGspDisplayTopology {
         let mut port_edid_len = [0u16; PMGR_I2C_MAX_PORTS as usize];
         let mut updated_mask = target_mask;
         let mut connected_all = 0u32;
+
+        // Native DP outputs first. A pad whose DP output has a sink or a live link is not
+        // switched to DDC for its TMDS sibling below: the connector holds one display, and the
+        // switch would power the pad down under the link.
+        let mut dp_pads = 0u32;
+        let mut dp_idx = 0usize;
+        while dp_idx < self.board.outputs.output_count() && dp_idx < 32 {
+            if let Some(port) = self.native_dp_port(dp_idx) {
+                let bit = 1u32 << dp_idx;
+                let live = (self.active_mask | self.pending_detach_mask) & bit != 0;
+                let connected = if (target_mask & bit) != 0 {
+                    self.probe_native_dp(regs, delay_us, dp_idx, port, live)
+                } else {
+                    (self.connected_mask & bit) != 0
+                };
+                if connected {
+                    connected_all |= target_mask & bit;
+                }
+                if connected || live {
+                    dp_pads |= 1u32 << (port & 31);
+                }
+            }
+            dp_idx += 1;
+        }
 
         // Probe one physical PMGR port at a time using `self.probe_buf` in `.bss`.
         let mut port = 0u32;
@@ -361,29 +520,33 @@ impl PreGspDisplayTopology {
                 } else {
                     None
                 };
+                let dp_owned = pad.is_some_and(|p| (dp_pads >> (p & 31)) & 1 != 0);
+                let pad = if dp_owned { None } else { pad };
                 if let Some(pad) = pad {
                     hybrid_pad_set_i2c(regs, pad, &mut *delay_us);
                 }
-                let ok = match pmgr_i2c::snapshot_port(regs, port) {
-                    Ok(snap) if snap.lines_idle_high() => {
-                        match pmgr_i2c::i2c_read_edid(
-                            regs,
-                            port,
-                            &mut self.probe_buf,
-                            &mut *delay_us,
-                        ) {
-                            Ok(n)
-                                if n >= EDID_BLOCK_BYTES
-                                    && validate_edid_block0(&self.probe_buf) =>
-                            {
-                                port_edid_len[port as usize] = n.min(MAX_CACHED_EDID_BYTES) as u16;
-                                true
+                let ok = !dp_owned
+                    && match pmgr_i2c::snapshot_port(regs, port) {
+                        Ok(snap) if snap.lines_idle_high() => {
+                            match pmgr_i2c::i2c_read_edid(
+                                regs,
+                                port,
+                                &mut self.probe_buf,
+                                &mut *delay_us,
+                            ) {
+                                Ok(n)
+                                    if n >= EDID_BLOCK_BYTES
+                                        && validate_edid_block0(&self.probe_buf) =>
+                                {
+                                    port_edid_len[port as usize] =
+                                        n.min(MAX_CACHED_EDID_BYTES) as u16;
+                                    true
+                                }
+                                _ => false,
                             }
-                            _ => false,
                         }
-                    }
-                    _ => false,
-                };
+                        _ => false,
+                    };
                 if let Some(pad) = pad {
                     hybrid_pad_set_aux(regs, pad);
                 }
@@ -394,18 +557,16 @@ impl PreGspDisplayTopology {
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                     let bit = 1u32 << out_idx;
-                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
+                    // A native DP output on this pad was probed over AUX above.
+                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8)
+                        && self.native_dp_port(out_idx).is_none()
+                    {
                         updated_mask |= bit;
                         if (sup_mask & bit) != 0 {
                             if let Some(out) = self.board.outputs.get(out_idx) {
                                 if ok && edid_matches_output(&out, &self.probe_buf) {
                                     let copy_len = usize::from(port_edid_len[port as usize]);
-                                    idx::zero(&mut self.edids[out_idx].data);
-                                    idx::copy(
-                                        &mut self.edids[out_idx].data[..copy_len],
-                                        &self.probe_buf[..copy_len],
-                                    );
-                                    self.edids[out_idx].len = copy_len as u16;
+                                    self.store_edid(out_idx, copy_len);
                                     connected_all |= bit;
                                 } else {
                                     self.edids[out_idx].len = 0;
@@ -1909,9 +2070,24 @@ pub const fn gp10x_sv3_or_route(sor: u32, sublink_b: bool) -> u32 {
     1u32 << (4 * (sor & 3) + if sublink_b { 1 } else { 3 })
 }
 
+/// The same register for a DP link. `[R]` Stock 580.178.04 on a GTX 1070, SOR0 on pad macro 1
+/// link B: `0x80`, bit `4 * macro + 3`. No link A value was observed, so none is made up: 0.
+/// RM itself never writes this register (static analysis).
+pub const fn gp10x_sv3_dp_route(pad_macro: u32, sublink_b: bool) -> u32 {
+    if sublink_b {
+        1u32 << (4 * (pad_macro & 3) + 3)
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 #[path = "evo_v0205_gop_tests.rs"]
 mod gop_tests;
+
+#[cfg(test)]
+#[path = "evo_v0205_dp_tests.rs"]
+mod dp_tests;
 
 #[cfg(test)]
 mod tests {
